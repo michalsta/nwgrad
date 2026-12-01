@@ -15,6 +15,7 @@ building from source, see [cpp.md](cpp.md).
 - [Migrating to 0.8](#migrating-to-08) · [to 0.7](#migrating-to-07-pairs-in-the-constructor)
   · [from 0.5](#migrating-from-05)
 - [Single-pair convenience functions](#single-pair-convenience-functions)
+- [The k best alignments: `alignments()`](#the-k-best-alignments-alignments)
 
 ## `Alphabet`
 
@@ -533,6 +534,44 @@ Returned by `SeqPairBatch.align()`.
 | `grad` | `AlignParams` | Gradient summed over all pairs |
 
 ---
+
+## The k best alignments: `alignments()`
+
+```python
+for aln in nwgrad.alignments(seq_a, seq_b, params, mode="local", gap_model="affine",
+                             max_count=None, min_score=None):
+    print(aln.rank, aln.score, aln.aligned(), aln.coordinates())
+    g = aln.grad          # computed now, on first access
+```
+
+The distinct alignments of one pair, best first, as a lazy iterator: each step computes
+exactly one more path, so you need not know in advance how many you want. Arguments as
+`SeqPair`'s (`gap_model`, `mode`, `free_ends`, `kernel`, `track`, `gap_track`, keyword
+only); `band` must be 0 (the full DP only); `max_count` stops after that many,
+`min_score` at the first alignment scoring below it. `alignments()` runs float32;
+`alignments_double`, `alignments_int16`, `alignments_int32`, `alignments_int64` the other
+precisions. `SeqPair.alignments(max_count=None, min_score=None)` enumerates an existing
+pair under its own settings (a pair with `grad_mode="soft"` raises).
+
+Each item (`RankedAlignment`) has `score`, `rank` (from 1), `start` and `end` (DP cells:
+residues of A and of B before them), `aligned()`, `coordinates()` and `formatted()` as
+`SeqPair`'s, and `grad`: the hard gradient of that alignment's score with respect to the
+params, in `score_and_grad()`'s format (K sets when tracked), computed on first access.
+
+- **Distinct paths, not disjoint ones.** These are the k best paths through the DP graph
+  (k-shortest-paths), not Waterman-Eggert's non-overlapping local alignments: the second
+  best usually shares most of the first. No two share start cell, end cell and moves; two
+  may print the same gapped strings at different offsets (their coordinates differ).
+  Local yields the empty alignment (score 0) once.
+- **Order.** By score as the DP accumulates it (float32: a re-score of the same moves
+  from scratch may differ in the last bits); equal scores in a fixed order that follows
+  the traceback's preferences, so the first is exactly `align()`'s path (and
+  `score_and_grad()`'s gradient) under `traceback="pointers"` or `"scores"` (and `"auto"`
+  on pairs within `hb_cutoff`, where it runs Pointers). The Hirschberg and Grid modes may
+  return another optimum.
+- **Cost.** The score tables (as `traceback="scores"`, O(m·n)) are kept until the
+  iterator is exhausted, stopped by a limit, or dropped; each alignment adds O(m + n)
+  bookkeeping.
 
 ## Single-pair convenience functions
 

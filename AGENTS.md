@@ -4033,6 +4033,76 @@ score-only == the Pointers fill; flags () == mode "global" and (b_begin, b_end) 
 bit for bit; path consistency (the aligned strings score the score, start and end on legal
 cells, grad . params == score); batches (both fills) == single pairs.
 
+### k-best alignments: `alignments()` (branch `proto/kbest`, 2026-12-01)
+
+**What.** `nwgrad.alignments(seq_a, seq_b, params, *, gap_model, mode, free_ends, kernel, track,
+gap_track, band=0, max_count=None, min_score=None)` (float32; `alignments_double`, `_int16`,
+`_int32`, `_int64`) and `SeqPair*.alignments(max_count=None, min_score=None)` (the pair's own
+sequences, params, gap model, mode, free ends and tracks) return a lazy iterator
+(`AlignmentIterator*`) of `RankedAlignment*`: the distinct paths through the pair's Viterbi DP
+graph, best first, k not fixed in advance.  Each item: `score`, `rank` (from 1), `start` / `end`
+(DP cells), `aligned()`, `coordinates()`, `formatted()` (as SeqPair's) and `grad`, a lazy property:
+the hard gradient of that path's score, in score_and_grad()'s format (K sets when tracked),
+computed on first access and cached.  `__next__` and `grad` run with the GIL released.  Every
+mode (Global, Local, Glocal, overlap, semiglobal free ends), both gap models, the Full band only
+(`band != 0` raises), every scalar type; a soft SeqPair raises (it has no Viterbi path).
+
+**The graph** (`kbest.inl`, header comment).  Nodes are the fill's states, M / X / Y (affine) or
+H (linear) per cell; an edge is one move of the recurrence, weighted as the fill computes it, in T
+and in the same order (`(v - go) - ge`, `max3 + s`, nw_add / nw_sub).  Borders are leaves exactly
+as the fills write them: free starts (M / H = 0), charged runs (the closed-form value the table
+holds, ONE path: the forced gap run from the origin, as the walks emit it), unreachable (decided
+structurally: an integer sentinel is finite).  Local's clamp is a free start inside M / H.  The
+sink holds every end node the fills' end searches offer; Local adds ONE empty alignment.
+
+**Distinct.** A state is the last move's type, so a graph path is (start cell, moves, end cell)
+and none repeats.  Two items may print the same gapped strings at different offsets (repeats,
+Local / semiglobal); their coordinates differ.  Local's (m+1)(n+1) empty paths are one alignment
+(score 0 at (0, 0), as align() reports it, ahead of every other score-0 one); a semiglobal DP's
+empty paths at different end cells ((0, n), (m, 0), row 0 of an empty A) are distinct end cells
+there and are yielded each.
+
+**Order.** By score as the DP accumulates it (float32: a re-score from scratch may differ in the
+last bits).  Ties follow the traceback, recursively: the end cell first in row-major order, state
+M > X > Y; inside a node by value, then Local's free start (the walk stops at VM <= 0), then for M
+the predecessor's own value (the walk's argmax compares VM / VX / VY before adding s), then the
+predecessor M / X / Y (linear: diagonal / up / left), then its rank.  So rank 1 at every node is the
+walk's step and #1 is align()'s path under traceback "pointers" / "scores" (and "auto" wherever it
+runs those), score and gradient bit for bit; the Hirschberg / Grid modes may pick another optimum.
+This order is consistent with every predecessor's own order, which is what the recursion needs.
+
+**Algorithm.** Recursive enumeration (Jimenez & Marzal 1999) backwards from the sink over the
+Scores-traceback tables.  Rank 1 of a node is read from the tables when needed, never stored; a
+node's candidate heap is built the first time its rank 2 is asked for; each next() extends one
+chain of (predecessor, rank + 1) requests (iterative, at most m + n deep).  The sink keeps one
+candidate per end row (rescanned when taken, O(n)) plus the extended ones, so Local never builds an
+O(m n) end list.  k paths: O(k (m + n)) entries.  The first next() builds nothing.  The tables
+(the generator's own Aligner, `TracebackMode::Scores`) live until the iterator is exhausted, closed
+by `max_count` / `min_score`, or dropped; a yielded item holds only the pair and params (for grad).
+
+**Gradient: the existing path consumer.**  A second Aligner set to the problem (never filled) is
+handed the path as a Hirschberg run leaves one (`hops_` from `hb_start_*`, `hirschberg_`), and
+`hard_grad()` counts it with `hard_grad_affine_hb` / `hard_grad_linear_hb`, tracks included.
+
+**Placement (zero cost for non-users).**  `kbest.cpp` is a unit of its own, linked LAST
+(`UNIT_OFFSET` ends with `kbest`; the .ld scripts regenerated); the extension defines
+`NWGRAD_KBEST_EXTERN`, so the bindings see the declarations only.  The engine units neither call
+nor compile it.  The one change to engine headers is `friend struct NwKBestAccess;` in Aligner (a
+declaration: no member, no code), through which the unit reads tables, weights, the fill's end, and
+sets the held path.  The bindings read a SeqPair's params through `visit` + the inline
+`BatchEngine::params()` and otherwise call only SeqPairT members main's bindings already call (not
+`kernel()`, whose engine copy main's link drops: the pair's enumeration runs `kernel="auto"`, the
+tables being bit-exact across levels anyway).
+
+**Tests.** `tests/Python/test_kbest.py`: an exhaustive oracle (every graph path of every mode, scored
+move by move; lengths <= 4, every free-end set, empty sides, tracks K = 2, a length-6 prefix) against
+the full sequence: scores equal exactly (integral and dyadic params, every dtype), the set of
+alignments equal per score level, every path's gradient equal to the oracle's count; #1 == align()
+(pointers and scores, every dtype and mode, ties) with score_and_grad()'s gradient; real-valued
+params (#1 bit-exact, re-scores within rounding); every kernel level the same sequence; laziness
+(bookkeeping (0, 0) after #1), limits, tables freed (`_kbest_live_runs`), errors, batch views.
+`tests/cpp/test_kbest.cpp`: the header-only path.
+
 ### Code placement: the layout script (branch `proto/placement`, 2026-11-12)
 
 The extension is linked with `src/nwgrad/cpp/nwgrad/nwgrad_text.ld` (GNU ld, ELF: Linux x86-64 and

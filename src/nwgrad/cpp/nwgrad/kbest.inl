@@ -476,7 +476,9 @@ struct KBestRun final : KBestRunBase<T> {
 
     bool next(KBestAlignmentT<T>& out, size_t k) override {
         if (k == 1) {   // align()'s end, from the fill: nothing built
-            const int bi = A::best_i(al), bj = A::best_j(al);
+            // (alignment_end(): Global ends at (m, n), which not every fill records)
+            const int bi = AM == AlignMode::Global ? m : A::best_i(al);
+            const int bj = AM == AlignMode::Global ? n : A::best_j(al);
             if (kLocal && !(A::best_score(al) > T(0))) first = {T(0), 0, 0, -2, true};
             else {
                 const int s = (S == 3) ? A::best_state(al) : 0;

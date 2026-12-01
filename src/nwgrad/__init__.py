@@ -52,6 +52,13 @@ from .nwgrad_ext import (
     SeqPairInt16, SeqPairBatchInt16,
     SeqPairInt32, SeqPairBatchInt32,
     SeqPairInt64, SeqPairBatchInt64,
+    # the k best alignments, lazily (best first; one more path per step): float32, then the
+    # other precisions; the iterator and item classes per precision
+    alignments, alignments_double, alignments_int16, alignments_int32, alignments_int64,
+    AlignmentIterator, AlignmentIteratorDouble, AlignmentIteratorInt16, AlignmentIteratorInt32,
+    AlignmentIteratorInt64,
+    RankedAlignment, RankedAlignmentDouble, RankedAlignmentInt16, RankedAlignmentInt32,
+    RankedAlignmentInt64,
 )
 # int8: int16 with parameters that fit a signed byte (checked; ValueError otherwise).
 # Score-only runs the int8 kernel where it can prove its result, the int16 one otherwise

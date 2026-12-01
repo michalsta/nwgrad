@@ -591,7 +591,8 @@ if (NWGRAD_BUILD_TESTS)
         tests/cpp/test_integer.cpp
         tests/cpp/test_linear_striped.cpp
         tests/cpp/test_grid.cpp
-        tests/cpp/test_profile_build.cpp)
+        tests/cpp/test_profile_build.cpp
+        tests/cpp/test_kbest.cpp)
     target_include_directories(nwgrad_tests_main PRIVATE
         src/nwgrad/cpp/nwgrad
         tests/cpp
