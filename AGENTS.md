@@ -4075,6 +4075,16 @@ the soft guide deferral, `batch_soft_defer.cpp` (`NWGRAD_SOFT_DEFER_EXTERN`, set
 the unit defines `NWGRAD_SOFT_DEFER_UNIT`; added last to `UNIT_OFFSET`). Nothing in the engine units may
 call into it, not even a branch: the bindings choose (`nwgrad_soft_*`, seq_pair_batch.hpp), and its state
 is not a BatchEngine member (a member changes every constructor). Then the engine units are main's.
+Two link-time leaks still move them, and a function diff of the engine units against main's (farm twins,
+`tools/fable-farm/fndiff2.py` / `mapcmp.py`) is the only way to see them:
+- **An engine function inlined somewhere else.** `--gc-sections` drops the engine unit's out-of-line copy
+  once nothing references it, together with helpers only that copy reaches, and the code behind them
+  moves. #46's binding first called `SeqPair.score_and_grad` directly from a lambda, so the bindings
+  inlined it. It now calls through a member pointer (`plain = &SP::score_and_grad`, py_exports.cpp), as
+  main's plain `.def(&SP::...)` does.
+- **The new unit referencing helpers main's link drops.** Instantiating the soft entry points for the
+  integer engines pulled integer-engine helpers back into `engine_i64`'s block, so they exist for float
+  and double only (an integer batch cannot be soft). Instantiate in the new unit only what can run.
 
 **The finer alternative ("groups", `nwgrad_text_groups.ld`).** Each of these is page-anchored:
 - the engine and aligner code of one (scalar type, gap model, mode);
