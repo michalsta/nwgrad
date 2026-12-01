@@ -8,23 +8,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Not on main: a main run is what saves the object caches every PR restores (ccache steps
-  # below), and a merge landing mid-run would otherwise cancel it before it saved anything.
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-
-# actions: write lets the ccache-save action delete this ref's superseded cache entries.
-permissions:
-  contents: read
-  actions: write
-
-# ── ccache ────────────────────────────────────────────────────────────────────
-# The build-heavy jobs compile through ccache (.github/actions/ccache-*, preprocessor mode)
-# and keep its directory across runs with actions/cache: a PR restores its own latest save,
-# else main's newest.  Each save is trimmed to the objects that run used, and older saves of
-# the same id on the same ref are deleted, so the repository's 10 GB cache budget holds about
-# one build per job and ref.  Not cached: the sdist job (it builds in a fresh temporary copy
-# of the source, so every path in the preprocessed text differs and nothing could hit) and the
-# header-only sanitizer job (three small units, under a minute).
+  cancel-in-progress: true
 
 jobs:
   sdist:
@@ -78,11 +62,6 @@ jobs:
       - name: Install nanobind
         run: pip install "nanobind>=3.0"
 
-      - uses: ./.github/actions/ccache-setup
-        with:
-          id: ci-cpp-${{ matrix.compiler }}
-          max-size: 3G
-
       # The C++ test binary is not reachable through the Python package, so it
       # only ever runs here: SeqPair/SeqPairBatch from C++, Aligner::alignment(),
       # the precondition throws, and the AlignParams operators.
@@ -94,13 +73,8 @@ jobs:
       - name: Build
         run: cmake --build build -j"$(nproc)"
 
-      - uses: ./.github/actions/ccache-save
-        if: ${{ !cancelled() }}
-
-      # In parallel, as in the sanitizer jobs: the ctest entries are separate processes that
-      # share no files.
       - name: Test
-        run: ctest --test-dir build --output-on-failure -j"$(nproc)"
+        run: ctest --test-dir build --output-on-failure
 
   arm:
     # The simd Viterbi kernel has no x86 in it — it is restructured C++ that the
@@ -127,12 +101,6 @@ jobs:
       - name: Install nanobind
         run: pip install "nanobind>=3.0"
 
-      # Also caches the editable install's Release build below.
-      - uses: ./.github/actions/ccache-setup
-        with:
-          id: ci-arm
-          max-size: 3G
-
       - name: Configure
         run: >
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
@@ -146,7 +114,7 @@ jobs:
       # one level, neon; x86 level names resolve to auto = neon), so they simply re-run the
       # neon level, which is harmless.
       - name: Test
-        run: ctest --test-dir build --output-on-failure -j"$(nproc)"
+        run: ctest --test-dir build --output-on-failure
 
       # The point of the query profile is that it makes the row loop vectorizable at
       # all.  If this grep finds nothing, the profile is buying nothing on ARM and the
@@ -173,9 +141,6 @@ jobs:
           # entire existing suite must pass through the simd one without a single
           # tolerance being loosened.
           NWGRAD_FORCE_KERNEL=simd pytest tests/Python/ -q
-
-      - uses: ./.github/actions/ccache-save
-        if: ${{ !cancelled() }}
 
   windows:
     # Windows is built with MinGW-w64 gcc (MSYS2 UCRT64) against the official MSVC-built
@@ -226,12 +191,6 @@ jobs:
       - name: Install nanobind
         run: python -m pip install "nanobind>=3.0"
 
-      # Also caches the editable install's Release build below.
-      - uses: ./.github/actions/ccache-setup
-        with:
-          id: ci-windows
-          max-size: 3G
-
       # Debug, like the Linux job: nwgrad_ext is in the default target, so this also
       # links the extension against python311.lib with MinGW ld.
       - name: Configure
@@ -243,13 +202,10 @@ jobs:
         run: cmake --build build -j4
 
       - name: Test (C++)
-        run: ctest --test-dir build --output-on-failure -j"$NUMBER_OF_PROCESSORS"
+        run: ctest --test-dir build --output-on-failure
 
       - name: Install (editable)
         run: python -m pip install -v -e ".[dev]"
-
-      - uses: ./.github/actions/ccache-save
-        if: ${{ !cancelled() }}
 
       - name: Extension imports no MinGW runtime DLL
         run: >
@@ -290,7 +246,7 @@ jobs:
         run: cmake --build build-header --target nwgrad_header_tests -j"$(nproc)"
 
       - name: Test
-        run: ctest --test-dir build-header --output-on-failure -j"$(nproc)" -R '^cpp_header_tests$'
+        run: ctest --test-dir build-header --output-on-failure -R '^cpp_header_tests$'
 
   sanitizers:
     name: C++ tests (${{ matrix.compiler }}, ASan+UBSan)
@@ -322,11 +278,6 @@ jobs:
       - name: Install nanobind and ninja
         run: pip install "nanobind>=3.0" ninja
 
-      - uses: ./.github/actions/ccache-setup
-        with:
-          id: ci-asan-${{ matrix.compiler }}
-          max-size: 3G
-
       # The DP indexes a raw double* with encoded sequence indices and the batch
       # code hands spans across threads, so out-of-bounds reads here would be
       # silent. ASan and UBSan are what make them loud.
@@ -346,9 +297,6 @@ jobs:
         # compiles the big level TUs in parts (CMakeLists.txt, NWGRAD_TEST_LEVEL_PARTS), none
         # above 5 GB, so two at a time fit and they no longer need gcc's job pool of 1.
         run: cmake --build build-san --target nwgrad_tests -j2
-
-      - uses: ./.github/actions/ccache-save
-        if: ${{ !cancelled() }}
 
       # In parallel: the 17 ctest entries are separate processes (one per ISA x tag
       # filter) and run 10-29 min each under ASan, ~1 h in series.  On 2026-11-26 a slow
@@ -389,11 +337,6 @@ jobs:
       # randomization can place a mapping inside them; older runtimes then die at
       # startup with "FATAL: ThreadSanitizer: unexpected memory mapping" before a
       # single test runs.  28 bits is the long-standing safe value.
-      - uses: ./.github/actions/ccache-setup
-        with:
-          id: ci-tsan-${{ matrix.compiler }}
-          max-size: 3G
-
       - name: Narrow mmap ASLR for TSan
         run: sudo sysctl vm.mmap_rnd_bits=28
 
@@ -409,9 +352,6 @@ jobs:
 
       - name: Build
         run: cmake --build build-tsan --target nwgrad_tests -j2   # as the ASan build: memory
-
-      - uses: ./.github/actions/ccache-save
-        if: ${{ !cancelled() }}
 
       - name: Test
         run: ctest --test-dir build-tsan --output-on-failure -j"$(nproc)"
@@ -430,21 +370,8 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      # One cache for every Release gcc build of the extension (these three and the
-      # header-only consumer): the engine and level units include no Python header, so they
-      # hit across Python versions; only the bindings recompile.  3.11 saves it.
-      - uses: ./.github/actions/ccache-setup
-        with:
-          id: ci-release-gcc
-          max-size: 1G
-
       - name: Install
         run: pip install -e ".[dev]"
-
-      - uses: ./.github/actions/ccache-save
-        if: ${{ !cancelled() }}
-        with:
-          save: ${{ matrix.python-version == '3.11' }}
 
       - name: Test
         run: pytest tests/Python/ -q
@@ -475,11 +402,6 @@ jobs:
         with:
           python-version: "3.11"
 
-      - uses: ./.github/actions/ccache-setup
-        with:
-          id: ci-pysan-${{ matrix.sanitizer }}
-          max-size: 3G
-
       # -fno-sanitize-recover=all (set in CMakeLists) is what makes this worth
       # anything: UBSan otherwise prints a diagnostic, carries on, and lets pytest
       # exit 0 over undefined behaviour.
@@ -496,9 +418,6 @@ jobs:
             --config-settings=cmake.define.NWGRAD_SANITIZE_EXT=ON \
             --config-settings=cmake.define.NWGRAD_SANITIZERS=${{ matrix.sanitizer }} \
             --config-settings=cmake.build-type=Debug
-
-      - uses: ./.github/actions/ccache-save
-        if: ${{ !cancelled() }}
 
       - name: Test
         run: |
@@ -544,18 +463,8 @@ jobs:
         with:
           python-version: "3.11"
 
-      - uses: ./.github/actions/ccache-setup
-        with:
-          id: ci-release-gcc   # python (3.11)'s, restored only
-          max-size: 1G
-
       - name: Install
         run: pip install -e ".[dev]"
-
-      - uses: ./.github/actions/ccache-save
-        if: ${{ !cancelled() }}
-        with:
-          save: false
 
       # The library is advertised as header-only, with `python -m nwgrad --include`
       # giving the include path.  Compile against it exactly as a consumer would,

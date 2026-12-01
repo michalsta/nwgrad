@@ -106,7 +106,7 @@ jobs:
     name: Wheels ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     env:
-      USE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.ccache }}
+      USE_CCACHE: false   # reference build for #63: never ccache
     strategy:
       fail-fast: false
       matrix:
