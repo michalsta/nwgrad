@@ -4086,13 +4086,32 @@ handed the path as a Hirschberg run leaves one (`hops_` from `hb_start_*`, `hirs
 
 **Placement (zero cost for non-users).**  `kbest.cpp` is a unit of its own, linked LAST
 (`UNIT_OFFSET` ends with `kbest`; the .ld scripts regenerated); the extension defines
-`NWGRAD_KBEST_EXTERN`, so the bindings see the declarations only.  The engine units neither call
-nor compile it.  The one change to engine headers is `friend struct NwKBestAccess;` in Aligner (a
-declaration: no member, no code), through which the unit reads tables, weights, the fill's end, and
-sets the held path.  The bindings read a SeqPair's params through `visit` + the inline
-`BatchEngine::params()` and otherwise call only SeqPairT members main's bindings already call (not
-`kernel()`, whose engine copy main's link drops: the pair's enumeration runs `kernel="auto"`, the
-tables being bit-exact across levels anyway).
+`NWGRAD_KBEST_EXTERN`, so the bindings see `kbest.hpp`'s declarations only (no Aligner there: gap
+model and mode cross as ints).  The engine units neither call nor compile it.  Three things were
+needed, each found by the farm twins' map compare (`mapcmp.py`) against main:
+- **Its own Aligner.**  kbest.cpp includes `aligner.hpp` and `kbest_core.inl` inside an anonymous
+  namespace (the standard library, params, DP buffer, dispatch table and thread helpers included
+  first, so they stay global and shared).  Every Aligner function the unit instantiates then has
+  internal linkage and lives in its block.  With shared COMDAT copies (the first cut), wherever gcc
+  inlined differently in this unit it referenced an out-of-line engine function main's link drops
+  (--gc-sections); the linker kept the engine unit's copy (the first wins) and the engine code after
+  it moved: `Aligner<Linear, Local, Full, int16_t>::int_bound_check_` in engine_i64 on aarch64, 306
+  functions moved mod 4096 (the same function #46 hit), and `Aligner<Linear, Local, Full,
+  double>::run_tb_` in batch_soft_defer.
+- **No shared_ptr control block in the bindings.**  `RankedAlignment`'s copy / move / destructor
+  are out of line (kbest.inl): copied inline in py_exports they made the bindings, linked before
+  batch_soft_defer, the first instantiator of `_Sp_counted_base::_M_destroy` and `_Sp_counted_ptr<
+  nullptr_t>::_M_dispose`, and the soft unit's block lost those 64 bytes (317 functions moved).
+- **One friend.**  `friend struct NwKBestAccess;` in Aligner (a declaration: no member, no code),
+  through which the core reads tables, weights and the fill's end, and sets the held path.  The
+  bindings read a SeqPair's params through `visit` + the inline `BatchEngine::params()` and otherwise
+  call only SeqPairT members main's bindings already call (not `kernel()`, whose engine copy main's
+  link drops: the pair's enumeration runs `kernel="auto"`; the tables are bit-exact across levels).
+Result (c4f2bbb vs main 84359d0, x86 and aarch64, both layouts): the five engine units and
+batch_soft_defer 0 size changes, 0 moved mod 4096, 0 missing / extra; level units only static
+constructors and `.text.unlikely` cold splits moved (outside the blocks); instructions identical but
+for data offsets (aarch64 `ldr [x, #off]` vs `[x]`) and cold clones' trailing padding.  The unit
+costs 5.2 MB of .so (x86 release: 65.6 -> 70.8 MB, +7.9 %; its own Aligner instantiations).
 
 **Tests.** `tests/Python/test_kbest.py`: an exhaustive oracle (every graph path of every mode, scored
 move by move; lengths <= 4, every free-end set, empty sides, tracks K = 2, a length-6 prefix) against
