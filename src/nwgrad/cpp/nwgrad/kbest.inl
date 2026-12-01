@@ -58,6 +58,13 @@ std::pair<size_t, size_t> KBestT<T>::bookkeeping() const noexcept {
     return run_ ? run_->bookkeeping() : std::pair<size_t, size_t>{0, 0};
 }
 
+template <class T> KBestAlignmentT<T>::KBestAlignmentT() = default;
+template <class T> KBestAlignmentT<T>::KBestAlignmentT(const KBestAlignmentT&) = default;
+template <class T> KBestAlignmentT<T>::KBestAlignmentT(KBestAlignmentT&&) noexcept = default;
+template <class T> KBestAlignmentT<T>& KBestAlignmentT<T>::operator=(const KBestAlignmentT&) = default;
+template <class T> KBestAlignmentT<T>& KBestAlignmentT<T>::operator=(KBestAlignmentT&&) noexcept = default;
+template <class T> KBestAlignmentT<T>::~KBestAlignmentT() = default;
+
 template <class T>
 std::pair<std::string, std::string> KBestAlignmentT<T>::aligned() const {
     const std::string& sym = prob_->params.matrix.alphabet().symbols();

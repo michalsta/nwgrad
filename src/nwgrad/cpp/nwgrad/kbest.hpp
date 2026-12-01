@@ -78,6 +78,15 @@ struct KBestProblem {
 template <class T>
 class KBestAlignmentT {
 public:
+    // Out of line (kbest.inl): the bindings copy and move these, and an inline copy would make
+    // them, not the units linked after them, instantiate shared_ptr's control-block functions,
+    // moving those units' code (seen: batch_soft_defer's block, 64 bytes on x86).
+    KBestAlignmentT();
+    KBestAlignmentT(const KBestAlignmentT&);
+    KBestAlignmentT(KBestAlignmentT&&) noexcept;
+    KBestAlignmentT& operator=(const KBestAlignmentT&);
+    KBestAlignmentT& operator=(KBestAlignmentT&&) noexcept;
+    ~KBestAlignmentT();
     double score() const noexcept { return score_; }
     size_t rank() const noexcept { return rank_; }
     std::pair<int, int> start() const noexcept { return {i0_, j0_}; }
