@@ -16,10 +16,10 @@ SECTIONS
     KEEP(*(.text.unlikely.nwgrad_placement_shift))
     . = ALIGN(4096); KEEP(*(.text.nwgrad_placement_shift)) *engine_f32.cpp.o(.text._Z*) *engine_f64.cpp.o(.text._Z*) *engine_i16.cpp.o(.text._Z*) *engine_i32.cpp.o(.text._Z*) *engine_i64.cpp.o(.text._Z*)
     . = ALIGN(4096); *py_exports.cpp.o(.text._Z* .text.Py*)
-    . = ALIGN(4096); *level_neon.cpp.o(.text._Z*)
+    . = ALIGN(4096); *level_neon.cpp.o(.text._Z*) *level_neon_p*.cpp.o(.text._Z*)
     . = ALIGN(4096); *level_neon_soft.cpp.o(.text._Z*)
     . = ALIGN(4096); *level_neon_inter.cpp.o(.text._Z*)
-    . = ALIGN(4096); *level_neon_sg.cpp.o(.text._Z*)
+    . = ALIGN(4096); *level_neon_sg.cpp.o(.text._Z*) *level_neon_sg_p*.cpp.o(.text._Z*)
     . = ALIGN(4096); *batch_soft_defer.cpp.o(.text._Z*)
     . = ALIGN(4096);
   }

@@ -17,6 +17,7 @@ groups: finer: the engine code of each (scalar type, gap model, mode), the engin
 Matching is on -ffunction-sections names (.text._Z<mangled>); the cold splits (.text.unlikely.*), static
 constructors and the runtime/library objects stay in .text.  A function matched twice goes to the first.
 """
+import re
 import sys
 
 # The engine units (engine_<type>.cpp, split from py_exports.cpp): ONE block, in link order, starting where
@@ -74,6 +75,16 @@ def at(off):
     return f" . += {off};" if off else ""
 
 
+# The big level units (level_<isa>.cpp, level_<isa>_sg.cpp) compile in parts in the extension
+# (CMakeLists.txt NWGRAD_LEVEL_PARTS): nwgrad_level_parts/<unit>_p<mask>.cpp.o, one per part.  A unit's
+# patterns match the whole unit's object and its parts' objects.
+SPLIT = re.compile(r"^level_[a-z0-9]+(_sg)?$")
+
+
+def unit_objs(u):
+    return [f"*{u}.cpp.o", f"*{u}_p*.cpp.o"] if SPLIT.match(u) else [f"*{u}.cpp.o"]
+
+
 def units(table=UNIT_OFFSET, mode="units"):
     out = [HEAD.format(mode=mode, grpnote="")]
     for u, off in table:
@@ -82,7 +93,7 @@ def units(table=UNIT_OFFSET, mode="units"):
             out.append(f"    . = ALIGN(4096);{at(off)} KEEP(*(.text.nwgrad_placement_shift)) {objs}")
             continue
         pat = ".text._Z* .text.Py*" if u == "py_exports" else ".text._Z*"
-        out.append(f"    . = ALIGN(4096);{at(off)} *{u}.cpp.o({pat})")
+        out.append(f"    . = ALIGN(4096);{at(off)} " + " ".join(f"{o}({pat})" for o in unit_objs(u)))
     out.append(TAIL)
     return out
 
@@ -101,11 +112,11 @@ def groups():
     out.append("    . = ALIGN(4096); *py_exports.cpp.o(.text._Z* .text.Py*)")
     for lv in LEVELS:
         for u in UNITS:
-            obj = f"*level_{lv}{u}.cpp.o"
+            obj = unit_objs(f"level_{lv}{u}")
             for t in TYPES:
                 grp = "KEEP(*(.text.nwgrad_placement_shift_grp)) " if (lv, u, t) == ("avx2", "_inter", "f") else ""
-                out.append(f"    . = ALIGN(4096);{at(GROUP_OFFSET.get((lv, u, t), 0))} {grp}{obj}(.text._Z*[a-z_]I{t}[LE]*)")
-            out.append(f"    . = ALIGN(4096); {obj}(.text._Z*)")
+                out.append(f"    . = ALIGN(4096);{at(GROUP_OFFSET.get((lv, u, t), 0))} {grp}" + " ".join(f"{o}(.text._Z*[a-z_]I{t}[LE]*)" for o in obj))
+            out.append(f"    . = ALIGN(4096); " + " ".join(f"{o}(.text._Z*)" for o in obj))
     out.append("    . = ALIGN(4096); *batch_soft_defer.cpp.o(.text._Z*)")
     out.append(TAIL)
     return out
