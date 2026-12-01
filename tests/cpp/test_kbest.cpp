@@ -29,7 +29,7 @@ void check_first(const std::string& a, const std::string& b, const AlignParams& 
     al.compute_viterbi(buf);
     AlignParams g = AlignParams::zeros_like(p);
     al.hard_grad(buf, g);
-    KBestT<T> kb(a, b, p, GM, AM);
+    KBestT<T> kb(a, b, p, static_cast<int>(GM), static_cast<int>(AM));
     const auto first = kb.next();
     REQUIRE(first);
     REQUIRE(first->score() == al.score());
@@ -48,7 +48,7 @@ TEST_CASE("k-best: every global path once, best first", "[kbest]") {
     for (double go : {0.0, 2.0}) {
         const AlignParams p = kb_params(go);
         for (auto gm : {GapModel::Linear, GapModel::Affine}) {
-            KBestT<double> kb("ACG", "AGTC", p, gm, AlignMode::Global);
+            KBestT<double> kb("ACG", "AGTC", p, static_cast<int>(gm), static_cast<int>(AlignMode::Global));
             std::set<std::pair<std::pair<int, int>, std::vector<uint8_t>>> seen;
             double last = 1e300;
             size_t k = 0;
@@ -79,7 +79,7 @@ TEST_CASE("k-best: #1 is the traceback's path, with its gradient", "[kbest]") {
 }
 
 TEST_CASE("k-best: a guide band is refused", "[kbest]") {
-    REQUIRE_THROWS_AS(KBestT<double>("AC", "AG", kb_params(1.0), GapModel::Affine, AlignMode::Global,
+    REQUIRE_THROWS_AS(KBestT<double>("AC", "AG", kb_params(1.0), static_cast<int>(GapModel::Affine), static_cast<int>(AlignMode::Global),
                                      kSgGlocal, kBackendAuto, {}, {}, 2),
                       std::invalid_argument);
 }

@@ -600,7 +600,8 @@ static KBestIter<T> kbest_of_pair(SeqPairT<T>& self, nb::handle max_count, nb::h
     std::optional<KBestT<T>> g;
     {
         nb::gil_scoped_release rel;
-        g.emplace(a, b, p, self.gap_model(), self.align_mode(), sg, kBackendAuto, std::move(tk), std::move(gk));
+        g.emplace(a, b, p, static_cast<int>(self.gap_model()), static_cast<int>(self.align_mode()), sg, kBackendAuto,
+                  std::move(tk), std::move(gk));
     }
     return kbest_iter(std::move(*g), max_count, min_score);
 }
@@ -708,7 +709,8 @@ static void bind_kbest(nb::module_& m, const char* sfx_cls, const char* sfx_fn) 
             std::optional<KBestT<T>> g;
             {
                 nb::gil_scoped_release rel;
-                g.emplace(seq_a, seq_b, params, gm, ms.am, ms.sg, be, std::move(tk), std::move(gk), band);
+                g.emplace(seq_a, seq_b, params, static_cast<int>(gm), static_cast<int>(ms.am), ms.sg, be, std::move(tk),
+                          std::move(gk), band);
             }
             return kbest_iter(std::move(*g), max_count, min_score);
         },

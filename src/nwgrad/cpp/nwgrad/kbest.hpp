@@ -9,13 +9,19 @@
 // bit for bit.  Every mode (Global, Local, Glocal and the semi-global free ends), both gap
 // models, the Full band, every scalar type the extension exposes.
 //
-// Declarations only: the bodies are in kbest.inl, included at the end of this header for
-// header-only use.  The Python extension defines NWGRAD_KBEST_EXTERN and compiles them in a
-// unit of their own (kbest.cpp), linked last, which only its bindings call: nothing in the
-// engine units reaches it (AGENTS.md, "Code placement").
+// The interface: nothing here needs the Aligner (gap model and mode are passed as the ints of
+// GapModel / AlignMode).  The bodies are in kbest.inl (the interface) and kbest_core.inl (the
+// enumeration over an Aligner), included at the end of this header for header-only use.  The
+// Python extension defines NWGRAD_KBEST_EXTERN and compiles them in a unit of their own
+// (kbest.cpp), linked last, which only its bindings call; that unit compiles its OWN copy of the
+// Aligner, with internal linkage, so it shares no function with the engine units at all
+// (AGENTS.md, "Code placement" and "k-best alignments").
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <span>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -23,15 +29,47 @@
 #include <vector>
 
 #include "align_params.hpp"
-#include "aligner.hpp"
-
-#include <atomic>
+#include "simd_levels.hpp"   // kSg*, kBackendAuto
 
 // The live enumerations (each holds its score tables): tests check they are freed.
 inline std::atomic<long>& nw_kbest_live_runs() noexcept { static std::atomic<long> c{0}; return c; }
 
-template <class T> struct KBestProblem;   // the pair, its params and the gradient's aligner
-template <class T> struct KBestRunBase;   // the fill and the enumeration (per gap model, mode)
+// One path as the enumeration reports it (moves from the start: 0 diagonal, 1 gap in B, 2 gap in A).
+struct KBestPathOut {
+    double score = 0;
+    int i0 = 0, j0 = 0, i1 = 0, j1 = 0;
+    std::vector<uint8_t> moves;
+};
+// The enumeration (the fill and its bookkeeping, per gap model and mode: kbest_core.inl).
+template <class T>
+struct KBestRunBase {
+    virtual ~KBestRunBase() = default;
+    virtual bool next(KBestPathOut& out, size_t k) = 0;
+    virtual std::pair<size_t, size_t> bookkeeping() const = 0;
+};
+// A path's hard gradient (an aligner set to the problem: kbest_core.inl).
+template <class T>
+struct KBestGradBase {
+    virtual ~KBestGradBase() = default;
+    virtual void hard_grad(int i0, int j0, const std::vector<uint8_t>& mv, AlignParams& g) = 0;
+};
+// The pair, its params and settings, shared by the enumeration and every yielded alignment.
+template <class T>
+struct KBestProblem {
+    std::vector<uint8_t> a, b;
+    AlignParams params;
+    std::vector<uint16_t> track, gap_track;
+    int gm = 1, am = 0;                          // GapModel / AlignMode as ints
+    int sg = kSgGlocal;
+    std::mutex mu;                               // grad and its cache
+    std::unique_ptr<KBestGradBase<T>> grad;
+    explicit KBestProblem(const AlignParams& p) : params(p) {}
+    template <class Al> void configure(Al& al) const {
+        al.set_free_ends(sg);
+        al.set_problem(std::span<const uint8_t>(a), std::span<const uint8_t>(b), params, 0, {},
+                       std::span<const uint16_t>(track), std::span<const uint16_t>(gap_track));
+    }
+};
 
 // One alignment the enumeration yielded: its score (accumulated in the DP's own precision
 // and order, as the table holds it), its rank (1-based), where it starts and ends in the DP
@@ -58,7 +96,6 @@ public:
 
 private:
     template <class> friend class KBestT;
-    template <class, GapModel, AlignMode> friend struct KBestRun;
     double score_ = 0;
     size_t rank_ = 0;
     int i0_ = 0, j0_ = 0, i1_ = 0, j1_ = 0;
@@ -74,11 +111,12 @@ private:
 template <class T>
 class KBestT {
 public:
-    // free_ends: kSgFree* bits (Glocal only; kSgGlocal is glocal's); kernel: the fill's
+    // gap_model / mode: static_cast<int>(GapModel / AlignMode); free_ends: kSgFree* bits
+    // (Glocal only; kSgGlocal is glocal's); kernel: the fill's
     // backend (results are bit-exact across backends).  track / gap_track as SeqPair's
     // (empty: untracked, unless params has K > 1 sets).  band > 0 throws: Full only.
-    KBestT(std::string_view a, std::string_view b, const AlignParams& params, GapModel gm,
-           AlignMode am, int free_ends = kSgGlocal, int kernel = kBackendAuto,
+    KBestT(std::string_view a, std::string_view b, const AlignParams& params, int gap_model,
+           int mode, int free_ends = kSgGlocal, int kernel = kBackendAuto,
            std::vector<uint16_t> track = {}, std::vector<uint16_t> gap_track = {}, int band = 0);
     KBestT(KBestT&&) noexcept;
     KBestT& operator=(KBestT&&) noexcept;
@@ -101,6 +139,8 @@ private:
     bool done_ = false;
 };
 
-#if !defined(NWGRAD_KBEST_EXTERN) || defined(NWGRAD_KBEST_UNIT)
+#if !defined(NWGRAD_KBEST_EXTERN)
+#include "aligner.hpp"
+#include "kbest_core.inl"
 #include "kbest.inl"
 #endif
