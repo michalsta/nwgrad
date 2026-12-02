@@ -183,7 +183,7 @@ jobs:
         if: env.USE_CCACHE == 'true'
         with:
           id: wheels-${{ matrix.id }}
-          max-size: 2G
+          max-size: 256M   # ~40 MiB per job seen
           restore: ${{ !startsWith(github.ref, 'refs/tags/') }}
           launcher: false
 

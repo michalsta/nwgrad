@@ -22,9 +22,12 @@ permissions:
 # and keep its directory across runs with actions/cache: a PR restores its own latest save,
 # else main's newest.  Each save is trimmed to the objects that run used, and older saves of
 # the same id on the same ref are deleted, so the repository's 10 GB cache budget holds about
-# one build per job and ref.  Not cached: the sdist job (it builds in a fresh temporary copy
-# of the source, so every path in the preprocessed text differs and nothing could hit) and the
-# header-only sanitizer job (three small units, under a minute).
+# one build per job and ref (2026-12: ~3 GB for all of them).  max-size is about twice the
+# largest trimmed cache seen per job.  Not cached: the TSan jobs (5-10 min of build against
+# 55-60 min of tests: a warm cache would not shorten the run, only spend ~300 MB of budget), the
+# sdist job (it builds in a fresh temporary copy of the source, so every path in the
+# preprocessed text differs and nothing could hit) and the header-only sanitizer job (three
+# small units, under a minute).
 
 jobs:
   sdist:
@@ -81,7 +84,7 @@ jobs:
       - uses: ./.github/actions/ccache-setup
         with:
           id: ci-cpp-${{ matrix.compiler }}
-          max-size: 3G
+          max-size: 1G
 
       # The C++ test binary is not reachable through the Python package, so it
       # only ever runs here: SeqPair/SeqPairBatch from C++, Aligner::alignment(),
@@ -131,7 +134,7 @@ jobs:
       - uses: ./.github/actions/ccache-setup
         with:
           id: ci-arm
-          max-size: 3G
+          max-size: 1G
 
       - name: Configure
         run: >
@@ -230,7 +233,7 @@ jobs:
       - uses: ./.github/actions/ccache-setup
         with:
           id: ci-windows
-          max-size: 3G
+          max-size: 1G
 
       # Debug, like the Linux job: nwgrad_ext is in the default target, so this also
       # links the extension against python311.lib with MinGW ld.
@@ -325,7 +328,7 @@ jobs:
       - uses: ./.github/actions/ccache-setup
         with:
           id: ci-asan-${{ matrix.compiler }}
-          max-size: 3G
+          max-size: 1G
 
       # The DP indexes a raw double* with encoded sequence indices and the batch
       # code hands spans across threads, so out-of-bounds reads here would be
@@ -389,11 +392,6 @@ jobs:
       # randomization can place a mapping inside them; older runtimes then die at
       # startup with "FATAL: ThreadSanitizer: unexpected memory mapping" before a
       # single test runs.  28 bits is the long-standing safe value.
-      - uses: ./.github/actions/ccache-setup
-        with:
-          id: ci-tsan-${{ matrix.compiler }}
-          max-size: 3G
-
       - name: Narrow mmap ASLR for TSan
         run: sudo sysctl vm.mmap_rnd_bits=28
 
@@ -409,9 +407,6 @@ jobs:
 
       - name: Build
         run: cmake --build build-tsan --target nwgrad_tests -j2   # as the ASan build: memory
-
-      - uses: ./.github/actions/ccache-save
-        if: ${{ !cancelled() }}
 
       - name: Test
         run: ctest --test-dir build-tsan --output-on-failure -j"$(nproc)"
@@ -436,7 +431,7 @@ jobs:
       - uses: ./.github/actions/ccache-setup
         with:
           id: ci-release-gcc
-          max-size: 1G
+          max-size: 256M
 
       - name: Install
         run: pip install -e ".[dev]"
@@ -478,7 +473,7 @@ jobs:
       - uses: ./.github/actions/ccache-setup
         with:
           id: ci-pysan-${{ matrix.sanitizer }}
-          max-size: 3G
+          max-size: 1G
 
       # -fno-sanitize-recover=all (set in CMakeLists) is what makes this worth
       # anything: UBSan otherwise prints a diagnostic, carries on, and lets pytest
@@ -547,7 +542,7 @@ jobs:
       - uses: ./.github/actions/ccache-setup
         with:
           id: ci-release-gcc   # python (3.11)'s, restored only
-          max-size: 1G
+          max-size: 256M
 
       - name: Install
         run: pip install -e ".[dev]"
