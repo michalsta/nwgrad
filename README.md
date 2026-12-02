@@ -23,11 +23,13 @@ params = params + 0.01 * grad   # every matrix cell and all four gap costs move 
   instruction set is a speed knob, never a correctness one. Batches run on all cores;
   measured at 6.4 billion DP cells per second on a 16-thread laptop CPU (Intel
   i7-11850H, AVX-512, float32).
-- **Linear memory for long sequences.** Past about 5800 × 5800 cells (8200 × 8200 for float64 global), affine
-  alignment defaults to Hirschberg (Myers–Miller) traceback, which keeps O(m+n)
-  state instead of O(m×n) tables (below that, a one-byte-per-cell pointer table is
-  faster): titin (35,991 residues) aligned against itself needs about 0.9 MB of DP
-  memory per thread rather than 3.9 GB.
+- **Near-linear memory for long sequences.** Under the default `traceback="auto"`,
+  long affine pairs use the `"grid"` traceback: the exact pointer-table result at about
+  the cost of a score-only pass, in O(k·(m+n)) memory (about 15 MB for 10,000 residues
+  at float64) instead of O(m×n) tables; local pairs up to about 5800 × 5800 cells keep
+  a one-byte-per-cell pointer table, which is faster there. For the smallest footprint,
+  `traceback="hirschberg"` (Myers–Miller) keeps O(m+n) state: titin (35,991 residues)
+  aligned against itself needs about 0.9 MB of DP memory per thread.
 - **Built for training loops.** Sequences are validated and encoded once and reused
   across steps. After a parameter update, banded re-alignment around the previous
   path costs O(length × bandwidth) instead of a full O(m × n) DP.
@@ -65,7 +67,8 @@ params = nwgrad.AlignParams(BLOSUM62,
 
 sp = nwgrad.SeqPair("PLEASANTLY", "MEANLY", params,
                     gap_model="affine",     # or "linear"
-                    mode="global",          # or "local"
+                    mode="global",          # or "local", "glocal", "overlap",
+                                            #   "semiglobal" (with free_ends=...)
                     grad_mode="hard")       # or "soft", or "none"
 
 score, grad = sp.score_and_grad()
@@ -125,8 +128,9 @@ objectives that weight each pair differently.
 - **The k best alignments.** `nwgrad.alignments(a, b, params, mode=...)` yields the
   distinct alignments best first, lazily, each with its score, strings, coordinates and
   (on access) gradient; see [`alignments()`](docs/api.md#the-k-best-alignments-alignments).
-- **Stateless one-offs.** Twelve functions (`nw_score`, `sw_affine_grad`,
-  `nw_affine_soft_grad`, …) align a single pair without keeping any state.
+- **Stateless one-offs.** Functions such as `nw_score`, `sw_affine_grad`,
+  `glocal_affine_soft_grad` and `semiglobal_grad` (each in several precisions) align a
+  single pair without keeping any state.
 - **C++.** `python -m nwgrad --include` prints the path to the header-only library.
 
 ## Documentation
