@@ -1,0 +1,56 @@
+name: AVX-512 release fuzz (throwaway)
+
+on:
+  pull_request:
+
+jobs:
+  fuzz:
+    name: AVX-512 score fuzz (${{ matrix.compiler }}, try ${{ matrix.try }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+        try: [1, 2]
+    env:
+      CC: ${{ matrix.compiler == 'gcc' && 'gcc' || 'clang' }}
+      CXX: ${{ matrix.compiler == 'gcc' && 'g++' || 'clang++' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: CPU
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          nproc
+          grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx512|avx2|fma|bmi2)' | sort | tr '\n' ' '; echo
+          $CXX --version | head -1
+          if ! grep -qw avx512f /proc/cpuinfo || ! grep -qw avx512bw /proc/cpuinfo || ! grep -qw avx512dq /proc/cpuinfo || ! grep -qw avx512vl /proc/cpuinfo; then
+            echo "::error::this runner has no AVX-512 (F/BW/DQ/VL): nothing to validate"; exit 1
+          fi
+      - name: Configure and build (Release)
+        run: |
+          pip install "nanobind>=3.0"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNWGRAD_BUILD_BENCHMARKS=OFF \
+            -Dnanobind_DIR="$(python -m nanobind --cmake_dir)"
+          cmake --build build -j"$(nproc)" --target nwgrad_tests nwgrad_header_tests
+      - name: ctest (Release)
+        run: ctest --test-dir build --output-on-failure -j"$(nproc)"
+      - name: Extended score fuzz, NWGRAD_ISA=avx512
+        run: |
+          cd build
+          time NWGRAD_SCORE_FUZZ=20000 NWGRAD_ISA=avx512 ./nwgrad_tests "[score]"
+      - name: Extended score fuzz, NWGRAD_ISA=avx512, twopass variant
+        run: |
+          cd build
+          time NWGRAD_SCORE_FUZZ=20000 NWGRAD_ISA=avx512 NWGRAD_SCORE_VARIANT=twopass ./nwgrad_tests "[score]"
+      - name: Python suite at avx512 (non-editable install)
+        if: matrix.compiler == 'gcc'
+        run: |
+          pip install ".[dev]"
+          cd /tmp
+          python -c "import nwgrad; print(nwgrad.__file__, nwgrad.simd_isa(), nwgrad.compiled_with())"
+          python -c "import nwgrad; nwgrad.set_isa_level('avx512'); print(nwgrad.get_isa_level())"
+          NWGRAD_FORCE_KERNEL=avx512 python -m pytest $GITHUB_WORKSPACE/tests/Python -q -p no:cacheprovider
