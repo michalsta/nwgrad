@@ -1,5 +1,189 @@
 # Release validation
 
+## 0.8 release validation
+
+Checked on 2026-12-02 against candidate
+`562706f4fb6c9ad79fccff42a0ba240115450ecd` (`main`, the merge of #62). The
+release branch (#66) changes no code on top of it: the version (0.7.0 to 0.8.0),
+`CHANGELOG.md`, documentation, two docstrings and a pinned `cibuildwheel==4.3.5`
+in the Wheels workflow. The checks below therefore ran against `562706f`, and
+the installed packages report version 0.7.0. The final release commit got only
+the install and smoke test listed under "Release commit".
+
+CI on `562706f` passed: the CI workflow (16/16 jobs) and the Wheels workflow,
+whose `main` runs only build the wheels. The tested wheels come from the Wheels
+run of #62 (run 46695434113, all wheel and wheel-test jobs green). Its source
+(`src/`, `tests/`, `CMakeLists.txt`, `pyproject.toml`) is identical to
+`562706f`; only CI files and `AGENTS.md` differ. Every wheel was installed
+non-editably into a fresh virtual environment and imported from
+`site-packages`; the Python suite ran from a `git archive` copy of the candidate.
+The extension in every wheel reports `gcc 14.2.1 20250110 (Red Hat 14.2.1-11)`.
+
+Hosts: skynet (KVM guest, AMD Opteron 6380, Arch Linux), wloczykij (AMD Opteron
+6380, Gentoo), cudak (Intel Xeon X5690, Gentoo; no AVX), nighthaven (Intel Core
+i5-12500, Gentoo), spot (Apple M1, Fedora Asahi Remix 44, kernel
+7.2.12 aarch64) and four GitHub-hosted `ubuntu-latest` runners with AVX-512.
+solace (AVX-512) was not available. Fleet C++ builds used Gentoo GCC 16.2.1 and
+Clang 22.1.8, CMake 4.3.4 and Ninja 1.13.2, in `Release` with
+`-DNWGRAD_BUILD_BENCHMARKS=OFF`.
+
+### Python suite against the installed wheels
+
+| Host, wheel | Kernel (`NWGRAD_FORCE_KERNEL`) | Result |
+|---|---|---|
+| nighthaven, cp314 manylinux x86-64 (auto: avx2) | default | 7,449 passed, 47 skipped |
+| | `avx2`, `sse4`, `sse2` | 7,448 passed, 48 skipped (each) |
+| | `scalar_fallback` | 7,437 passed, 59 skipped |
+| skynet, cp314 manylinux x86-64 (auto: sse4) | default, `sse2`, `sse4` | 6,943 passed, 45 skipped (each) |
+| | `scalar_fallback` | 6,932 passed, 56 skipped |
+| skynet, cp310 manylinux x86-64 | default | 6,943 passed, 45 skipped |
+| | `simd` (every level) | 13,886 passed, 90 skipped |
+| wloczykij, cp313 manylinux x86-64 (auto: sse4) | default, `sse2`, `sse4` | 6,943 passed, 45 skipped (each) |
+| | `scalar_fallback` | 6,932 passed, 56 skipped |
+| | `simd` | 13,886 passed, 90 skipped |
+| spot (Fedora), cp314 manylinux aarch64 (auto: neon) | default, `neon`, `simd` | 6,433 passed, 47 skipped (each) |
+| | `scalar_fallback` | 6,422 passed, 58 skipped |
+| GitHub runners, AVX-512, non-editable install of the candidate, CPython 3.12.16 | `avx512` | 7,949 passed, 55 skipped (two runs) |
+
+The 45 skips on skynet are: 27 integer-type grid cases with non-integral
+parameters, 7 + 6 checks whose optimal alignment is not unique, 2 linear-gap
+Hirschberg coordinate cases, 2 sdist-content checks (`build` was not installed
+in the test environment; the sdist was checked separately below) and 1 tuning
+check that applies only to AVX2/AVX-512. Pass counts differ between hosts
+because tests are parametrized over the levels the CPU offers.
+
+Command, per kernel, from the unpacked candidate:
+
+```bash
+python -m pytest tests/Python -q -p no:cacheprovider
+NWGRAD_FORCE_KERNEL=<kernel> python -m pytest tests/Python -q -p no:cacheprovider
+```
+
+### C++ suite and extended score fuzz
+
+`[score]` runs every backend the CPU offers in each run, whatever `NWGRAD_ISA`
+says, so the assertion count does not change with it. It still ran once per
+level, as the 0.6 procedure did.
+
+| Host, build | Check | Result |
+|---|---|---|
+| cudak, GCC 16.2.1 | `ctest -j4` (incl. header-only consumer) | 17/17 passed |
+| | `[score]` at `NWGRAD_SCORE_FUZZ=20000`, `NWGRAD_ISA=scalar_fallback`, `sse2`, `sse4` | 3,185,132 assertions in 8 test cases, each passed |
+| wloczykij, Clang 22.1.8 | `ctest -j4` | 17/17 passed |
+| | `[score]`, `scalar_fallback`, `sse2`, `sse4` | 3,185,021 assertions, each passed |
+| nighthaven, cudak's GCC 16.2.1 binary | full `nwgrad_tests` (auto: avx2) | 6,234,271 assertions in 227 test cases passed |
+| | `[simd]`, `[traceback]`, `[tracks]` at `avx2` | 310,938 / 3,418,428 / 176,505 assertions passed |
+| | `[score]`, `avx2`, `sse4` | 4,150,071 assertions, each passed |
+| GitHub runners, GCC 15.2.0 (2 runs) | `ctest -j` (17 tests, incl. `*_avx512`) | 17/17 passed |
+| | `[score]`, `avx512`, fused and `NWGRAD_SCORE_VARIANT=twopass` | 7,034,809 assertions, each passed |
+| GitHub runners, Clang 21.1.8 (2 runs) | `ctest -j` | 17/17 passed |
+| | `[score]`, `avx512`, fused and `twopass` | 6,074,698 assertions, each passed |
+| spot (Fedora), cross-built aarch64 binary | `nwgrad_tests` (neon) | 4,480,555 assertions in 227 test cases passed |
+| | `nwgrad_header_tests` | 2,623 assertions in 5 test cases passed |
+| | `[simd]`, `[traceback]`, `[tracks]` at `neon` | 300,682 / 1,709,259 / 176,505 assertions passed |
+| | `[score]`, `neon`, `scalar_fallback` | 2,700,007 assertions, each passed |
+
+```bash
+ctest --test-dir build --output-on-failure -j4
+NWGRAD_SCORE_FUZZ=20000 NWGRAD_ISA=<level> ./build/nwgrad_tests "[score]"
+```
+
+The four AVX-512 runners were two AMD EPYC 9V45, one AMD EPYC 9V74 and one
+Intel Xeon 6975P-C. Each job's log shows `avx512f`, `avx512cd`, `avx512bw`,
+`avx512dq`, `avx512vl`, `avx512ifma`, `avx512vbmi`, `avx512vbmi2`,
+`avx512vnni`, `avx512bitalg` and `avx512vpopcntdq` in `/proc/cpuinfo`, and the
+job fails if F/BW/DQ/VL are missing. The installed extension there reported
+`avx512 gcc 15.2.0`. The jobs ran from a throwaway draft PR (#65, closed) whose
+branch, `ci/avx512-fuzz-080`, replaced the two workflows with one that builds
+and runs only these checks.
+
+The aarch64 test binaries were cross-built on cudak with the wheel's own
+compiler (gcc-toolset-14 14.2.1-11, rebuilt as an x86-64 to aarch64 cross)
+against a sysroot taken from the `manylinux_2_28_aarch64` image, then copied
+to spot. Nothing was compiled on spot.
+
+### Sanitizers
+
+On cudak with Clang 22.1.8, a `Release` build with `-DNWGRAD_SANITIZE=ON`
+(ASan+UBSan, `-fno-sanitize-recover=all`) was compiled through the build queue
+and run outside it, with `UBSAN_OPTIONS=print_stacktrace=1` and
+`ASAN_OPTIONS=detect_stack_use_after_return=1` as in CI:
+
+| Check | Result |
+|---|---|
+| `ctest -j4`, including the header-only consumer | 17/17 passed |
+| `[score]` at `NWGRAD_SCORE_FUZZ=2000` | 327,413 assertions in 8 test cases passed |
+
+CI's sanitizer jobs cover the GCC and Clang `Debug` builds. A GCC 16 `Release`
+sanitizer build on wloczykij was stopped unfinished after 95 minutes, so it gave
+no result.
+
+### Consumers
+
+| Consumer | Environment | Result |
+|---|---|---|
+| DiscrimAlign `main` (BioGeMT, `59d25c2`) fast tests, cp314 wheel on skynet, Python 3.14.8, numpy 2.5.5, scipy 1.18.1, scikit-learn 1.9.1 | its `pyproject` filters (nwgrad deprecations are errors) | 1,152 passed, 31 deselected, 1 expected failure |
+| | the same with `-W error::DeprecationWarning` | 1,152 passed, 31 deselected, 1 expected failure |
+| PosimiR `nwgrad` branch (`michalsta/PosimiR`, `8c94f7b`), cp312 wheel on skynet, Python 3.12.14, numpy 1.26.4, numba 0.68.1, scikit-learn 1.9.1 | `pytest tests -q` | 100 passed |
+
+DiscrimAlign's command was
+`pytest tests -q -m 'not slow' --ignore=tests/test_mirbench.py`. Its 20
+warnings are scikit-learn `FutureWarning`s, none from nwgrad. `59d25c2`
+contains the port to the pair constructor (PR #18). Neither consumer calls
+the API removed in 0.8 (`add_many`, `align_full`, `realign_banded`,
+`compute_grad` on a pair, `drop_dp`, `dp_valid`); only DiscrimAlign's
+untracked local `dist/` directory mentions `add_many`. Both checkouts were
+exported with `git archive`, not modified.
+
+### sdist
+
+`python -m build --sdist` on the candidate gave `nwgrad-0.7.0.tar.gz`,
+byte-identical (SHA-256 `72cf13a8…`) to the sdist artifact of the #62 Wheels
+run. It contains 79 entries: `CMakeLists.txt`, `LICENSE`, `PKG-INFO`,
+`pyproject.toml`, `README.md` and the `src/` tree, which matches `git ls-tree`
+of `src/` file for file. Built and installed from that sdist on cudak (host
+GCC 16.2.1, Python 3.14.10; the extension reports `sse4 gcc 16.2.1`), the
+Python suite gave:
+
+| Kernel | Result |
+|---|---|
+| default (sse4), `sse4` | 6,943 passed, 45 skipped (each) |
+| `scalar_fallback` | 6,932 passed, 56 skipped |
+
+### Release commit
+
+The release PR, #66, was still open at head
+`7cdef50c470c8d3f3480ecb0267a7ec4999fb0a3` (`562706f` plus the changes listed at
+the top). Its Wheels run (46895988332) passed: every wheel and the sdist
+built, and the four wheel-test jobs (manylinux x86-64, aarch64, macOS arm64,
+Windows) passed. Its cp314 manylinux x86-64 wheel, installed non-editably on
+skynet, reports `0.8.0` and `sse4 gcc 14.2.1`, and the Python suite from a `git archive` of
+`7cdef50` gave 6,943 passed, 45 skipped. Its wheel tags are the same as the
+candidate's (cp310 to cp315, cp314t, cp315t). Its sdist has the same 79 entries
+as the candidate's; only `PKG-INFO`, `pyproject.toml`, `README.md`,
+`src/nwgrad/__init__.py` and `src/nwgrad/_tuning.py` differ. If #66 merges
+with a different head, or `main` moves first, repeat this smoke test on the
+merge commit.
+
+### Not run
+
+- The old-walker comparison on AVX-512. Its 0.6 harness was a one-off under
+  spot's macOS home directory and is not in the repository, so there was
+  nothing to run. The extended score fuzz checks scores, not the walk.
+- AVX-512 on solace: not available. The GitHub runners replaced it (above);
+  they are server AMD EPYC and Intel Xeon 6 parts, not solace's Tiger Lake.
+- macOS arm64 wheel: spot was booted into Fedora. CI's wheel tests cover
+  macOS arm64.
+- musllinux and Windows wheels: tested only in CI (musllinux by cibuildwheel
+  inside its build container, Windows by the wheel-test job).
+
+### Remaining 0.8 release checks
+
+From the 0.7 list, the Wheels workflow ran on the candidate's source (its
+`main` runs build only; the PR runs build and test), the extended score fuzz ran
+on AVX-512 and the NEON checks ran on spot. The old-walker comparison on
+AVX-512 remains unrun (see "Not run").
+
 ## 0.7 release validation
 
 Checked on 2026-10-19 against candidate
