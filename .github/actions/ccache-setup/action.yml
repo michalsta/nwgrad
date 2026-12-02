@@ -1,0 +1,38 @@
+name: ccache setup
+description: >
+  Install a pinned ccache, restore this job's object cache from an earlier run (this ref's own,
+  else main's newest) and configure it for preprocessor mode (see ../ccache.sh).
+inputs:
+  id:
+    description: Cache id, one per job and configuration (no dots).
+    required: true
+  max-size:
+    description: ccache max_size; must hold one full build of the job, or it evicts its own objects.
+    required: true
+  restore:
+    description: Restore an earlier run's cache ('false' starts empty).
+    default: "true"
+  launcher:
+    description: Export CMAKE_C/CXX_COMPILER_LAUNCHER for builds on the runner itself.
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - name: Install ccache
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../ccache.sh" install "${{ inputs.id }}"
+    - name: Restore the ccache directory
+      if: inputs.restore == 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ env.CCACHE_DIR }}
+        key: ${{ env.CCACHE_KEY }}
+        restore-keys: ${{ env.CCACHE_KEY_PREFIX }}
+    - name: Configure ccache
+      shell: bash
+      run: |
+        bash "$GITHUB_ACTION_PATH/../ccache.sh" configure "${{ inputs.max-size }}"
+        if [ "${{ inputs.launcher }}" = true ]; then
+          echo "CMAKE_C_COMPILER_LAUNCHER=$CCACHE_BIN" >> "$GITHUB_ENV"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=$CCACHE_BIN" >> "$GITHUB_ENV"
+        fi

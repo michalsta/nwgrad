@@ -1,0 +1,26 @@
+name: ccache save
+description: >
+  Report this run's ccache hit rate, trim the cache to what this run used, save it for later runs
+  and delete this ref's superseded saves of the same cache id.
+inputs:
+  save:
+    description: Save the trimmed cache ('false' only reports).
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - name: ccache statistics
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../ccache.sh" finish
+    - name: Save the ccache directory
+      if: inputs.save == 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ env.CCACHE_DIR }}
+        key: ${{ env.CCACHE_KEY }}
+    - name: Delete superseded saves
+      if: inputs.save == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: bash "$GITHUB_ACTION_PATH/../ccache.sh" prune || echo "::warning::could not prune old ccache saves (token without actions:write?)"
