@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -20,6 +22,7 @@
 #include "aligner.hpp"
 #include "pair_entry.hpp"
 #include "seq_pair_batch.hpp"
+#include "kbest.hpp"   // declarations only (NWGRAD_KBEST_EXTERN): compiled in kbest.cpp
 
 namespace nb = nanobind;
 
@@ -559,6 +562,167 @@ static nb::object numpy_1d(const std::vector<double>& v) {
     return nb::cast(nb::ndarray<nb::numpy, double>(buf, 1, shape, owner));
 }
 
+// ── The k best alignments (kbest.hpp; compiled in kbest.cpp) ─────────────────
+// The iterator the bindings hand out: the enumeration plus the optional limits, one lock
+// (next() runs with the GIL released).
+template <class T>
+struct KBestIter {
+    KBestT<T> gen;
+    long long max_count = -1;            // -1: none
+    bool has_min = false;
+    double min_score = 0;
+    std::unique_ptr<std::mutex> mu = std::make_unique<std::mutex>();
+};
+static long long kbest_max_count(nb::handle h) {
+    if (h.is_none()) return -1;
+    const long long v = nb::cast<long long>(h);
+    if (v < 0) throw nb::value_error("nwgrad: max_count must be >= 0 (or None)");
+    return v;
+}
+template <class T>
+static KBestIter<T> kbest_iter(KBestT<T>&& g, nb::handle max_count, nb::handle min_score) {
+    KBestIter<T> it{std::move(g)};
+    it.max_count = kbest_max_count(max_count);
+    if (!min_score.is_none()) { it.has_min = true; it.min_score = nb::cast<double>(min_score); }
+    return it;
+}
+// A pair's own settings: its sequences, params, gap model, mode and free ends, tracks.
+template <class T>
+static KBestIter<T> kbest_of_pair(SeqPairT<T>& self, nb::handle max_count, nb::handle min_score) {
+    if (self.grad_mode() == GradMode::Soft)
+        throw nb::value_error("nwgrad: alignments() enumerates Viterbi (hard) paths; this pair's grad_mode "
+                              "is \"soft\" (construct it with grad_mode \"hard\" or \"none\")");
+    const AlignParams& p = self.batch().visit([](auto& e) -> const AlignParams& { return e.params(); });
+    std::vector<uint16_t> tk, gk;
+    if (self.tracked()) { tk = self.track(); gk = self.gap_track(); }
+    const int sg = self.align_mode() == AlignMode::Glocal ? self.free_ends() : kSgGlocal;
+    const std::string a = self.seq_a(), b = self.seq_b();
+    std::optional<KBestT<T>> g;
+    {
+        nb::gil_scoped_release rel;
+        g.emplace(a, b, p, static_cast<int>(self.gap_model()), static_cast<int>(self.align_mode()), sg, kBackendAuto,
+                  std::move(tk), std::move(gk));
+    }
+    return kbest_iter(std::move(*g), max_count, min_score);
+}
+#define NWGRAD_KBEST_ORDER_DOC \
+    "Order: by score as the DP accumulates it (the table's precision and rounding; a float32\n" \
+    "re-score of the same moves may differ in the last bits), best first; equal scores in a\n" \
+    "fixed order (the end cell row-major, state M / gap in B / gap in A, then the traceback's\n" \
+    "own preferences, recursively), so #1 is align()'s path under traceback \"pointers\" or\n" \
+    "\"scores\" (and \"auto\" wherever it runs those), bit for bit.  Distinct: no two share\n" \
+    "start cell, end cell and moves.  Local yields its empty alignment (score 0, at (0, 0))\n" \
+    "once, among the score-0 ones before every other.  Each next() computes one more path\n" \
+    "(the tables are kept until the iterator is exhausted, closed by a limit, or dropped).\n" \
+    "max_count: stop after that many; min_score: stop at the first path scoring below it."
+#define NWGRAD_KBEST_PAIR_DOC \
+    "The pair's distinct alignments, best first, lazily: an iterator of RankedAlignment\n" \
+    "(its sequences, params, gap model, mode, free ends and tracks; the full DP).\n" \
+    NWGRAD_KBEST_ORDER_DOC
+
+template <class T>
+static void bind_kbest(nb::module_& m, const char* sfx_cls, const char* sfx_fn) {
+    using KA = KBestAlignmentT<T>;
+    using KI = KBestIter<T>;
+    // (static: the names and the docstring must outlive the registration)
+    static const std::string an = std::string("RankedAlignment") + sfx_cls;
+    static const std::string in = std::string("AlignmentIterator") + sfx_cls;
+    static const std::string fn = std::string("alignments") + sfx_fn;
+    static const std::string doc =
+        std::string("The distinct alignments of seq_a against seq_b, best first, lazily: an\n"
+                    "iterator of RankedAlignment") + sfx_cls +
+        (std::is_same_v<T, float> ? std::string(" (float32 Viterbi; alignments_double, _int16, _int32,\n"
+                                                "_int64 for the other precisions)") : std::string()) +
+        ".  gap_model, mode, free_ends, kernel, track,\n"
+        "gap_track as SeqPair's; band must be 0 (the full DP only).\n" NWGRAD_KBEST_ORDER_DOC;
+    nb::class_<KA>(m, an.c_str(),
+                   "One alignment of a k-best enumeration (alignments(), SeqPair.alignments()).")
+        .def_prop_ro("score", &KA::score, "Its score, as the DP accumulated it.")
+        .def_prop_ro("rank", &KA::rank, "Its place in the enumeration, from 1.")
+        .def_prop_ro("start", &KA::start, "The DP cell it starts at: (residues of A, of B) before it.")
+        .def_prop_ro("end", &KA::end, "The DP cell it ends at.")
+        .def("aligned", &KA::aligned, "The alignment as a pair of gapped strings (seq_a, seq_b).")
+        .def(
+            "coordinates",
+            [](const KA& s) {
+                auto [ci, cj] = s.coordinates();
+                const size_t k = ci.size();
+                int64_t* buf = new int64_t[2 * k];
+                std::copy(ci.begin(), ci.end(), buf);
+                std::copy(cj.begin(), cj.end(), buf + k);
+                nb::capsule owner(buf, [](void* p) noexcept { delete[] static_cast<int64_t*>(p); });
+                size_t shape[2] = {2, k};
+                return nb::ndarray<nb::numpy, int64_t>(buf, 2, shape, owner);
+            },
+            "Biopython-style coordinates, int64 shape (2, k), as SeqPair.coordinates().")
+        .def(
+            "formatted",
+            [](const KA& self, int width) {
+                auto [a, b] = self.aligned();
+                return format_alignment(a, b, width);
+            },
+            nb::arg("width") = 60, "Pretty-printed alignment block, wrapped at `width` columns.")
+        .def_prop_ro(
+            "grad",
+            [](const KA& self) {
+                nb::gil_scoped_release rel;
+                return self.grad();
+            },
+            "The hard gradient of this path's score with respect to the params, as\n"
+            "SeqPair.score_and_grad() returns it (K sets when tracked).  Computed on first\n"
+            "access, then cached.")
+        .def_prop_ro("_grad_ready", &KA::grad_ready)
+        .def("__repr__", [](const KA& s) {
+            return an + "(rank=" + std::to_string(s.rank()) + ", score=" + nb::repr(nb::cast(s.score())).c_str() + ")";
+        });
+    nb::class_<KI>(m, in.c_str(), "A lazy k-best enumeration: iterate it for RankedAlignment objects.")
+        .def("__iter__", [](nb::handle self) { return self; })
+        .def("__next__", [](KI& it) {
+            std::optional<KA> r;
+            {
+                nb::gil_scoped_release rel;
+                std::lock_guard<std::mutex> lk(*it.mu);
+                if (it.max_count < 0 || it.gen.yielded() < static_cast<size_t>(it.max_count)) {
+                    r = it.gen.next();
+                    if (r && it.has_min && r->score() < it.min_score) r.reset();
+                }
+                if (!r) it.gen.close();
+            }
+            if (!r) throw nb::stop_iteration();
+            return std::move(*r);
+        })
+        .def_prop_ro("yielded", [](KI& it) { std::lock_guard<std::mutex> lk(*it.mu); return it.gen.yielded(); },
+                     "How many alignments it has yielded.")
+        .def_prop_ro("exhausted", [](KI& it) { std::lock_guard<std::mutex> lk(*it.mu); return it.gen.exhausted(); },
+                     "Whether it is finished (every path yielded, or a limit reached).")
+        .def_prop_ro("_bookkeeping", [](KI& it) { std::lock_guard<std::mutex> lk(*it.mu); return it.gen.bookkeeping(); });
+    m.def(
+        fn.c_str(),
+        [](const std::string& seq_a, const std::string& seq_b, const AlignParams& params,
+           const std::string& gap_model, const std::string& mode, nb::handle free_ends,
+           const std::string& kernel, nb::handle track, nb::handle gap_track, int band,
+           nb::handle max_count, nb::handle min_score) {
+            const ModeSpec ms = parse_mode_spec(mode, free_ends);
+            const GapModel gm = parse_gap_model(gap_model);
+            const int be = parse_backend(kernel);
+            auto tk = to_track(track, "track"), gk = to_track(gap_track, "gap_track");
+            std::optional<KBestT<T>> g;
+            {
+                nb::gil_scoped_release rel;
+                g.emplace(seq_a, seq_b, params, static_cast<int>(gm), static_cast<int>(ms.am), ms.sg, be, std::move(tk),
+                          std::move(gk), band);
+            }
+            return kbest_iter(std::move(*g), max_count, min_score);
+        },
+        nb::arg("seq_a"), nb::arg("seq_b"), nb::arg("params"), nb::kw_only(),
+        nb::arg("gap_model") = "affine", nb::arg("mode") = "global",
+        nb::arg("free_ends").none() = nb::none(), nb::arg("kernel") = "auto",
+        nb::arg("track").none() = nb::none(), nb::arg("gap_track").none() = nb::none(),
+        nb::arg("band") = 0,
+        nb::arg("max_count").none() = nb::none(), nb::arg("min_score").none() = nb::none(),
+        doc.c_str());
+}
+
 // ── SeqPair: a standalone pair, or a view of pair i of a batch ───────────────
 template<class T>
 static void bind_seq_pair(nb::module_& m, const char* name) {
@@ -746,6 +910,12 @@ static void bind_seq_pair(nb::module_& m, const char* name) {
             [](const SP& s) { return s.soft_temperature(); },
             [](SP& s, double v) { s.set_soft_temperature(v); },
             NWGRAD_SOFT_TEMP_DOC)
+        .def("alignments",
+             [](SP& self, nb::handle max_count, nb::handle min_score) {
+                 return kbest_of_pair(self, max_count, min_score);
+             },
+             nb::kw_only(), nb::arg("max_count").none() = nb::none(), nb::arg("min_score").none() = nb::none(),
+             NWGRAD_KBEST_PAIR_DOC)
         .def_prop_ro("gap_model", [](const SP& s) { return gap_model_name(s.gap_model()); })
         .def_prop_ro("mode",      [](const SP& s) { return mode_spec_name(s.align_mode(), s.free_ends()); })
         .def_prop_ro("free_ends", [](const SP& s) { return free_ends_tuple(s.align_mode(), s.free_ends()); },
@@ -1681,6 +1851,15 @@ NB_MODULE(nwgrad_ext, m) {
     bind_seq_pair<int16_t>(m, "SeqPairInt16");
     bind_seq_pair<int32_t>(m, "SeqPairInt32");
     bind_seq_pair<int64_t>(m, "SeqPairInt64");
+
+    // ── k-best alignments: alignments() / _double / _int16 / _int32 / _int64 ──
+    bind_kbest<float  >(m, "",       "");
+    bind_kbest<double >(m, "Double", "_double");
+    bind_kbest<int16_t>(m, "Int16",  "_int16");
+    bind_kbest<int32_t>(m, "Int32",  "_int32");
+    bind_kbest<int64_t>(m, "Int64",  "_int64");
+    m.def("_kbest_live_runs", [] { return nw_kbest_live_runs().load(); },
+          "Live k-best enumerations holding score tables (tests).");
 
     // ── SeqPairBatch (float32 default) / SeqPairBatchDouble / the integer three ──
     // Integer batches: integral parameters only (a non-integral one raises ValueError

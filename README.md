@@ -122,6 +122,9 @@ objectives that weight each pair differently.
   memory.
 - **Scoring without keeping pairs.** `batch.align(seqs_a, seqs_b, params)` returns the
   scores and the summed gradient and stores nothing per pair.
+- **The k best alignments.** `nwgrad.alignments(a, b, params, mode=...)` yields the
+  distinct alignments best first, lazily, each with its score, strings, coordinates and
+  (on access) gradient; see [`alignments()`](docs/api.md#the-k-best-alignments-alignments).
 - **Stateless one-offs.** Twelve functions (`nw_score`, `sw_affine_grad`,
   `nw_affine_soft_grad`, …) align a single pair without keeping any state.
 - **C++.** `python -m nwgrad --include` prints the path to the header-only library.

@@ -483,6 +483,10 @@ struct NoMoves { void operator()(uint8_t) const noexcept {} };
 
 template<GapModel GM, AlignMode AM, AlignBand AB = AlignBand::Full, class T = double>
 struct Aligner {
+    // The k-best enumeration (kbest.inl, its own unit) reads the score tables, the
+    // recurrence's weights and the fill's end through this, and hands hard_grad a held path.
+    // A declaration only: no member, no code here.
+    friend struct NwKBestAccess;
 
     // Viterbi-precision buffer type.  T is the scalar precision of the Viterbi /
     // hard-gradient DP: double by default, or float32 for ~2x SIMD lanes and half

@@ -219,6 +219,10 @@ set(NWGRAD_ENGINE_SOURCES
 # instantiates too are taken from the engine units (the first copy wins), so their code and
 # layout are what they would be without it (AGENTS.md, "Code placement").
 set(NWGRAD_SOFT_DEFER_SOURCES src/nwgrad/cpp/nwgrad/batch_soft_defer.cpp)
+# The k-best enumeration (kbest.hpp / kbest.inl): a unit of its own, linked after the soft one,
+# reached only from the bindings (NWGRAD_KBEST_EXTERN: they see its declarations).  It owns its
+# aligners and reads their tables; the engine units neither call nor compile it.
+set(NWGRAD_KBEST_SOURCES src/nwgrad/cpp/nwgrad/kbest.cpp)
 
 # gcc's whole-unit inlining budget for the engine units (--param inline-unit-growth; gcc's
 # default, 40 %, lets a unit grow to 1.4x its size by inlining, then refuses every further
@@ -231,7 +235,7 @@ set(NWGRAD_SOFT_DEFER_SOURCES src/nwgrad/cpp/nwgrad/batch_soft_defer.cpp)
 set(NWGRAD_ENGINE_INLINE_UNIT_GROWTH "1000" CACHE STRING
     "gcc --param inline-unit-growth for the engine units (empty = gcc's default)")
 if (NOT NWGRAD_ENGINE_INLINE_UNIT_GROWTH STREQUAL "")
-    set_property(SOURCE ${NWGRAD_ENGINE_SOURCES} ${NWGRAD_SOFT_DEFER_SOURCES} APPEND PROPERTY COMPILE_OPTIONS
+    set_property(SOURCE ${NWGRAD_ENGINE_SOURCES} ${NWGRAD_SOFT_DEFER_SOURCES} ${NWGRAD_KBEST_SOURCES} APPEND PROPERTY COMPILE_OPTIONS
         "$<$<CXX_COMPILER_ID:GNU>:--param=inline-unit-growth=${NWGRAD_ENGINE_INLINE_UNIT_GROWTH}>")
 endif()
 
@@ -243,8 +247,9 @@ nanobind_add_module(nwgrad_ext
     src/nwgrad/cpp/nwgrad/logistic/py_logistic.cpp
     ${NWGRAD_PLACEMENT_SOURCES_MID}
     ${NWGRAD_LEVEL_SOURCES}
-    ${NWGRAD_SOFT_DEFER_SOURCES})   # last: see NWGRAD_SOFT_DEFER_SOURCES
-target_compile_definitions(nwgrad_ext PRIVATE NWGRAD_SOFT_DEFER_EXTERN)
+    ${NWGRAD_SOFT_DEFER_SOURCES}    # after the engine and level units: see NWGRAD_SOFT_DEFER_SOURCES
+    ${NWGRAD_KBEST_SOURCES})        # last
+target_compile_definitions(nwgrad_ext PRIVATE NWGRAD_SOFT_DEFER_EXTERN NWGRAD_KBEST_EXTERN)
 if (DEFINED NWGRAD_JCC_GNU_OPTS)
     target_compile_options(nwgrad_ext PRIVATE "$<$<CXX_COMPILER_ID:GNU>:${NWGRAD_JCC_GNU_OPTS}>")
 endif()
@@ -297,7 +302,7 @@ set(NWGRAD_SCALAR_TU_CLANG_OPTS -fno-slp-vectorize)
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i.86")
     list(APPEND NWGRAD_SCALAR_TU_CLANG_OPTS -mllvm -x86-cmov-converter=false)
 endif()
-set_property(SOURCE src/nwgrad/cpp/nwgrad/py_exports.cpp ${NWGRAD_ENGINE_SOURCES} ${NWGRAD_SOFT_DEFER_SOURCES} APPEND PROPERTY
+set_property(SOURCE src/nwgrad/cpp/nwgrad/py_exports.cpp ${NWGRAD_ENGINE_SOURCES} ${NWGRAD_SOFT_DEFER_SOURCES} ${NWGRAD_KBEST_SOURCES} APPEND PROPERTY
     COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:Clang,AppleClang>:${NWGRAD_SCALAR_TU_CLANG_OPTS}>")
 
 # MinGW: link the gcc runtime (libstdc++, libgcc, winpthread) statically, so the .pyd
@@ -586,7 +591,8 @@ if (NWGRAD_BUILD_TESTS)
         tests/cpp/test_integer.cpp
         tests/cpp/test_linear_striped.cpp
         tests/cpp/test_grid.cpp
-        tests/cpp/test_profile_build.cpp)
+        tests/cpp/test_profile_build.cpp
+        tests/cpp/test_kbest.cpp)
     target_include_directories(nwgrad_tests_main PRIVATE
         src/nwgrad/cpp/nwgrad
         tests/cpp
