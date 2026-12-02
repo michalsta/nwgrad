@@ -22,11 +22,11 @@ results within tolerance: ``soft_ckpt_min_bytes``, the forward tables' size in b
 which a pair checkpoints (``None``: never), and ``soft_ckpt_rows``, k forced at every size
 (an int >= 1; 0: the full tables at every size; ``None``: one block of every row, the
 checkpointed code without a recomputation; the environment variable
-``NWGRAD_SOFT_CKPT_ROWS`` gives it a value while the gate is not set); and two prototype
-switch of the double soft pass's denormal handling, which moves double soft results within
-tolerance: ``soft_double_ftz`` (1, the default: flush denormals to zero around the double
-soft kernels, as float32 always does; 0 restores gradual underflow, the arithmetic before
-2026-11-06), with ``NWGRAD_SOFT_DOUBLE_FTZ`` as its environment fallback.  And
+``NWGRAD_SOFT_CKPT_ROWS`` gives it a value while the gate is not set); and the switch for
+the double soft pass's denormal handling, which moves double soft results within
+tolerance: ``soft_double_ftz`` (1, the default since 0.8.0: flush denormals to zero around
+the double soft kernels, as float32 always does; 0 restores gradual underflow, the
+arithmetic of 0.7 and earlier), with ``NWGRAD_SOFT_DOUBLE_FTZ`` as its environment fallback.  And
 ``inter_group_tiles``, the inter-pair planner's tile size in groups (default: sqrt of the
 eligible pairs over W; 0 or 1: the old grouping by (len B, len A); ``None``: one tile per
 ragged len-B window), which moves only speed.  ``soft_guide_defer`` is a switch that

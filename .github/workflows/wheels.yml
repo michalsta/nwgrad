@@ -237,7 +237,8 @@ jobs:
           echo "CIBW_ENVIRONMENT_WINDOWS=PATH=\"$UCRT/bin;\$PATH\" CC=$UCRT/bin/gcc.exe CXX=$UCRT/bin/g++.exe CMAKE_GENERATOR=Ninja ${CIBW_CCACHE_ENV:-}" >> "$GITHUB_ENV"
 
       - name: Install cibuildwheel
-        run: python -m pip install cibuildwheel
+        # Pinned: the version decides which CPython tags are built (cp310-cp315, cp314t, cp315t).
+        run: python -m pip install cibuildwheel==4.3.5
 
       - name: Build wheels
         run: python -m cibuildwheel --output-dir wheelhouse

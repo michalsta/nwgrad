@@ -118,5 +118,6 @@ def semiglobal_grad_double(seq_a, seq_b, params, free_ends=None, *, gap_model="a
 
 
 def semiglobal_soft_grad_double(seq_a, seq_b, params, free_ends=None, *, gap_model="affine"):
-    """semiglobal_soft_grad at double precision (the soft path is double either way)."""
+    """semiglobal_soft_grad at double precision (semiglobal_soft_grad's soft pass may run
+    in float32)."""
     return _sg_pair(SeqPairDouble, seq_a, seq_b, params, free_ends, gap_model, "auto", "soft").score_and_grad()
