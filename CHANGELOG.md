@@ -1,0 +1,191 @@
+# Changelog
+
+User-facing changes per release. For 0.7.0 and earlier, see the
+[GitHub releases](https://github.com/michalsta/nwgrad/releases).
+
+## 0.8.0 (unreleased)
+
+0.8.0 removes the API that 0.7.0 deprecated and adds integer DP types, glocal and
+semi-global alignment, k-best alignments, CIGAR output, a faster exact traceback
+(`"grid"`) and Windows wheels. Several defaults changed. Most of these changes leave
+results bit for bit as they were, but some can move them slightly. Those are listed
+under [Changed defaults](#changed-defaults-results-can-differ-from-07).
+
+### Breaking changes
+
+Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
+
+- **`SeqPairBatch.add_many()` is removed** (deprecated in 0.7.0). Give the pairs to the
+  constructor: `SeqPairBatch(seqs_a, seqs_b, params, n_threads=..., gap_model=...,
+  mode=..., grad_mode=..., tracks=...)`. A batch can no longer grow, and it holds one
+  `params`, which `set_params()` replaces. For different params per pair, stack them
+  (`AlignParams.stack([p0, p1, ...])`) and give each pair a constant track. The pairless
+  `SeqPairBatch(n_threads, ...)` for streaming `align()` is unchanged.
+- **The old `SeqPair` lifecycle is removed** (deprecated in 0.7.0). Every computation
+  now publishes its gradient immediately
+  ([table](docs/api.md#pair-api-removed-in-080)):
+
+  | Removed | Use instead |
+  |---|---|
+  | `align_full()` | `align()` or `score_and_grad()` |
+  | `realign_banded(bw)` | `banded_align(bw)` |
+  | `compute_grad()` (on a pair) | read `grad` after `align()` / `banded_align()` |
+  | `drop_dp()` | `drop_paths()` |
+  | `dp_valid` | `stored_path_valid` |
+
+- **`SeqPairBatch.compute_grad()` raises** if any pair's gradient has not been
+  computed, as `weighted_grad()` already did. In 0.7 it could publish gradients that
+  the old pair calls had held back.
+- **C++:** `SeqPairBatchT::add_many()` and `BatchEngine::add_many()` are removed (the
+  engine takes its pairs in its constructor), `BatchEngine::params(i)` / `kernel(i)`
+  are now `params()` / `kernel()`, and `pair_api_compat.hpp` is gone.
+
+### Changed defaults (results can differ from 0.7)
+
+- **`traceback="auto"` now gives the exact optimum, Pointers' path, for affine
+  alignments in float32 and float64.** Long pairs now run the new `"grid"` traceback
+  (below). Local pairs of up to 2²⁵ cells (about 5800 × 5800) run as `"pointers"`,
+  which is faster at that size. Previously, float32 used `"hirschberg_pmax"`, whose
+  score could sit slightly below the optimum, and float64 global used `"hirschberg"`.
+  As a result:
+  - float32 scores may come out slightly higher (at the true optimum).
+  - Where several alignments tie, you may get a different optimal path, and so a
+    different hard gradient.
+  - Local pairs within that size use up to 64 MiB of DP memory per thread. `"grid"`
+    uses O(k·(m+n)), about 15 MB for 10,000 residues at float64.
+
+  Tracked pairs, `kernel="scalar_fallback"` and negative gap opens keep the previous
+  choice. `traceback="hirschberg"` still gives O(m+n) memory on request. Details:
+  [tuning.md, "Traceback modes"](docs/tuning.md#traceback-modes).
+- **The float32 classes run the soft (forward-backward) pass in float32**
+  (`soft_precision="float32"`, the new default), above a size threshold set per CPU
+  level. log Z and the expected counts are within about 1e-5 relative of the double
+  pass. A pair that does not fit float32 reruns in double automatically. To get 0.7's
+  arithmetic, set `soft_precision="double"` on the pair or batch. The `*Double` classes
+  are unaffected.
+- **The double soft pass flushes subnormals to zero.** Results stay within the tested
+  tolerance of the log-space path (1e-11). Long pairs run 2–5× faster. To restore
+  gradual underflow, set `NWGRAD_SOFT_DOUBLE_FTZ=0`.
+- **Batches keep their per-thread DP buffers between calls** (up to `n_threads` of
+  them), so training loops no longer re-allocate them every step. Memory stays
+  allocated between calls. `drop_paths()` frees it.
+- **The transparent-huge-page hint for DP tables is now opt-in** (`NWGRAD_HUGEPAGE=1`).
+  It was on by default. With buffers reused, it measured up to 1.9× slower at 12
+  threads and gained nothing at 1 thread.
+- **Large per-pair soft problems checkpoint the forward pass.** When a pair's forward
+  tables pass 4 MiB and the batch runs at least 4 threads, the pass keeps every k-th
+  row and recomputes the rest during the backward pass. This uses far less memory and
+  is faster when memory-bound (below).
+
+### New features
+
+- **Integer DP types.** `SeqPairInt16` / `Int32` / `Int64`, `SeqPairBatchInt16` /
+  `Int32` / `Int64` and the `*_int16` / `_int32` / `_int64` functions, plus `_int8` /
+  `*Int8` names (int16 with the parameters checked to fit a signed byte). They take
+  integral parameters only, and every result equals the float64 one bit for bit.
+  There is no soft path. A problem that could overflow raises `OverflowError` up
+  front. int16 saturates past the quarter rule, which extends its reach to about
+  2300 residues with BLOSUM62.
+  [Scalar types](docs/api.md#scalar-types), [Integer types](docs/tuning.md#integer-types).
+- **int8 score-only kernels.** Integer score-only calls first try 8-bit lanes where
+  the result can be proven exact, and rerun wider otherwise, so scores never change.
+  This is on by default for Local mode on x86 and off on ARM64. The batch inter-pair
+  kernel has an int8 tier for alphabets of up to 8 letters and pairs up to 127 long.
+- **Glocal mode** (`mode="glocal"`): global in A, local in B ("A within B"), e.g. a
+  miRNA inside a target site, or a read inside a reference. It works with every
+  scalar type, both gap models and the soft path, and comes with `glocal_score`,
+  `glocal_grad`, `glocal_soft_grad` and their affine / precision variants.
+  [Alignment modes](docs/api.md#alignment-modes).
+- **Semi-global alignment with free end gaps.** `mode="semiglobal"` with
+  `free_ends=(a_begin, a_end, b_begin, b_end)` (booleans, or the names of the free
+  flanks), and `mode="overlap"` (all four free). Also new: `semiglobal_score`,
+  `semiglobal_grad` and `semiglobal_soft_grad`, each with a `_double` variant.
+  Guide-banded calls (`banded_align`, `banded_grad`) raise for these modes. Grid and
+  Hirschberg tracebacks run as Pointers.
+  [Free ends](docs/api.md#semi-global-modes-free-ends).
+- **The k best alignments.** `nwgrad.alignments(seq_a, seq_b, params, ...)` (and
+  `_double`, `_int16`, `_int32`, `_int64`) and `SeqPair.alignments()` return a lazy
+  iterator over the distinct alignments, best first. Each step computes exactly one
+  more alignment. Each one has its score, rank, start / end, `aligned()`,
+  `coordinates()`, `formatted()`, and a `grad` that is computed on first access. The
+  first one is exactly `align()`'s. All modes, gap models and scalar types are
+  supported, for the full DP only.
+  [`alignments()`](docs/api.md#the-k-best-alignments-alignments).
+- **CIGAR strings.** `SeqPair.cigar()` and `SeqPairBatch.cigars()` (built in parallel),
+  with `extended=True` for `=` / `X`, and `soft_clip=True`. [SeqPair](docs/api.md#seqpair).
+- **`traceback="grid"`.** Bit-identical to `"pointers"` (score, path, gradient, ties
+  included) at roughly the cost of a score-only pass, in O(k·(m+n)) memory. It handles
+  affine gaps in global, glocal and local mode.
+- **`soft_precision`** on pairs and batches (`"float32"` / `"double"`).
+- **Lazy soft guides.** A soft `score_and_grad()` may leave each pair's guide path,
+  which `banded_grad()` bands around, to be computed on first use. The guide is the
+  same, bit for bit, so training loops that never band no longer pay for it.
+- **`nwgrad._tuning`** overrides the internal fill thresholds for tuning on new
+  hardware. It is unstable and not part of the API. See [Fill gates](docs/tuning.md#fill-gates).
+- **Windows** (below), including building from source with MinGW-w64.
+
+### Performance
+
+Each figure below was measured against the code just before that change. Each ratio
+is new time / old time, so below 1 is faster. These are not a single 0.7.0-vs-0.8.0
+run. Hosts: Intel i5-12500 (AVX2, the primary target), i7-11850H (AVX-512) and Apple
+M1 (NEON). All builds use release-wheel compiler flags.
+
+- **Tracebacks of long pairs.** With the new `auto`, an affine global float32 alignment
+  with its traceback costs 0.88–1.44× a score-only pass on AVX2 (1 thread, related
+  protein pairs), against 2.07–2.61× for the previous default. On M1 it is 0.82–1.26×
+  (was 1.80–2.35×).
+  Local `auto` with a traceback, against the previous default (AVX2): 0.51–0.65 at
+  L1000, 0.40–0.51 at L3000, 0.18–0.39 at L10000. On M1, Local L10000: 0.35 for
+  float32, 0.15–0.16 for int32 / int64.
+- **Pointer tracebacks** store one byte per cell instead of three, or 2-bit codes on
+  large pairs. Explicit `traceback="pointers"` at L2000, 12 threads, AVX2: 0.40–0.46
+  for float32, 0.71–0.83 for double. AVX-512: 0.45–0.83. M1: 0.64–0.80.
+- **Repeated batch calls on long pairs** no longer re-allocate and first-touch DP
+  tables. Pointers at L10000, 1 thread, AVX2: 7.6 → 1.07 ns per cell (float32).
+- **Many short pairs** (miRNA × target site, DNA L100). On AVX2: path and hard
+  gradient 0.67–0.74 for miRNA and 0.84–0.85 for DNA L100. Score-only: 0.64 from
+  table-lookup substitution scores in the inter-pair kernels. On AVX-512, int8 lanes
+  bring miRNA score-only to 0.81 for int16 and 0.47 for int32 (1 thread).
+- **Linear-gap score-only** has a dedicated kernel: geometric mean 0.63 on AVX2, and
+  0.33–0.45 from L3000. M1: 0.80.
+- **Integer score-only.** int32 is narrowed to int16 when the problem fits: short
+  pairs 0.75–0.81, L1000 0.59 (AVX2). int8 on a set of unrelated-pair cells:
+  geometric mean 0.41 on AVX2. On AVX-512: DNA L1000 Local int16 0.46–0.47, and protein L1000 affine int16
+  0.75.
+- **Small integers in general** (int16, protein L200, 1 thread, hard gradient /
+  score-only): AVX2 0.92 / 0.86, AVX-512 0.84 / 0.81, M1 0.88 / 0.87.
+- **Soft (forward-backward).** Double with flush-to-zero: 0.42–0.71 at 1 thread from
+  L1000 (AVX2). The M1 handles subnormals in hardware and sees no change. Checkpointed
+  forward pass: 0.30–0.89 at 6 threads from L1000, and 10–20× lower peak memory (L4000
+  double affine, 8 threads: 2984 → 161 MB). float32 soft pass: 0.78–1.00 on AVX2, and
+  0.35–1.01 on SSE4 and NEON. Training loops that never read the guide: 0.68–0.80
+  (AVX2) and 0.67–0.75 (M1).
+- **Wheel compiler (gcc) codegen fixes:** over 116 protein cells on AVX2, geometric
+  mean speed 1.04×. Integer score-only gained 14–20 %.
+
+### Platforms and packaging
+
+- **Python:** `requires-python >= 3.10`. Wheels for CPython 3.10–3.15 and the
+  free-threaded 3.14t / 3.15t builds (Linux and macOS).
+- **Wheels:** Linux x86_64 and aarch64 (manylinux_2_28 and musllinux_1_2), macOS arm64
+  (11.0+), and, **new**, Windows x86_64. The Windows wheels are built with MinGW-w64
+  gcc against the UCRT and link the gcc runtime statically. Free-threaded Windows
+  wheels are not built yet. See [docs/windows.md](docs/windows.md), which also covers
+  building from source there.
+- **Wheels are much larger than 0.7.0's:** about 26 MB on x86_64 (Linux, Windows),
+  14–16 MB on aarch64 Linux and macOS, against 2–3.5 MB before. The extension now ships
+  separately compiled kernels for every CPU level (SSE2 / SSE4 / AVX2 / AVX-512, or
+  NEON) × five scalar types × the alignment modes, and picks one at runtime.
+
+### Fixes
+
+- Affine Pointers tracebacks and the Hirschberg base case chose a gap-open source
+  differently per SIMD level on rounding ties, so paths (and Hirschberg scores) could
+  differ between CPUs. They are now identical at every level.
+- The per-pair scaled soft pass raised "out of range" on some linear-gap pairs that
+  the inter-pair fill computed correctly. The two now apply the same bound.
+- The soft pass's lost-mass bound went subnormal when log Z was large, causing a
+  per-row slowdown on x86 in local mode.
+- `nwgrad.logistic.Step.__repr__` raised `TypeError`.
+- Source builds with `-flto` crashed with SIGILL at import on CPUs without AVX-512.
