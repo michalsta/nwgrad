@@ -394,6 +394,160 @@ cost per batch, under 1 ms here, and was not traced to a commit; the 0.8
 constructor builds the engine with its pairs and one params (`7f45155`), which
 is the likely place.
 
+### AVX-512 on solace
+
+Checked on 2026-12-03 on solace (Intel Core i7-11850H, Tiger Lake, 8 cores / 16
+threads, full AVX-512), under WSL2 (Ubuntu 26.04, kernel 6.6.75, 16 vCPUs) with
+its CPython 3.14.4. This covers the AVX-512 hardware that the GitHub runners
+above stood in for. The 0.8.0 wheel is
+`nwgrad-0.8.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl` from
+the Wheels run of #66 (run 46895988332, head `7cdef50`, tree equal to
+`2834185`; SHA-256 `da8207eb…`). The 0.7.0 wheel came from PyPI. Both report
+`avx512` and `gcc 14.2.1 20250110 (Red Hat 14.2.1-11)` and offer
+`scalar_fallback`, `sse2`, `sse4`, `avx2` and `avx512`. Nothing was compiled on
+solace.
+
+Python suite, with the wheel installed non-editably into a fresh virtual
+environment and the suite run from a `git archive` of `2834185`:
+
+| `NWGRAD_FORCE_KERNEL` | Result |
+|---|---|
+| default (auto: avx512) | 7,954 passed, 50 skipped |
+| `avx2`, `sse4` | 7,953 passed, 51 skipped (each) |
+| `scalar_fallback` | 7,942 passed, 62 skipped |
+
+C++ suite: `nwgrad_tests` and `nwgrad_header_tests` of `2834185` were built in
+`Release` with GCC 15.2.0 (Ubuntu 15.2.0-16ubuntu1) and the release-wheel flags
+(`-fcf-protection=none -D_FORTIFY_SOURCE=0 -fno-stack-protector
+-fno-stack-clash-protection -mtls-dialect=gnu`). The build ran on wloczykij,
+inside a container of solace's own Ubuntu 26.04 toolchain, and only the
+binaries were copied to solace (SHA-256 checked there).
+
+| Check | Result |
+|---|---|
+| `nwgrad_tests` (auto: avx512) | 7,129,007 assertions in 227 test cases passed |
+| `nwgrad_header_tests` | 3,484 assertions in 5 test cases passed |
+| `[simd]`, `[traceback]`, `[tracks]` at `NWGRAD_ISA=avx512` | 316,066 / 4,273,012 / 176,505 assertions passed |
+| `[score]` at `NWGRAD_SCORE_FUZZ=20000`, `avx512`, fused and `NWGRAD_SCORE_VARIANT=twopass` | 6,074,809 assertions in 8 test cases, each passed |
+
+Timing, 0.8.0 against 0.7.0. The two wheels went into two virtual
+environments of the same Python with NumPy 2.5.5. The harness is the
+repository's two-build A/B scripts from `2834185` (`tools/bench_ab.py`,
+`bench_fill_ab.py`, `bench_score_ab.py`, `bench_paths.py`). Every measurement
+runs in a fresh process, with the versions alternating and an A/A control (0.7.0
+against itself) in each cell. The copies were patched only to log every round
+(the scripts print best-of), so the table gives medians. They were also patched
+to tell the control's interpreter apart, and to let `bench_paths.py` load under
+0.7.0, which has no integer batch classes. So there are no integer-type cells,
+and modes are global and local only, since semi-global and glocal are new in
+0.8.
+
+Each configuration ran at the default ISA (avx512) and with `NWGRAD_ISA=avx2`
+(the x86-64-v3 path on this chip), at 1 and 6 threads, with 5 rounds. Cells
+that came out more than 3% slower, and both avx2 benches that overlapped a
+Windows updater (below), were rerun with 11 rounds. Those cells are marked `*`
+and show the rerun.
+
+Windows load was checked before and after every bench (whole-machine CPU
+counter plus per-process CPU deltas). A game (World of Warcraft, about 1.4
+cores) ran at the start; it and its launchers were pinned to logical CPUs 14-15
+for the run, and multithreaded cells used 6 threads. The WSL VM itself was not
+pinned. Whole-machine CPU stayed at 2-19%, except from about 01:34 to 01:36,
+when the launcher's updater (`Agent`) used about 8 cores. That window covers the
+end of the first avx2 `bench_fill_ab.py` and the start of the first avx2
+`bench_score_ab.py`, so both were rerun. All reruns saw 0-11%.
+
+Medians: `0.8 / 0.7` (below 1 is faster) and the control's ratio.
+
+| Bench | Cell | Thr | avx512 | control | avx2 | control |
+|---|---|--:|--:|--:|--:|--:|
+| bench_ab | construct (100k miRNA pairs) | 1 | **1.14*** | 1.04 | **1.08*** | 0.98 |
+| | iter_hard | 1 | 0.96 | 0.98 | 0.90 | 0.98 |
+| | iter_banded | 1 | 0.91 | 0.99 | 0.91 | 1.05 |
+| | iter_soft | 1 | 0.86 | 0.98 | 0.88 | 1.02 |
+| | stream (`align()`) | 1 | 0.95 | 1.01 | 0.92 | 1.00 |
+| | seqpair | 1 | 0.78 | 0.97 | 0.79 | 1.05 |
+| | construct | 6 | 1.01* | 0.97 | 1.02* | 1.00 |
+| | iter_hard | 6 | 0.96 | 1.00 | 0.91 | 1.01 |
+| | iter_banded | 6 | 0.93 | 0.99 | 0.96 | 1.02 |
+| | iter_soft | 6 | 0.83 | 0.97 | 0.80 | 0.94 |
+| | stream | 6 | 1.01 | 1.02 | 0.98 | 1.00 |
+| bench_fill_ab | ptr_g_f32 | 1 | 0.71 | 1.00 | 0.49* | 1.01 |
+| | ptr_g_f64 | 1 | 0.66 | 1.01 | 0.71* | 0.98 |
+| | ptr_l_f64 | 1 | 0.67 | 1.01 | 0.67* | 0.99 |
+| | scores_g_f64 | 1 | 0.78 | 1.01 | 0.78* | 0.95 |
+| | hb_g_f32 | 1 | 0.71 | 0.99 | 0.61* | 1.00 |
+| | hb_g_f64 | 1 | 0.68 | 0.97 | 0.68* | 1.03 |
+| | pmax_g_f32 | 1 | 0.80 | 1.00 | 0.67* | 1.00 |
+| | lin_ptr_f64 | 1 | 0.25 | 0.98 | 0.37* | 0.99 |
+| | lin_hb_f64 | 1 | 0.31 | 1.00 | 0.45* | 1.02 |
+| | ptr_g_f32 | 6 | 0.49 | 0.99 | 0.46* | 1.08 |
+| | ptr_g_f64 | 6 | 0.56 | 0.97 | 0.62* | 1.07 |
+| | ptr_l_f64 | 6 | 0.53 | 0.96 | 0.57* | 0.92 |
+| | scores_g_f64 | 6 | 0.66 | 1.01 | 0.65* | 0.97 |
+| | hb_g_f32 | 6 | 0.68 | 1.02 | 0.61* | 1.00 |
+| | hb_g_f64 | 6 | 0.74 | 1.00 | 0.65* | 1.00 |
+| | pmax_g_f32 | 6 | 0.82 | 0.97 | 0.67* | 1.03 |
+| | lin_ptr_f64 | 6 | 0.24 | 1.02 | 0.40* | 1.00 |
+| | lin_hb_f64 | 6 | 0.35 | 0.99 | 0.46* | 1.00 |
+| bench_score_ab | mk_align (100k miRNA, score only, f64) | 1 | **1.05*** | 1.01 | 0.85* | 0.95 |
+| | mk_step | 1 | 1.03* | 1.03 | 0.87* | 1.04 |
+| | mk_align_f32 | 1 | **1.08*** | 1.01 | 0.99* | 1.01 |
+| | prot_align | 1 | 0.53 | 0.99 | 0.60* | 0.98 |
+| | prot_align64 | 1 | 0.73 | 1.01 | 0.69* | 0.98 |
+| | conv | 1 | 0.72 | 1.02 | 0.63* | 1.00 |
+| | mk_align | 6 | **1.13*** | 1.04 | 0.98* | 0.99 |
+| | mk_step | 6 | **1.07*** | 1.01 | 1.06* | 1.06 |
+| | mk_align_f32 | 6 | **1.12*** | 1.02 | 1.04* | 1.03 |
+| | prot_align | 6 | 0.67 | 1.00 | 0.69* | 1.00 |
+| | prot_align64 | 6 | 0.83 | 1.05 | 0.74* | 1.02 |
+| | conv | 6 | 0.70 | 1.01 | 0.63* | 1.01 |
+| bench_paths (pointers, affine, hard) | float global L300 | 1 | 0.76 | 1.00 | 0.50 | 1.00 |
+| | float global L1500 | 1 | 0.68 | 1.00 | 0.46 | 1.01 |
+| | float local L300 | 1 | 0.73 | 0.99 | 0.56 | 0.99 |
+| | float local L1500 | 1 | 0.66 | 1.06 | 0.53 | 1.01 |
+| | double global L300 | 1 | 0.75 | 0.99 | 0.71 | 0.99 |
+| | double global L1500 | 1 | 0.66 | 1.01 | 0.72 | 0.94 |
+| | double local L300 | 1 | 0.74 | 0.99 | 0.67 | 0.98 |
+| | double local L1500 | 1 | 0.62 | 1.01 | 0.70 | 0.97 |
+
+The hard fills, the Hirschberg modes and protein score-only are 0.24-0.83 at both
+ISAs. On the avx2 path, the miRNA training step and score-only cells are
+0.80-0.99. At 6 threads, `mk_step` and `mk_align_f32` (1.06 and 1.04) are
+level with their controls (1.06 and 1.03).
+
+**Regression: miRNA-sized score only at avx512.** `align()` and
+`score_and_grad()` with `grad_mode="none"` on the 100,000 Manakov pairs
+(22 x 50, DNA, local affine) are 3-13% slower in 0.8 at the default avx512
+level. The same cells are 0.85-0.99 on the avx2 path, and nighthaven (AVX2)
+measured 0.90-0.94. A probe of `align()` with the fill forced (9 rounds,
+medians, A/A control 0.91-1.04) locates it in the inter-pair score-only kernel:
+
+| `align()`, 100k Manakov pairs | avx512 `interpair` (default) | avx512 `striped` | avx2 `interpair` | avx2 `striped` |
+|---|--:|--:|--:|--:|
+| f64, 1 thread | 1.03 | 0.97 | 0.91 | 0.92 |
+| f32, 1 thread | 1.05 | 0.91 | 0.90 | 0.97 |
+| f64, 6 threads | 1.09 | 0.95 | 1.01 | 0.93 |
+| f32, 6 threads | 1.13 | 0.96 | 1.01 | 1.00 |
+
+These pairs are well under the avx512 small-alphabet score caps (16M to 30M
+cells), so no group is refused to its own fill. That is not the nighthaven
+few-long-pairs mechanism. Restoring the grouping from before the tiled planner
+(`3225780`, gate `inter_group_tiles = 1`) does not recover it (11 rounds:
+1.03 / 1.04 at 1 thread and 1.07 / 1.05 at 6, against 1.03 / 1.03 / 1.09 / 1.08 for
+the default). The 0.8 avx512 inter-pair score kernel itself is the remaining
+suspect. In absolute terms it is 3-6 ms per 100,000 pairs, and the inter-pair
+fill is still 1.4-2x faster than the striped one on these pairs.
+
+Batch construction (100,000 miRNA pairs, 1 thread) is 8% (avx2) to 14%
+(avx512, best-of 7%) slower, about 0.3-0.5 µs per pair; at 6 threads it is
+level (1.01-1.02). nighthaven measured 3-5%.
+
+The scripts and raw logs are in the validation scripts
+(`tools/fable-farm/rel080/`: `timing.sh`, `recheck.sh`, `patch_bench.py`,
+`probe_fill.py`, `winload.sh`, `wsl-tbuild.sh`, `sol-corr.sh`), not in the
+repository.
+
 ## 0.7 release validation
 
 Checked on 2026-10-19 against candidate
