@@ -118,6 +118,23 @@ CI's sanitizer jobs cover the GCC and Clang `Debug` builds. A GCC 16 `Release`
 sanitizer build on wloczykij was stopped unfinished after 95 minutes, so it gave
 no result.
 
+The GCC run was then completed on cudak for the release commit `2834185`: GCC
+16.2.1, `Release`, `-DNWGRAD_SANITIZE=ON` (ASan+UBSan,
+`-fno-sanitize-recover=all`, `_GLIBCXX_ASSERTIONS`, `_GLIBCXX_SANITIZE_VECTOR`),
+4 compile jobs through the build queue (3 h 13 min), tests run outside it with
+the same `ASAN_OPTIONS` and `UBSAN_OPTIONS`. No sanitizer reported anything:
+
+| Check | Result |
+|---|---|
+| `ctest -j4`, including the header-only consumer | 17/17 passed (241 s) |
+| `nwgrad_tests`, all cases, default level (sse4) | 5,353,732 assertions in 227 test cases passed |
+| `nwgrad_header_tests` | 2,910 assertions in 5 test cases passed |
+| `[score]` at `NWGRAD_SCORE_FUZZ=2000`, `NWGRAD_ISA` = sse4, sse2, scalar_fallback | 326,735 assertions in 8 test cases passed at each level |
+| `[score]` at `NWGRAD_SCORE_FUZZ=20000`, the same three levels | 3,185,132 assertions in 8 test cases passed at each level |
+
+cudak is a Westmere without AVX, so ctest's avx2, avx512 and neon variants
+fall back to sse4 there.
+
 ### Consumers
 
 | Consumer | Environment | Result |
