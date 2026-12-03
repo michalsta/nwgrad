@@ -355,6 +355,9 @@ std::string describe(const Problem& P, const Config& c, const Result& o, const R
         s << "\n  matrix:";
         for (double v : P.mat) s << " " << v;
     }
+    if (o.score == 0 && n.score == 0)
+        s << "\n  score sign: old " << (std::signbit(o.score) ? "-0" : "+0") << ", new "
+          << (std::signbit(n.score) ? "-0" : "+0");
     s << "\n  old: " << (o.threw ? "threw: " + o.what : "score " + std::to_string(o.score) +
                          " aligned " + o.al.first + " / " + o.al.second)
       << "\n  new: " << (n.threw ? "threw: " + n.what : "score " + std::to_string(n.score) +
@@ -439,7 +442,15 @@ int main(int argc, char** argv) {
                         ++per_tb[c.tb];
                         bool zs = false;
                         const std::string d = compare(o, n, zs);
-                        if (zs) ++zero_sign;
+                        if (zs) {
+                            ++zero_sign;
+                            if (d.empty()) {
+                                std::lock_guard<std::mutex> lk(out_mu);
+                                if (printed++ < max_print)
+                                    std::printf("ZERO-SIGN ONLY at --seed %" PRIu64 " --first %" PRIu64 " --iters 1:\n%s\n",
+                                                seed, iter, describe(P, c, o, n).c_str());
+                            }
+                        }
                         if (d.empty()) continue;
                         // Attribution: does the current side match the OLD SCALAR fill?  Then
                         // the old level's own fill left its scalar result: a deviation of the
