@@ -11,8 +11,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        compiler: [gcc, clang]
-        isa: [avx512, avx2, sse4, sse2, scalar_fallback]
+        # run 3: the four jobs of run 2 that drew a runner without AVX-512
+        include:
+          - {compiler: gcc, isa: scalar_fallback}
+          - {compiler: gcc, isa: sse2}
+          - {compiler: clang, isa: avx2}
+          - {compiler: clang, isa: sse4}
     env:
       CC: ${{ matrix.compiler == 'gcc' && 'gcc' || 'clang' }}
       CXX: ${{ matrix.compiler == 'gcc' && 'g++' || 'clang++' }}
