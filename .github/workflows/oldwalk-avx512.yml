@@ -42,6 +42,10 @@ jobs:
         run: |
           cd build
           time ./nwgrad_oldwalk_cmp --isa ${{ matrix.isa }} --iters 200000 --seed 20261203
+      - name: Old walkers at scalar_fallback vs walk_affine at ${{ matrix.isa }}, 200,000 iterations
+        run: |
+          cd build
+          time ./nwgrad_oldwalk_cmp --isa ${{ matrix.isa }} --old-isa scalar_fallback --iters 200000 --seed 20261203
       - name: Canary (the checker must report split-Hirschberg tie paths)
         run: |
           cd build
