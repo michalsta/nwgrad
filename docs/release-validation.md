@@ -548,6 +548,98 @@ The scripts and raw logs are in the validation scripts
 `probe_fill.py`, `winload.sh`, `wsl-tbuild.sh`, `sol-corr.sh`), not in the
 repository.
 
+### Old-walker comparison, every ISA level including AVX-512
+
+Run on 2026-12-03 against `2834185` (the 0.8.0 release commit). This is the
+check listed under "Not run" above, now done. The 0.6 harness was never
+committed, so it was rebuilt as `nwgrad_oldwalk_cmp` (branch
+`ci/old-walker-cmp`, `tests/oldwalk/`, CMake option `NWGRAD_OLDWALK_CMP`).
+
+It builds the library as it stood before `858a6fd` (its parent `5d97c38`, read
+from git at configure time) in namespace `oldnw`, beside the current one,
+including the old per-ISA level units. Each iteration draws one problem and
+runs it as 8 cases: double and float32, Global and Local, Full and GuideBanded,
+each with its own traceback (Scores, Pointers, or Hirschberg/HirschbergPmax on
+pairs below `hb_cutoff`, where they run as Pointers), row-wise Full fill or
+not, band, and a default or supplied guide. Problems cover DNA and protein,
+identity, integer, tenths, real and asymmetric matrices, integer, tenths and
+real gap costs, empty, repetitive and related sequences, and occasional
+negative gap costs and invalid guides. Compared exactly: score,
+`guide_j_from_viterbi`, `aligned`, `hard_grad`, `hard_grad_and_guide` (guide
+and gradient), and on the aligner's own buffer `alignment()`, `aligned()` and
+score. A problem one version rejects must be rejected by the other. Each run
+used seed 20261203 and 200,000 iterations, which is 1,600,000 cases: 23,126
+rejected by both, and 1,576,874 compared (729,400 Scores, 727,195 Pointers,
+29,637 Hirschberg, 90,642 HirschbergPmax).
+
+Every level ran twice: once against the old library at the same level (sse2
+for `sse4`, which the old library lacks), and once against the old
+`scalar_fallback`.
+
+| Host, build | Levels | Result, each level and reference |
+|---|---|---|
+| cudak, GCC 16.2.1 | `scalar_fallback`, `sse2`, `sse4` | 0 differences |
+| wloczykij, Clang 22.1.8 | `scalar_fallback`, `sse2`, `sse4` | 0 differences |
+| nighthaven, cudak's GCC binary | `avx2` | 0 differences |
+| solace WSL (i7-11850H), GCC 15.2.0 (Ubuntu 26.04 container on wloczykij) | `avx512`, `avx2`, `sse4`, `sse2`, `scalar_fallback` | 0 differences |
+| GitHub runners, GCC 15.2.0 and Clang 21.1.8 | every x86 level, each compiler | 0 differences (1) |
+
+(1) GCC `scalar_fallback` comes from the first run, which used an earlier
+version of the harness that only ran against the same level and counted a
+zero's sign as a difference. Its 2 "differences" are the two zero-sign scores
+described below.
+
+The GitHub runners were AMD EPYC 9V74 and 9V45 and Intel Xeon 6975P-C, and each
+job's log shows AVX-512 F/CD/BW/DQ/VL and the rest in `/proc/cpuinfo`. The jobs
+ran from a throwaway draft PR (#68, closed) whose branch,
+`ci/oldwalk-avx512-080`, replaced the two workflows with one that builds and runs
+only this comparison. Runner assignment is random, and jobs that drew an AMD
+EPYC 7763 (Zen 3, no AVX-512) failed the CPU gate and ran again. Across three
+runs every compiler and level ran on an AVX-512 runner. Each job also ran a
+canary (`--canary`): Hirschberg cases on the current side split
+(`hb_cutoff` 1), so at ties they return a different optimal path. It reported
+1,915 differences in 160,000 cases, which shows that the checker catches
+path-only differences.
+
+The checker found two kinds of mismatch. Neither is a difference in the
+current walk:
+
+- **Old simd fill, 4 cases per run at every old simd level (sse2, avx2,
+  avx512).** In these cases the old library's simd fill returned a different
+  optimal path from the old `scalar_fallback`, with the same score. The current
+  library at every level matches the old `scalar_fallback` in all of them, so
+  the deviation was in the old simd fills and has been fixed since. The harness
+  re-runs every difference against the old scalar fill and counts these as
+  "old-level deviations". Reproduce with `--isa sse2 --first <i> --iters 1`
+  for iterations 65151 (float32 Global Full HirschbergPmax), 88460 (double
+  Global Full Pointers, striped), 102353 (float32 Global Full HirschbergPmax)
+  and 173404 (float32 Global Full Pointers, row-wise, negative `ge_a`). For
+  example, 88460 is DNA `GGCGGGTGGGGTGGGCTTC` against `GGCGGGTGGGGTTGGCTTTC`, with a
+  tenths matrix and `go_a=3.3206, ge_a=0.0985, go_b=0.4496, ge_b=1.1099`. Both
+  paths score 7.815551, but the old simd path ends `--GGC-GGG...` and the old
+  scalar and current paths end `--G-GCGGG...`.
+- **Sign of a zero score, 2 to 4 cases per run.** These occur with all four
+  gap costs zero and an optimum of 0. Path, guide and gradient are identical,
+  but the score is `-0.0` on one side and `+0.0` on the other. Which side gives
+  `-0.0` depends on the backend, in the old library and the current one alike:
+  old scalar `-0` against current scalar `+0` (iterations 65661, 96004), and
+  old scalar `+0` against current simd `-0` (52406, 87276). The harness
+  counts these as "zero-sign-only".
+
+The clang binary built on wloczykij does not run on other x86 hosts. It
+statically links wloczykij's own `libgcc`, whose `__cpu_indicator_init` was
+built for Piledriver and uses a TBM `bextr`, so it stops with SIGILL on
+nighthaven. That is a property of the build host, not of the code. The clang
+`avx2` and `avx512` coverage comes from the GitHub runners.
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNWGRAD_BUILD_BENCHMARKS=OFF \
+      -DNWGRAD_OLDWALK_CMP=ON -Dnanobind_DIR="$(python -m nanobind --cmake_dir)"
+cmake --build build --target nwgrad_oldwalk_cmp
+./build/nwgrad_oldwalk_cmp --isa <level> --iters 200000 --seed 20261203
+./build/nwgrad_oldwalk_cmp --isa <level> --old-isa scalar_fallback --iters 200000 --seed 20261203
+```
+
 ## 0.7 release validation
 
 Checked on 2026-10-19 against candidate
