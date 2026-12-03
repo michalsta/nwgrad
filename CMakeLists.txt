@@ -542,13 +542,18 @@ if (NWGRAD_BUILD_TESTS)
         list(FILTER _other EXCLUDE REGEX "/level_[a-z0-9]+(_soft|_inter|_sg)?\\.cpp$")
         nwgrad_test_level_objects(nwgrad_tests_levels "" ${_other})
         list(APPEND NWGRAD_TEST_LEVEL_SOURCES $<TARGET_OBJECTS:nwgrad_tests_levels>)
+        # The same objects per ISA, for a binary that links more beside them (tests/oldwalk).
+        set(NWGRAD_TEST_LEVEL_ISAS ${_isas})
+        set(NWGRAD_TEST_LEVEL_OBJS_common $<TARGET_OBJECTS:nwgrad_tests_levels>)
         foreach(isa ${_isas})
+            set(NWGRAD_TEST_LEVEL_OBJS_${isa} "")
             if (NWGRAD_TEST_LEVEL_PARTS)
                 set(_split ${NWGRAD_LEVEL_SOURCES})
                 list(FILTER _split INCLUDE REGEX "/level_${isa}(_sg)?\\.cpp$")
                 foreach(mask ${NWGRAD_TEST_LEVEL_PARTS})
                     nwgrad_test_level_objects(nwgrad_tests_levels_${isa}_p${mask} ${mask} ${_split})
                     list(APPEND NWGRAD_TEST_LEVEL_SOURCES $<TARGET_OBJECTS:nwgrad_tests_levels_${isa}_p${mask}>)
+                    list(APPEND NWGRAD_TEST_LEVEL_OBJS_${isa} $<TARGET_OBJECTS:nwgrad_tests_levels_${isa}_p${mask}>)
                 endforeach()
                 set(_whole ${NWGRAD_LEVEL_SOURCES})
                 list(FILTER _whole INCLUDE REGEX "/level_${isa}_(soft|inter)\\.cpp$")
@@ -558,6 +563,7 @@ if (NWGRAD_BUILD_TESTS)
             endif()
             nwgrad_test_level_objects(nwgrad_tests_levels_${isa} "" ${_whole})
             list(APPEND NWGRAD_TEST_LEVEL_SOURCES $<TARGET_OBJECTS:nwgrad_tests_levels_${isa}>)
+            list(APPEND NWGRAD_TEST_LEVEL_OBJS_${isa} $<TARGET_OBJECTS:nwgrad_tests_levels_${isa}>)
         endforeach()
     endif()
     add_library(nwgrad_tests_main OBJECT
@@ -688,6 +694,17 @@ if (NWGRAD_BUILD_TESTS)
         set_tests_properties(cpp_tests_tracks_${isa}
             PROPERTIES ENVIRONMENT "NWGRAD_ISA=${isa}")
     endforeach()
+
+    # ── The unified affine walk against the six walkers it replaced (opt-in) ─────
+    # Builds nwgrad_oldwalk_cmp and its oldwalk_<isa> tests; reads the old sources from
+    # git at configure time.  See tests/oldwalk/oldwalk.cmake.
+    option(NWGRAD_OLDWALK_CMP "Build the old-walker comparison (needs git history)" OFF)
+    if (NWGRAD_OLDWALK_CMP)
+        if (NOT NWGRAD_LEVEL_SOURCES)
+            message(FATAL_ERROR "NWGRAD_OLDWALK_CMP needs the level TUs (x86-64 or AArch64)")
+        endif()
+        include(tests/oldwalk/oldwalk.cmake)
+    endif()
 
 endif()
 
