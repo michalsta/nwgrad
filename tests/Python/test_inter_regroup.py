@@ -182,7 +182,7 @@ def test_score_only_plan_keeps_the_gated_groups(t, mode, level):
                             grad_mode="none", n_threads=1, kernel=level)
     la, lb = [len(x) for x in A], [len(x) for x in B]
     cells = lambda g: (max(la[i] for i in g) + 1) * (max(lb[i] for i in g) + 1)
-    with _tuning.override(inter_group_tiles=1):
+    with _tuning.override(inter_group_tiles=1, inter_score_gather_cells=None):   # no group refused
         old = b._inter_groups(score_only=True)
     if not old:
         pytest.skip("no shared groups at this level")
@@ -193,12 +193,22 @@ def test_score_only_plan_keeps_the_gated_groups(t, mode, level):
     W = 1 << (max(map(len, old)) - 1).bit_length()
     failing = [g for g in old if cells(g) > cap]
     passing = {i for g in old if cells(g) <= cap for i in g}
-    for g in failing:                     # kept whole: their pairs run their own fills, as on main
-        assert g in new
-    regrouped = [g for g in new if g not in failing]
+    # Kept whole (their pairs run their own fills, as on main), or, where every pair is past
+    # the cap alone too, cut into groups of one pair: the same own fills, one task each.  Not
+    # for int16: pairs of <= 127 may take the int8 tier, which moves whole groups.
+    split = []
+    for g in failing:
+        if g in new:
+            continue
+        assert t != "int16" and all(cells([i]) > cap for i in g)
+        assert all([i] in new for i in g)
+        split += [[i] for i in g]
+    regrouped = [g for g in new if g not in failing and g not in split]
     shared = [i for g in regrouped for i in g]
     assert set(shared) <= passing         # no pair joins the shared kernel that main kept off it
-    assert elig + other == n and ngroups == len(new) == len(failing) + len(regrouped)
+    assert elig + other == n
+    kept = [g for g in failing if g in new]
+    assert ngroups == len(new) == len(kept) + len(split) + len(regrouped)
     # The other way is allowed: a regrouped tile's tail too short to share runs its own
     # fills (2 of 400 pairs at 8 lanes): at most one partial group per tile.
     stranded = passing - set(shared)
@@ -211,3 +221,48 @@ def test_score_only_plan_keeps_the_gated_groups(t, mode, level):
             b.score_and_grad(keep_paths=False)
             out.append(np.asarray(b.scores()).tobytes())
     assert out[0] == out[1]
+
+
+@pytest.mark.parametrize("level", LEVELS)
+@pytest.mark.parametrize("mode", ["local", "global"])
+@pytest.mark.parametrize("t", ["float32", "double", "int16", "int32"])
+def test_score_only_long_pairs_one_task_each(t, mode, level):
+    """Score only: a group the cell cap refuses, every pair of it refused alone too, is cut
+    into groups of one pair (one task each: a few long pairs used to run one after another
+    in their group's task), with the scores of the striped fill.  An integer group with a
+    pair the int8 tier may take (both lengths <= 127) stays whole."""
+    from nwgrad.matrices import BLOSUM62
+    rng = np.random.default_rng(11)
+    aa = list("ACDEFGHIKLMNPQRSTVWY")
+    la = [int(k) for k in rng.integers(180, 220, 24)] + [int(k) for k in rng.integers(100, 120, 24)]
+    lb = [int(k) for k in rng.integers(180, 220, 24)] + [int(k) for k in rng.integers(100, 120, 24)]
+    A = ["".join(rng.choice(aa, k)) for k in la]
+    B = ["".join(rng.choice(aa, k)) for k in lb]
+    p = nwgrad.AlignParams(BLOSUM62, 11.0, 1.0, 11.0, 1.0)
+    kw = dict(mode=mode, grad_mode="none", n_threads=4, kernel=level)
+    b = CLS[t](A, B, p, **kw)
+    ref = CLS[t](A, B, p, **kw)
+    ref.fill = "striped"
+    cap = 121 * 121                       # every long pair is past it alone, no short pair is
+    with _tuning.override(inter_score_gather_cells=None):
+        whole = b._inter_groups(score_only=True)
+    if not whole:
+        pytest.skip("no shared groups at this level")
+    with _tuning.override(inter_score_gather_cells=cap):
+        groups = b._inter_groups(score_only=True)
+        b.score_and_grad(keep_paths=False)
+    ref.score_and_grad(keep_paths=False)
+    assert np.asarray(b.scores()).tobytes() == np.asarray(ref.scores()).tobytes()
+    cells = lambda g: (max(la[i] for i in g) + 1) * (max(lb[i] for i in g) + 1)
+    small = t in ("int16", "int32")       # int8 tier possible
+    for g in groups:                      # pairs past the cap alone: groups of one pair
+        if len(g) > 1:
+            assert any((la[i] + 1) * (lb[i] + 1) <= cap for i in g) or \
+                (small and any(max(la[i], lb[i]) <= 127 for i in g))
+        else:
+            assert cells(g) > cap
+    # (integer types: the long pairs may sit in narrow groups, which are not listed, or
+    # past the type's bound, in no group at all)
+    long_ = {i for g in whole for i in g if i < 24}
+    assert all([i] in groups for i in long_)
+    assert long_ or t in ("int16", "int32")

@@ -144,6 +144,7 @@ struct InterKey { size_t len_b, len_a, i; };
 struct InterScoreGate {
     bool (*ok)(size_t, int, int, bool, bool, bool, int) noexcept;
     size_t nalpha; bool affine, local, single; int level;
+    bool int8;   // an integer pass: a pair of both lengths <= 127 may join an int8 group
 };
 // The groups of one pass (T's, or the narrow NI's): tiles (inter_group_tiles), and for
 // score only the score gate's old routing kept (gate: the pass's inter_score_ok, or none
@@ -168,11 +169,32 @@ struct InterScoreGate {
 // nighthaven +1.5-3.6 % time).  With one copy here, run_narrow_group_ for int32 linear
 // Local is instruction-identical to main's again.  `left` takes the pairs the pass
 // leaves to their own fills (or, for the narrow pass, to T's plan).
+// A group past the cap whose every pair is past it alone too is cut into groups of one
+// pair: score_only_ ran such a group's own fills one after another in its one task, so a
+// few long pairs kept a few threads busy (nighthaven AVX2, protein L2000 float32 Global,
+// 24 pairs at 12 threads: 3 groups, 3 busy cores, 1.62x 0.7.0's time; 8 pairs at 4
+// threads 1.92x).  Each pair now is its own task, on the same own fill (bit-identical
+// scores).  A group with a pair under the cap stays whole (alone it would share the
+// kernel), and so does an integer group with a pair the int8 tier may take: ensure_plan8_
+// moves whole groups, so a split would change its routes.
 [[gnu::noinline]] inline void inter_plan_cut(std::vector<InterKey>& keys, size_t W, const InterScoreGate& gate,
                                              std::vector<size_t>& elig, std::vector<std::pair<size_t, size_t>>& groups,
                                              std::vector<size_t>& left) {
     auto la = [](const InterKey& k) { return k.len_a; };
     auto lb = [](const InterKey& k) { return k.len_b; };
+    auto solo = [&](const std::vector<InterKey>& v, size_t g, size_t e) {
+        if (!gate.ok || e - g < 2) return false;
+        for (size_t k = g; k < e; ++k)
+            if ((gate.int8 && std::max(v[k].len_a, v[k].len_b) <= 127) ||
+                gate.ok(gate.nalpha, static_cast<int>(v[k].len_a), static_cast<int>(v[k].len_b), gate.affine,
+                        gate.local, gate.single, gate.level))
+                return false;
+        for (size_t k = g; k < e; ++k) {
+            groups.emplace_back(elig.size(), elig.size() + 1);
+            elig.push_back(v[k].i);
+        }
+        return true;
+    };
     const size_t tile = inter_group_tiles(keys.size(), W);
     elig.reserve(elig.size() + keys.size());
     if (gate.ok && tile > 1) {
@@ -186,6 +208,7 @@ struct InterScoreGate {
                 keep.insert(keep.end(), old.begin() + g, old.begin() + e);
                 return;
             }
+            if (filled && solo(old, g, e)) return;
             if (filled) groups.emplace_back(elig.size(), elig.size() + (e - g));
             for (size_t k = g; k < e; ++k) (filled ? elig : left).push_back(old[k].i);
         });
@@ -196,6 +219,7 @@ struct InterScoreGate {
     // len B outgrows the group's shortest); a group of mostly padding lanes runs its
     // pairs' own fills (inter_group_filled) -- `left` takes them.
     inter_cut_groups(keys, W, tile, la, lb, [&](size_t g, size_t e, bool filled) {
+        if (filled && solo(keys, g, e)) return;
         if (filled) groups.emplace_back(elig.size(), elig.size() + (e - g));
         for (size_t k = g; k < e; ++k) (filled ? elig : left).push_back(keys[k].i);
     });
@@ -2509,7 +2533,8 @@ public:
     // The inter-pair plan as the next "interpair" call runs it, rebuilt if stale:
     // {pairs in shared groups, pairs on their own fill, groups}.  For nwgrad._tuning
     // sweeps, to see where the gates routed the pairs.  (The score-only gather gate,
-    // inter_score_ok, acts per group inside the call and is not reflected here.)
+    // inter_score_ok, acts per group inside the call and is not reflected here, beyond the
+    // refused groups inter_plan_cut cuts into groups of one pair.)
     std::array<size_t, 3> inter_plan_counts(bool score_only = false) {
         const bool rows = score_only && grad_mode_ == GradMode::None;
         const InterPlan& P = ensure_plan_(rows, narrow_inter_on_());
@@ -2646,7 +2671,7 @@ private:
             inter_plan_cut(nkeys, static_cast<size_t>(KN.template of<NI>().inter_w),
                            InterScoreGate{(rows && KN.template of<NI>().inter_score) ? &inter_score_ok<NI> : nullptr,
                                           static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
-                                          s_.n_threads == 1, P.nbackend},
+                                          s_.n_threads == 1, P.nbackend, true},
                            P.nelig, P.ngroups, rest);
             back = std::move(rest);
         } else {
@@ -2669,7 +2694,7 @@ private:
         inter_plan_cut(keys, static_cast<size_t>(inter_w_(K)),
                        InterScoreGate{(rows && has_inter_score_(K) && linear_fill_ok_(K)) ? &inter_score_ok<T> : nullptr,
                                       static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
-                                      s_.n_threads == 1, P.backend},
+                                      s_.n_threads == 1, P.backend, nw_is_int<T>},
                        P.elig, P.groups, P.other);
         dst = std::move(P);
         return dst;
