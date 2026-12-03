@@ -211,3 +211,53 @@ def test_score_only_plan_keeps_the_gated_groups(t, mode, level):
             b.score_and_grad(keep_paths=False)
             out.append(np.asarray(b.scores()).tobytes())
     assert out[0] == out[1]
+
+
+@pytest.mark.parametrize("level", LEVELS)
+@pytest.mark.parametrize("mode", ["local", "global"])
+@pytest.mark.parametrize("t", ["float32", "double", "int16", "int32"])
+def test_score_only_long_groups_cut_short_kept(t, mode, level):
+    """Score only, a cell cap that refuses every pair alone: a refused group of more than half
+    a thread's share of the batch's cells is cut into groups of one pair (one task each: a
+    few long pairs used to run one after another in their group's task), and the many short
+    pairs' groups stay whole (one task per short pair cost 4-5 % on NEON, where the caps
+    refuse short pairs too).  One thread: nothing is cut.  Scores are the striped fill's.
+    An integer group with a pair the int8 tier may take (both lengths <= 127) stays whole."""
+    from nwgrad.matrices import BLOSUM62
+    rng = np.random.default_rng(11)
+    aa = list("ACDEFGHIKLMNPQRSTVWY")
+    nl, ns = 16, 200
+    la = [int(k) for k in rng.integers(380, 420, nl)] + [int(k) for k in rng.integers(40, 50, ns)]
+    lb = [int(k) for k in rng.integers(380, 420, nl)] + [int(k) for k in rng.integers(40, 50, ns)]
+    A = ["".join(rng.choice(aa, k)) for k in la]
+    B = ["".join(rng.choice(aa, k)) for k in lb]
+    p = nwgrad.AlignParams(BLOSUM62, 11.0, 1.0, 11.0, 1.0)
+    kw = dict(mode=mode, grad_mode="none", kernel=level)
+    b = CLS[t](A, B, p, n_threads=8, **kw)
+    b1 = CLS[t](A, B, p, n_threads=1, **kw)
+    ref = CLS[t](A, B, p, n_threads=8, **kw)
+    ref.fill = "striped"
+    cap = 30 * 30                         # every pair is past it alone
+    with _tuning.override(inter_score_gather_cells=None):
+        whole = b._inter_groups(score_only=True)
+    if not whole:
+        pytest.skip("no shared groups at this level")
+    with _tuning.override(inter_score_gather_cells=cap):
+        groups = b._inter_groups(score_only=True)
+        groups1 = b1._inter_groups(score_only=True)
+        b.score_and_grad(keep_paths=False)
+        b1.score_and_grad(keep_paths=False)
+    ref.score_and_grad(keep_paths=False)
+    want = np.asarray(ref.scores()).tobytes()
+    assert np.asarray(b.scores()).tobytes() == want
+    assert np.asarray(b1.scores()).tobytes() == want
+    small = t in ("int16", "int32")       # int8 tier possible for the short pairs
+    # (integer types: the long pairs may sit in narrow groups, which are not listed, or
+    # past the type's bound, in no group at all)
+    long_ = {i for g in whole for i in g if i < nl}
+    assert long_ or small
+    assert all([i] in groups for i in long_)                   # cut: one task each
+    short = [g for g in groups if any(i >= nl for i in g)]
+    assert short or small
+    assert all(len(g) > 1 for g in short)                      # kept whole
+    assert all(len(g) > 1 for g in groups1)                    # one thread: no cut

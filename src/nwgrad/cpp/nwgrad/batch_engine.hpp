@@ -144,6 +144,8 @@ struct InterKey { size_t len_b, len_a, i; };
 struct InterScoreGate {
     bool (*ok)(size_t, int, int, bool, bool, bool, int) noexcept;
     size_t nalpha; bool affine, local, single; int level;
+    bool int8;   // an integer pass: a pair of both lengths <= 127 may join an int8 group
+    size_t cut_cells;   // inter_plan_cut cuts a refused group of more cells than this (SIZE_MAX: none)
 };
 // The groups of one pass (T's, or the narrow NI's): tiles (inter_group_tiles), and for
 // score only the score gate's old routing kept (gate: the pass's inter_score_ok, or none
@@ -168,11 +170,44 @@ struct InterScoreGate {
 // nighthaven +1.5-3.6 % time).  With one copy here, run_narrow_group_ for int32 linear
 // Local is instruction-identical to main's again.  `left` takes the pairs the pass
 // leaves to their own fills (or, for the narrow pass, to T's plan).
+// A group past the cap whose every pair is past it alone too is cut into groups of one
+// pair: score_only_ ran such a group's own fills one after another in its one task, so a
+// few long pairs kept a few threads busy (nighthaven AVX2, protein L2000 float32 Global,
+// 24 pairs at 12 threads: 3 groups, 3 busy cores, 1.62x 0.7.0's time; 8 pairs at 4
+// threads 1.92x).  Each pair now is its own task, on the same own fill (bit-identical
+// scores).  A group with a pair under the cap stays whole (alone it would share the
+// kernel), and so does an integer group with a pair the int8 tier may take: ensure_plan8_
+// moves whole groups, so a split would change its routes.
+// Only a group of more than half a thread's share of the batch's cells is cut
+// (gate.cut_cells: (len A + 1)(len B + 1) summed over every pair of the batch, over
+// 2 n_threads; never at one thread).  The workers take tasks dynamically, so the call takes at most the share plus
+// its largest task: a task under half the share stretches it by under half, and those are
+// left whole.  At most 2 n_threads groups qualify, so the cut adds at most 2 W n_threads
+// tasks, whatever the batch's size.  Cutting every refused group cost NEON (whose caps
+// refuse short pairs too: double score_affine 0) one task per pair on many short pairs
+// (spot, Fedora, 2026-12-03, 8 threads: miRNA 22x50 double Local 1.05x main's time, 400
+// protein pairs of 300-1000 float32 Global 1.04-1.05x; 1 thread 1.006-1.01x).
 [[gnu::noinline]] inline void inter_plan_cut(std::vector<InterKey>& keys, size_t W, const InterScoreGate& gate,
                                              std::vector<size_t>& elig, std::vector<std::pair<size_t, size_t>>& groups,
                                              std::vector<size_t>& left) {
     auto la = [](const InterKey& k) { return k.len_a; };
     auto lb = [](const InterKey& k) { return k.len_b; };
+    auto solo = [&](const std::vector<InterKey>& v, size_t g, size_t e) {
+        if (!gate.ok || e - g < 2) return false;
+        size_t cells = 0;
+        for (size_t k = g; k < e; ++k) cells += (v[k].len_a + 1) * (v[k].len_b + 1);
+        if (cells <= gate.cut_cells) return false;
+        for (size_t k = g; k < e; ++k)
+            if ((gate.int8 && std::max(v[k].len_a, v[k].len_b) <= 127) ||
+                gate.ok(gate.nalpha, static_cast<int>(v[k].len_a), static_cast<int>(v[k].len_b), gate.affine,
+                        gate.local, gate.single, gate.level))
+                return false;
+        for (size_t k = g; k < e; ++k) {
+            groups.emplace_back(elig.size(), elig.size() + 1);
+            elig.push_back(v[k].i);
+        }
+        return true;
+    };
     const size_t tile = inter_group_tiles(keys.size(), W);
     elig.reserve(elig.size() + keys.size());
     if (gate.ok && tile > 1) {
@@ -186,6 +221,7 @@ struct InterScoreGate {
                 keep.insert(keep.end(), old.begin() + g, old.begin() + e);
                 return;
             }
+            if (filled && solo(old, g, e)) return;
             if (filled) groups.emplace_back(elig.size(), elig.size() + (e - g));
             for (size_t k = g; k < e; ++k) (filled ? elig : left).push_back(old[k].i);
         });
@@ -196,6 +232,7 @@ struct InterScoreGate {
     // len B outgrows the group's shortest); a group of mostly padding lanes runs its
     // pairs' own fills (inter_group_filled) -- `left` takes them.
     inter_cut_groups(keys, W, tile, la, lb, [&](size_t g, size_t e, bool filled) {
+        if (filled && solo(keys, g, e)) return;
         if (filled) groups.emplace_back(elig.size(), elig.size() + (e - g));
         for (size_t k = g; k < e; ++k) (filled ? elig : left).push_back(keys[k].i);
     });
@@ -2509,7 +2546,8 @@ public:
     // The inter-pair plan as the next "interpair" call runs it, rebuilt if stale:
     // {pairs in shared groups, pairs on their own fill, groups}.  For nwgrad._tuning
     // sweeps, to see where the gates routed the pairs.  (The score-only gather gate,
-    // inter_score_ok, acts per group inside the call and is not reflected here.)
+    // inter_score_ok, acts per group inside the call and is not reflected here, beyond the
+    // refused groups inter_plan_cut cuts into groups of one pair.)
     std::array<size_t, 3> inter_plan_counts(bool score_only = false) {
         const bool rows = score_only && grad_mode_ == GradMode::None;
         const InterPlan& P = ensure_plan_(rows, narrow_inter_on_());
@@ -2528,6 +2566,7 @@ private:
     struct InterPlan {
         int default_backend = -1000, hb_cutoff = -1;   // what it was built for
         unsigned gate_epoch = ~0u;                      // ... and under which gate overrides
+        int threads = -1;                               // ... and n_threads (rows plans; else 0)
         NwIntBound<T> ib;                               // ... and bound facts (integer T)
         int backend = -1;                               // every group's vector backend
         std::vector<size_t> elig, other;
@@ -2613,11 +2652,12 @@ private:
         const unsigned epoch = gate_epoch();
         // (floating T: never prepared, so the key compares constants; skipped at compile time)
         const NwIntBound<T> ib = (nw_is_int<T> && params_) ? params_->ib : NwIntBound<T>{};
+        const int threads = rows ? s_.n_threads : 0;   // inter_plan_cut's cut (rows plans only)
         if (dst.default_backend == def_backend && dst.hb_cutoff == s_.hb_cutoff &&
-            dst.gate_epoch == epoch && (!nw_is_int<T> || same_bound_(dst.ib, ib))) return dst;
+            dst.gate_epoch == epoch && dst.threads == threads && (!nw_is_int<T> || same_bound_(dst.ib, ib))) return dst;
         const size_t N = size();
         InterPlan P;
-        P.default_backend = def_backend; P.hb_cutoff = s_.hb_cutoff; P.gate_epoch = epoch; P.ib = ib;
+        P.default_backend = def_backend; P.hb_cutoff = s_.hb_cutoff; P.gate_epoch = epoch; P.threads = threads; P.ib = ib;
         P.backend = inter_backend_();
         P.nbackend = narrow ? narrow_inter_backend_() : -1;
         if (P.backend < 0 && P.nbackend < 0) {
@@ -2625,6 +2665,13 @@ private:
             std::iota(P.other.begin(), P.other.end(), size_t{0});
             dst = std::move(P);
             return dst;
+        }
+        // inter_plan_cut: a refused group past half a thread's share of the batch's cells is cut
+        size_t cut = SIZE_MAX;
+        if (threads > 1) {
+            size_t cells = 0;
+            for (size_t i = 0; i < N; ++i) cells += (len_a(i) + 1) * (len_b(i) + 1);
+            cut = cells / (2 * static_cast<size_t>(threads));
         }
         using Key = InterKey;
         auto by_len = [](const Key& x, const Key& y) {
@@ -2646,7 +2693,7 @@ private:
             inter_plan_cut(nkeys, static_cast<size_t>(KN.template of<NI>().inter_w),
                            InterScoreGate{(rows && KN.template of<NI>().inter_score) ? &inter_score_ok<NI> : nullptr,
                                           static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
-                                          s_.n_threads == 1, P.nbackend},
+                                          s_.n_threads == 1, P.nbackend, true, cut},
                            P.nelig, P.ngroups, rest);
             back = std::move(rest);
         } else {
@@ -2669,7 +2716,7 @@ private:
         inter_plan_cut(keys, static_cast<size_t>(inter_w_(K)),
                        InterScoreGate{(rows && has_inter_score_(K) && linear_fill_ok_(K)) ? &inter_score_ok<T> : nullptr,
                                       static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
-                                      s_.n_threads == 1, P.backend},
+                                      s_.n_threads == 1, P.backend, nw_is_int<T>, cut},
                        P.elig, P.groups, P.other);
         dst = std::move(P);
         return dst;
@@ -3301,7 +3348,7 @@ private:
     };
     struct Inter8Plan {
         const InterPlan* base = nullptr;   // the plan it splits, and that plan's identity
-        int base_backend = -1000, base_hb = -1; unsigned base_epoch = ~0u;
+        int base_backend = -1000, base_hb = -1, base_threads = -1; unsigned base_epoch = ~0u;
         int lmin = -1;
         std::vector<size_t> elig8;
         std::vector<std::pair<size_t, size_t>> groups8;
@@ -3372,11 +3419,11 @@ private:
         if (!inter8_call_(PL, c)) return nullptr;
         Inter8Plan& P = plan8_;
         if (P.base == &PL && P.base_backend == PL.default_backend && P.base_hb == PL.hb_cutoff &&
-            P.base_epoch == PL.gate_epoch && P.lmin == c.lmin &&
+            P.base_epoch == PL.gate_epoch && P.base_threads == PL.threads && P.lmin == c.lmin &&
             (!nw_is_int<T> || same_bound_(P.rest.ib, PL.ib))) return &P;
         P = Inter8Plan{};
         P.base = &PL; P.base_backend = PL.default_backend; P.base_hb = PL.hb_cutoff;
-        P.base_epoch = PL.gate_epoch; P.lmin = c.lmin;
+        P.base_epoch = PL.gate_epoch; P.base_threads = PL.threads; P.lmin = c.lmin;
         const LevelKernels& K = level_kernels(PL.backend);
         using Key = InterKey;
         std::vector<Key> k8, k8n;   // k8n: the narrow groups' pairs
@@ -3390,7 +3437,7 @@ private:
         // batch's long pairs off main's groups: mixmir (half miRNA, half DNA L300-500) int16
         // Local score 1.15-1.24 on nighthaven (linear +30 % instructions).
         InterPlan& R = P.rest;
-        R.default_backend = PL.default_backend; R.hb_cutoff = PL.hb_cutoff; R.gate_epoch = PL.gate_epoch;
+        R.default_backend = PL.default_backend; R.hb_cutoff = PL.hb_cutoff; R.gate_epoch = PL.gate_epoch; R.threads = PL.threads;
         R.ib = PL.ib; R.backend = PL.backend; R.nbackend = PL.nbackend;
         auto take = [&](const std::vector<size_t>& elig, const std::vector<std::pair<size_t, size_t>>& groups,
                         std::vector<size_t>& relig, std::vector<std::pair<size_t, size_t>>& rgroups, std::vector<Key>& to) {
