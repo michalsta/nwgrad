@@ -247,6 +247,153 @@ or less, except the 4-thread protein cell (9.3% for 0.7.0, 5.5% for 0.8.0).
 No cell is slower in 0.8.0. The two cells that did not get faster (f32 hard
 global DNA, affine and linear) are equal within 0.1%.
 
+### Timing on nighthaven (x86-64-v3)
+
+Checked on 2026-12-03 on nighthaven (Intel Core i5-12500, AVX2, 6 cores / 12
+threads, Gentoo) with the system CPython 3.14.10 and NumPy 2.5.5. The 0.8.0
+wheel is `nwgrad-0.8.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl`
+from the Wheels run of #66 (run 46895988332, head `7cdef50`, tree equal to
+`2834185`); the 0.7.0 wheel came from PyPI. Both report `avx2` and
+`gcc 14.2.1 20250110 (Red Hat 14.2.1-11)`. Nothing was compiled on nighthaven.
+The host was idle (load 0.0, no Portage job); the harness waited before every
+cell until other processes used less than half a core, and never had to.
+
+Wheel and install size (cp314 manylinux x86-64):
+
+| | Wheel | Installed `nwgrad/` | `nwgrad_ext` .so |
+|---|---:|---:|---:|
+| 0.7.0 | 3.0 MB | 8.4 MB | 7.4 MB |
+| 0.8.0 | 27.2 MB | 70.9 MB | 69.2 MB |
+
+The harness (`ab_rel080.py`, in the validation scripts, not in the repository)
+builds a batch with its pairs in the constructor and times `score_and_grad()`,
+the only API both versions share, with every setting at its default
+(traceback `auto`, fill `interpair`, so 0.8's new defaults are in). Each cell
+runs in a fresh process: one warm-up call, then calls until at least 5 and 1 s,
+and the process reports the median call. Cells alternate the versions, the
+order reversed every round; the table gives the median of 5 rounds and
+`0.8 / 0.7` (below 1 is faster). The spread across rounds was under 3% at one
+thread and up to about 8% at 12. Workloads: miRNA x target site, 100,000 pairs
+from Manakov (`manakov_fit_rc.tsv`), 4-letter matrix, gaps 1/0.5; DNA L100,
+20,000 random 100-base sequences against a mutated copy; protein L180-220, 4,000
+random human proteome pairs, BLOSUM62 11/1; long pairs, real proteins
+concatenated to exactly 2000 or 5000 residues against a 30%-mutated copy,
+2 (L2000) or 1 (L5000) pairs per thread. Semi-global and glocal are new in 0.8
+(0.7.0 rejects the modes), so they have no 0.7 cell.
+
+| workload | class | mode | gaps | grad | t1 0.7 ms | t1 0.8 ms | t1 0.8/0.7 | t12 0.7 ms | t12 0.8 ms | t12 0.8/0.7 |
+|---|---|---|---|---|--:|--:|--:|--:|--:|--:|
+| miRNA x site (100k) | SeqPairBatch (f32) | local | affine | none | 36.90 | 34.67 | 0.94 | 7.90 | 7.35 | 0.93 |
+| miRNA x site (100k) | SeqPairBatch (f32) | local | affine | hard | 67.41 | 65.31 | 0.97 | 14.17 | 12.66 | 0.89 |
+| miRNA x site (100k) | SeqPairBatch (f32) | local | affine | soft | 342.03 | 161.89 | 0.47 | 70.61 | 33.74 | 0.48 |
+| miRNA x site (100k) | SeqPairBatch (f32) | global | linear | hard | 75.17 | 69.55 | 0.93 | 12.58 | 12.04 | 0.96 |
+| miRNA x site (100k) | SeqPairBatchDouble | local | affine | none | 71.65 | 64.45 | 0.90 | 15.60 | 14.69 | 0.94 |
+| miRNA x site (100k) | SeqPairBatchDouble | local | affine | hard | 119.10 | 106.49 | 0.89 | 27.01 | 23.19 | 0.86 |
+| miRNA x site (100k) | SeqPairBatchDouble | local | affine | soft | 395.88 | 239.50 | 0.60 | 85.84 | 52.80 | 0.62 |
+| miRNA x site (100k) | SeqPairBatchDouble | global | linear | hard | 97.67 | 86.89 | 0.89 | 18.41 | 17.07 | 0.93 |
+| DNA L100 (20k) | SeqPairBatch (f32) | global | affine | none | 50.78 | 45.96 | 0.91 | 11.14 | 9.88 | 0.89 |
+| DNA L100 (20k) | SeqPairBatch (f32) | global | affine | hard | 79.79 | 76.74 | 0.96 | 20.29 | 17.76 | 0.88 |
+| DNA L100 (20k) | SeqPairBatch (f32) | global | affine | soft | 1297.53 | 296.01 | 0.23 | 224.86 | 69.54 | 0.31 |
+| DNA L100 (20k) | SeqPairBatchDouble | global | affine | none | 96.84 | 92.22 | 0.95 | 21.50 | 19.63 | 0.91 |
+| DNA L100 (20k) | SeqPairBatchDouble | global | affine | hard | 141.95 | 136.39 | 0.96 | 35.95 | 32.91 | 0.92 |
+| DNA L100 (20k) | SeqPairBatchDouble | global | affine | soft | 1201.86 | 483.62 | 0.40 | 210.02 | 110.83 | 0.53 |
+| DNA L100 (20k) | SeqPairBatch (f32) | global | linear | hard | 53.53 | 50.72 | 0.95 | 10.87 | 9.78 | 0.90 |
+| DNA L100 (20k) | SeqPairBatch (f32) | local | affine | hard | 100.08 | 92.11 | 0.92 | 25.81 | 21.24 | 0.82 |
+| protein L180-220 (4k) | SeqPairBatch (f32) | local | affine | none | 62.17 | 44.32 | 0.71 | 9.00 | 7.47 | 0.83 |
+| protein L180-220 (4k) | SeqPairBatch (f32) | local | affine | hard | 242.06 | 94.28 | 0.39 | 43.31 | 26.07 | 0.60 |
+| protein L180-220 (4k) | SeqPairBatch (f32) | local | affine | soft | 890.01 | 337.85 | 0.38 | 169.15 | 98.26 | 0.58 |
+| protein L180-220 (4k) | SeqPairBatch (f32) | global | affine | hard | 338.92 | 97.28 | 0.29 | 55.66 | 29.31 | 0.53 |
+| protein L180-220 (4k) | SeqPairBatchDouble | local | affine | none | 91.07 | 66.90 | 0.73 | 13.12 | 12.42 | 0.95 |
+| protein L180-220 (4k) | SeqPairBatchDouble | local | affine | hard | 311.04 | 156.63 | 0.50 | 55.03 | 39.84 | 0.72 |
+| protein L180-220 (4k) | SeqPairBatchDouble | local | affine | soft | 963.52 | 478.64 | 0.50 | 183.32 | 127.06 | 0.69 |
+| protein L180-220 (4k) | SeqPairBatchDouble | global | affine | hard | 280.61 | 161.82 | 0.58 | 47.60 | 35.88 | 0.75 |
+| protein L180-220 (4k) | SeqPairBatch (f32) | global | linear | hard | 217.77 | 67.80 | 0.31 | 23.49 | 11.20 | 0.48 |
+| protein L2000 (2/thread) | SeqPairBatch (f32) | global | affine | hard | 10.20 | 3.61 | 0.35 | 20.97 | 8.87 | 0.42 |
+| protein L2000 (2/thread) | SeqPairBatch (f32) | local | affine | hard | 19.17 | 3.42 | 0.18 | 39.47 | 8.54 | 0.22 |
+| protein L2000 (2/thread) | SeqPairBatch (f32) | global | affine | soft | 154.46 | 30.72 | 0.20 | 738.75 | 74.82 | 0.10 |
+| protein L5000 (1/thread) | SeqPairBatch (f32) | global | affine | hard | 26.38 | 10.43 | 0.40 | 50.29 | 24.82 | 0.49 |
+| protein L2000 (2/thread) | SeqPairBatchDouble | global | affine | hard | 26.57 | 5.37 | 0.20 | 40.96 | 13.60 | 0.33 |
+| protein L2000 (2/thread) | SeqPairBatchDouble | local | affine | hard | 20.74 | 5.14 | 0.25 | 53.96 | 13.07 | 0.24 |
+| protein L2000 (2/thread) | SeqPairBatchDouble | global | affine | soft | 172.13 | 48.02 | 0.28 | 802.79 | 163.70 | 0.20 |
+| protein L5000 (1/thread) | SeqPairBatchDouble | global | affine | hard | 89.88 | 15.29 | 0.17 | 120.26 | 36.45 | 0.30 |
+| protein L2000 (2/thread) | SeqPairBatch (f32) | global | affine | none | 6.41 | 3.37 | 0.53 | 9.75 | 16.37 | **1.68** |
+| protein L5000 (1/thread) | SeqPairBatch (f32) | local | affine | hard | 57.38 | 9.63 | 0.17 | 107.48 | 24.26 | 0.23 |
+
+Geometric mean of `0.8 / 0.7` over the 35 cells: 0.49 at 1 thread, 0.57 at 12.
+Three of 0.8's changed defaults account for the largest ratios by design:
+`traceback="auto"` now runs Grid or Pointers on long pairs (exact optimum;
+float32 scores may come out slightly higher, ties may take another path), the
+float32 classes run the soft pass in float32, and the double soft pass flushes
+subnormals to zero. Setting 0.8 back to 0.7's choices shows how much is the
+default and how much the kernels (same harness, 5 rounds, 0.8 so configured
+against 0.7.0 at its defaults):
+
+| Cell (0.8 setting) | t1 0.8 / 0.7 | t12 0.8 / 0.7 | 0.8 default, t1 |
+|---|--:|--:|--:|
+| miRNA f32 soft (`soft_precision="double"`) | 0.69 | 0.70 | 0.47 |
+| DNA L100 f32 soft (`soft_precision="double"`) | 0.38 | 0.51 | 0.23 |
+| protein L200 f32 soft (`soft_precision="double"`) | 0.55 | 0.75 | 0.38 |
+| L2000 f32 soft (`soft_precision="double"`) | 0.33 | 0.21 | 0.20 |
+| miRNA f64 soft (`NWGRAD_SOFT_DOUBLE_FTZ=0`) | 0.57 | 0.62 | 0.60 |
+| DNA L100 f64 soft (`NWGRAD_SOFT_DOUBLE_FTZ=0`) | 0.40 | 0.54 | 0.40 |
+| protein L200 f64 soft (`NWGRAD_SOFT_DOUBLE_FTZ=0`) | 0.50 | 0.70 | 0.50 |
+| L2000 f64 soft (`NWGRAD_SOFT_DOUBLE_FTZ=0`) | 0.58 | 0.26 | 0.28 |
+| L2000 f32 global hard (`traceback="hirschberg_pmax"`) | 0.66 | 0.73 | 0.35 |
+| L5000 f64 global hard (`traceback="hirschberg"`) | 0.51 | 0.74 | 0.17 |
+
+Flush-to-zero changes nothing on short pairs (no subnormals there) and halves
+the L2000 double soft time. The float32 soft pass gains 1.4-1.7x (1 thread) over 0.8's
+own double pass. Both old tracebacks are themselves faster in 0.8.
+
+**Regression: few long pairs, score only, several threads.** The one cell
+slower in 0.8 is L2000 float32 global affine `grad_mode="none"` at 12 threads
+(24 pairs): 9.75 ms against 16.37 ms, 1.68x. Confirmed with 7 rounds:
+
+| Cell (score only, affine, L2000) | 0.7.0 ms | 0.8.0 ms | 0.8 / 0.7 |
+|---|--:|--:|--:|
+| f32 global, 12 threads, 24 pairs | 9.75 | 15.77 | **1.62** |
+| f64 global, 12 threads, 24 pairs | 13.27 | 14.59 | **1.10** |
+| f32 local, 12 threads, 24 pairs | 8.24 | 14.04 | **1.70** |
+| f32 global, 4 threads, 8 pairs | 6.97 | 13.40 | **1.92** |
+| f32 global, 12 threads, 24 pairs, `fill="striped"` | 9.70 | 6.64 | 0.68 |
+| f32 global, 12 threads, 96 pairs | 38.49 | 27.57 | 0.72 |
+| f32 local, 12 threads, 96 pairs | 35.91 | 27.12 | 0.76 |
+
+At 1 and 2 threads 0.8 is faster (0.53 at 1 thread); from 4 threads with 2
+pairs per thread a call takes as long as one thread scoring every pair
+(8 pairs x 1.67 ms = 13.4 ms at 4 threads), and `perf stat` shows about 3 cores
+busy at 12 threads against 12 with `fill="striped"`. Cause: `score_only_()`
+(`batch_engine.hpp`) still puts the pairs into the inter-pair plan's groups of
+`W` lanes (8 for float32, 4 for float64 on AVX2), one task per group. Since
+`c521306` ("Score-only: gate the inter-pair gather kernel by cells") the cell
+cap `inter_score_ok()` is checked when a group runs, not when it is planned:
+a group of long pairs fails it in `run16` and its pairs run one after another
+on their own fills inside that single task. With fewer than `W` x threads
+pairs, most threads have no task. With enough pairs (96 at 12 threads) 0.8 is
+faster again, and so is `fill="striped"`, which sends each pair to its own
+task. Applying the same cap in the planner (or splitting a refused group back
+into per-pair tasks) would fix it. Hard and soft gradients on the same pairs
+are not affected (0.10-0.49).
+
+The repository's `tools/bench_ab.py` (miRNA x target, 100,000 pairs, local
+affine double, best of 5 rounds, with a 0.7-against-0.7 control) agrees on the
+training-loop path:
+
+| Section | t1 0.8 / 0.7 | t12 0.8 / 0.7 | control |
+|---|--:|--:|--:|
+| construct (100k pairs) | 1.03 | 1.05 | 0.98-1.01 |
+| iter_hard | 0.90 | 0.87 | 1.00 |
+| iter_banded | 0.89 | 0.92 | 0.99-1.00 |
+| iter_soft | 0.88 | 0.84 | 1.00 |
+| stream (`align()`) | 0.94 | 0.93 | 1.00 |
+| seqpair (per `SeqPairDouble`) | 0.82 | - | 1.01 |
+
+Batch construction is 3-5% slower (24.4 to 25.1 ms at 1 thread, 18.8 to 19.7
+ms at 12, for 100,000 pairs; 11 rounds, control 1.00-1.01). It is a one-off
+cost per batch, under 1 ms here, and was not traced to a commit; the 0.8
+constructor builds the engine with its pairs and one params (`7f45155`), which
+is the likely place.
+
 ## 0.7 release validation
 
 Checked on 2026-10-19 against candidate
