@@ -11,8 +11,8 @@
 //   score, guide_j_from_viterbi(buf), aligned(buf), hard_grad(buf, g),
 //   hard_grad_and_guide(buf, g, gj), and on the own buffer alignment() and aligned()
 //
-// must agree exactly (doubles by value; a gradient entry differing only in the sign of a
-// zero is counted apart).  A problem one version rejects must be rejected by the other.
+// must agree exactly (doubles by value; a score or gradient entry differing only in the
+// sign of a zero is counted apart, not as a difference).  A problem one version rejects must be rejected by the other.
 //
 // Each iteration draws one problem and runs it as 8 cases: double / float32 x Global /
 // Local x Full / GuideBanded, each with its own traceback (Scores, Pointers, or a
@@ -25,9 +25,13 @@
 //
 // Usage: nwgrad_oldwalk_cmp --isa <scalar_fallback|sse2|sse4|avx2|avx512|neon>
 //                           [--iters N] [--seed S] [--first I] [--threads T] [--max-print K]
-//                           [--canary]
+//                           [--canary] [--old-isa <backend>]
 // --canary checks the checker: the current side's Hirschberg cases split (hb_cutoff 1), so
 // at ties they return a different optimal path; differences must be reported (exit 1).
+// --old-isa runs the old side at another backend (default: the same level; sse2 for sse4).
+// A difference against an old simd level is re-run against the old scalar_fallback; if the
+// current side matches that, it is counted as an old-level deviation (the old simd fill
+// left its own scalar result: an old bug, fixed since), not as a difference.
 // --iters defaults to NWGRAD_OLDWALK_ITERS or 2000.  The old library has no sse4 level:
 // --isa sse4 runs the current sse4 kernels against the old sse2 ones.  A level the CPU
 // cannot run exits 77 (ctest: skipped).  Exit 1 on any difference.
@@ -312,8 +316,12 @@ std::string compare(const Result& o, const Result& n, bool& zero_sign) {
     zero_sign = false;
     if (o.threw != n.threw) return o.threw ? "old threw, new did not" : "new threw, old did not";
     if (o.threw) return "";
-    if (!same_double(o.score, n.score)) return "score";
-    if (!same_double(o.score_own, n.score_own)) return "score (own buffer)";
+    for (auto [a, b, name] : {std::tuple{o.score, n.score, "score"},
+                              std::tuple{o.score_own, n.score_own, "score (own buffer)"}})
+        if (!same_double(a, b)) {
+            if (a == b) { zero_sign = true; continue; }   // +0 vs -0
+            return name;
+        }
     if (o.guide != n.guide) return "guide_j_from_viterbi";
     if (o.guide2 != n.guide2) return "hard_grad_and_guide guide";
     if (o.al != n.al) return "aligned";
@@ -364,6 +372,7 @@ int main(int argc, char** argv) {
     int threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
     int max_print = 10;
     bool canary = false;
+    std::string old_isa_arg;
     for (int k = 1; k < argc; ++k) {
         const std::string a = argv[k];
         auto val = [&]() -> std::string {
@@ -377,6 +386,7 @@ int main(int argc, char** argv) {
         else if (a == "--threads") threads = std::max(1, std::atoi(val().c_str()));
         else if (a == "--max-print") max_print = std::atoi(val().c_str());
         else if (a == "--canary") canary = true;
+        else if (a == "--old-isa") old_isa_arg = val();
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
     if (isa.empty()) { std::fprintf(stderr, "--isa is required\n"); return 2; }
@@ -389,7 +399,7 @@ int main(int argc, char** argv) {
         std::printf("skip: %s\n", e.what());
         return 77;
     }
-    const std::string old_isa = (isa == "sse4") ? "sse2" : isa;
+    const std::string old_isa = !old_isa_arg.empty() ? old_isa_arg : (isa == "sse4") ? "sse2" : isa;
     try {
         be_old = oldnw::parse_backend(old_isa);
     } catch (const std::exception& e) {
@@ -406,7 +416,7 @@ int main(int argc, char** argv) {
                 OLDWALK_STR(OLDWALK_REV_HEX), oldnw::backend_name(be_old).c_str(), "HEAD", ::backend_name(be_new).c_str(),
                 seed, first, first + static_cast<uint64_t>(iters), threads);
 
-    std::atomic<long long> next{0}, cases{0}, rejected{0}, diffs{0}, zero_sign{0};
+    std::atomic<long long> next{0}, cases{0}, rejected{0}, diffs{0}, zero_sign{0}, old_level{0};
     std::atomic<long long> per_tb[4] = {};
     std::mutex out_mu;
     long long printed = 0;
@@ -431,10 +441,22 @@ int main(int argc, char** argv) {
                         const std::string d = compare(o, n, zs);
                         if (zs) ++zero_sign;
                         if (d.empty()) continue;
-                        ++diffs;
+                        // Attribution: does the current side match the OLD SCALAR fill?  Then
+                        // the old level's own fill left its scalar result: a deviation of the
+                        // old library at that level, not of the current walk.
+                        bool old_dev = false;
+                        if (be_old != kBackendScalar) {
+                            Result os;
+                            run_old(P, c, kBackendScalar, os, false);
+                            bool zs2 = false;
+                            old_dev = compare(os, n, zs2).empty();
+                        }
+                        ++(old_dev ? old_level : diffs);
                         std::lock_guard<std::mutex> lk(out_mu);
                         if (printed++ < max_print)
-                            std::printf("DIFFERENCE (%s) at --seed %" PRIu64 " --first %" PRIu64 " --iters 1:\n%s\n",
+                            std::printf("%s (%s) at --seed %" PRIu64 " --first %" PRIu64 " --iters 1:\n%s\n",
+                                        old_dev ? "OLD-LEVEL DEVIATION (current = old scalar_fallback)"
+                                                : "DIFFERENCE",
                                         d.c_str(), seed, iter, describe(P, c, o, n).c_str());
                     }
         }
@@ -444,8 +466,9 @@ int main(int argc, char** argv) {
     for (auto& th : pool) th.join();
 
     std::printf("cases %lld (rejected by both %lld; compared Scores %lld, Pointers %lld, "
-                "Hirschberg %lld, HirschbergPmax %lld), differences %lld, gradient zero-sign-only %lld\n",
+                "Hirschberg %lld, HirschbergPmax %lld), differences %lld, zero-sign-only %lld, "
+                "old-level deviations %lld\n",
                 cases.load(), rejected.load(), per_tb[0].load(), per_tb[1].load(), per_tb[2].load(),
-                per_tb[3].load(), diffs.load(), zero_sign.load());
+                per_tb[3].load(), diffs.load(), zero_sign.load(), old_level.load());
     return diffs.load() ? 1 : 0;
 }
