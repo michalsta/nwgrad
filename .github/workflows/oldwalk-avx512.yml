@@ -1,0 +1,50 @@
+name: AVX-512 old-walker comparison (throwaway)
+
+on:
+  pull_request:
+
+jobs:
+  oldwalk:
+    name: old-walker comparison (${{ matrix.compiler }}, ${{ matrix.isa }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+        isa: [avx512, avx2, sse4, sse2, scalar_fallback]
+    env:
+      CC: ${{ matrix.compiler == 'gcc' && 'gcc' || 'clang' }}
+      CXX: ${{ matrix.compiler == 'gcc' && 'g++' || 'clang++' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: CPU
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          nproc
+          grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx512|avx2|fma|bmi2|sse4_2)' | sort | tr '\n' ' '; echo
+          $CXX --version | head -1
+          if ! grep -qw avx512f /proc/cpuinfo || ! grep -qw avx512bw /proc/cpuinfo || ! grep -qw avx512dq /proc/cpuinfo || ! grep -qw avx512vl /proc/cpuinfo; then
+            echo "::error::this runner has no AVX-512 (F/BW/DQ/VL): nothing to validate"; exit 1
+          fi
+      - name: Configure and build (Release)
+        run: |
+          pip install "nanobind>=3.0"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNWGRAD_BUILD_BENCHMARKS=OFF -DNWGRAD_OLDWALK_CMP=ON \
+            -Dnanobind_DIR="$(python -m nanobind --cmake_dir)"
+          cmake --build build -j"$(nproc)" --target nwgrad_oldwalk_cmp
+      - name: Old walkers vs walk_affine, ${{ matrix.isa }}, 200,000 iterations (1,600,000 cases)
+        run: |
+          cd build
+          time ./nwgrad_oldwalk_cmp --isa ${{ matrix.isa }} --iters 200000 --seed 20261203
+      - name: Canary (the checker must report split-Hirschberg tie paths)
+        run: |
+          cd build
+          if ./nwgrad_oldwalk_cmp --isa ${{ matrix.isa }} --iters 20000 --canary --max-print 1; then
+            echo "::error::canary run reported no differences"; exit 1
+          fi
