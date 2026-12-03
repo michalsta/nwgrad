@@ -172,8 +172,8 @@ merge commit.
   nothing to run. The extended score fuzz checks scores, not the walk.
 - AVX-512 on solace: not available. The GitHub runners replaced it (above);
   they are server AMD EPYC and Intel Xeon 6 parts, not solace's Tiger Lake.
-- macOS arm64 wheel: spot was booted into Fedora. CI's wheel tests cover
-  macOS arm64.
+- macOS arm64 wheel: spot was booted into Fedora during the checks above. It
+  was tested later on macOS; see "macOS arm64 wheel on spot".
 - musllinux and Windows wheels: tested only in CI (musllinux by cibuildwheel
   inside its build container, Windows by the wheel-test job).
 
@@ -183,6 +183,69 @@ From the 0.7 list, the Wheels workflow ran on the candidate's source (its
 `main` runs build only; the PR runs build and test), the extended score fuzz ran
 on AVX-512 and the NEON checks ran on spot. The old-walker comparison on
 AVX-512 remains unrun (see "Not run").
+
+### macOS arm64 wheel on spot
+
+Checked on 2026-12-03 on spot (Apple M1, macOS, Darwin 25.6.0) with Homebrew
+CPython 3.14.10. The 0.8.0 wheel is
+`nwgrad-0.8.0-cp314-cp314-macosx_11_0_arm64.whl` from the Wheels run of #66
+(run 46895988332, head `7cdef50`, whose tree equals the release commit
+`2834185`). The 0.7.0 wheel came from PyPI. Both wheels report `neon` and
+`gcc 16.2.0` and offer the levels `scalar_fallback` and `neon`. Nothing was
+compiled on spot.
+
+Python suite, with the wheel installed non-editably into a fresh virtual
+environment and the suite run from a `git archive` of `2834185`:
+
+| `NWGRAD_FORCE_KERNEL` | Result |
+|---|---|
+| default (auto: neon), `neon`, `simd` | 6,429 passed, 51 skipped (each) |
+| `scalar_fallback` | 6,418 passed, 62 skipped |
+
+The difference from spot under Fedora (6,433 passed, 47 skipped) is 4 tests in
+`test_batch_threading.py`, which skip on macOS because they rely on Linux's
+`RLIMIT_NPROC` counting threads.
+
+Timing, 0.8.0 against 0.7.0. Both wheels were installed into two virtual
+environments of the same Python and NumPy 2.5.5. The harness
+(`ab080.py`, in the validation scripts, not in the repository) uses only API
+present in both versions: batches built with their pairs and timed with
+`score_and_grad()`, and the pairless batch's `align()`, all with default
+settings (traceback `auto`, fill `interpair`). Every measurement is a fresh
+process taking the best of 5 calls after a warm-up. Within a round each cell
+ran both versions back to back, with the order alternating between rounds.
+The table gives the median of 7 rounds in microseconds per pair. DNA pairs are
+miRNA-like sequences of 18 to 25 bases against 50 bases (20,000 pairs, 5,000 for
+soft); "prot" pairs are related protein sequences under BLOSUM62 with gaps
+11/1. Load before the run was 2.0, from the desktop session. An XProtect scan
+started near the end of the run. The spread of each cell across rounds was 2.6%
+or less, except the 4-thread protein cell (9.3% for 0.7.0, 5.5% for 0.8.0).
+
+| Cell | 0.7.0 | 0.8.0 | 0.8 / 0.7 |
+|---|---:|---:|---:|
+| dna f32 hard global affine | 1.022 | 1.023 | 1.001 |
+| dna f32 hard local affine | 1.080 | 0.962 | 0.891 |
+| dna f32 hard global linear | 1.032 | 1.031 | 0.999 |
+| dna f32 hard local linear | 1.002 | 0.914 | 0.912 |
+| dna f64 hard global affine | 1.676 | 1.591 | 0.949 |
+| dna f64 hard local affine | 1.993 | 1.736 | 0.871 |
+| dna f32 score only, local affine | 0.687 | 0.628 | 0.915 |
+| dna f64 soft global affine | 5.701 | 3.827 | 0.671 |
+| dna f64 soft local affine | 6.137 | 3.839 | 0.626 |
+| dna f32 `align()` hard local affine | 1.093 | 0.985 | 0.901 |
+| dna f32 `align()` score only, local affine | 0.760 | 0.712 | 0.938 |
+| dna f32 hard local affine, 4 threads | 0.309 | 0.278 | 0.899 |
+| dna f64 soft local affine, 4 threads | 1.631 | 1.012 | 0.621 |
+| prot 300 f32 hard global | 225.6 | 62.8 | 0.278 |
+| prot 300 f32 hard local | 239.0 | 73.9 | 0.309 |
+| prot 300 f64 hard global | 280.3 | 121.0 | 0.432 |
+| prot 300 f32 score only, global | 100.7 | 70.6 | 0.701 |
+| prot 1000 f32 hard global | 1,812 | 844 | 0.466 |
+| prot 1000 f32 score only, local | 845 | 600 | 0.709 |
+| prot 300 f32 hard global, 4 threads | 59.5 | 21.1 | 0.355 |
+
+No cell is slower in 0.8.0. The two cells that did not get faster (f32 hard
+global DNA, affine and linear) are equal within 0.1%.
 
 ## 0.7 release validation
 
