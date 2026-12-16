@@ -264,6 +264,20 @@ void register_level_soft(SimdLevel l, inter_soft_fn inter_soft,
 // eps Vmax covers both with a factor to spare.  When every parameter is an integer and
 // Vmax is below the type's exact-integer range (2^24, 2^53) nothing rounds and E = 0;
 // likewise for the integer types (declined past 2^52, where double would round).
+//
+// INT16 LANES.  An integer problem first runs the same fills in SATURATING int16 lanes
+// (twice int32's lanes, four times int64's) when Gpos, the most any path can gain (the
+// positive parts of the per-letter bests, summed, the smaller of A's and B's), is at most
+// 32766 and every parameter fits int16.  The int8 tier's argument (score8_kernel_impl.inl)
+// at int16: every operation is monotone and clamps only at the bottom (nothing reaches
+// the top: no value exceeds Gpos), so a stored value S and the exact V satisfy
+// V <= S <= max(V, -32768 + Gpos).  A score S > Gpos - 32768 is therefore exact -- and a
+// valid lower bound for the width above.  For a path the walk's comparisons must come out
+// as the exact fill's: every cell and state on an optimal path holds V >= s - Gpos, so
+// with s - Gpos > Gpos - 32768 those are exact and exceed every clamped value, and an
+// off-path candidate (S <= max(V, -32768 + Gpos)) still loses or ties exactly as V does.
+// A score that fails its test re-runs in T's own lanes (an int16 problem in the
+// saturating regime has none: declined).
 namespace {
 
 struct BandPred { unsigned char fails[10]; unsigned char skip[10]; };
@@ -397,16 +411,47 @@ int band_run(BandReq& q, double& score) {
         return mn - qf;
     };
 
-    BandJob<T> job{};
-    job.ar = sc.ar.data(); job.m = m;
-    job.b = sc.b.data(); job.n = n;
-    job.blk = blk; job.nalpha = q.nalpha;
-    job.go_a = tgoa; job.ge_a = tgea; job.go_b = tgob; job.ge_b = tgeb;
-    job.linear = q.linear ? 1 : 0;
-    job.sub = (two_valued && have_match && have_mis) ? 1 : 0;
-    job.s_match = s_match; job.s_mis = s_mis;
-    job.scratch = &sc.rows;
-    auto fill = [&](int ww, bool codes) {
+    // Integers: saturating int16 lanes where the score proves the run (see above the
+    // namespace: "INT16 LANES").  Gpos: the most any path gains.
+    bool sat16 = false;
+    double gpos = 0.0;
+    if constexpr (std::is_integral_v<T>) {
+        double ga = 0.0, gb = 0.0;
+        for (std::size_t c = 0; c < N; ++c) {
+            if (ca[c]) ga += static_cast<double>(ca[c]) * std::max(ra[c], 0.0);
+            if (cb[c]) gb += static_cast<double>(cb[c]) * std::max(rb[c], 0.0);
+        }
+        gpos = std::min(ga, gb);
+        sat16 = gpos <= 32766.0 && amax <= 32767.0 && level_kernels(q.backend).band_i16 != nullptr &&
+                (sizeof(T) > 2 || q.sat);
+    }
+    if (std::is_same_v<T, int16_t> && q.sat && !sat16) return decline();   // the plain kernel cannot run it
+
+    struct Ends { unsigned char* codes; std::size_t cstride; int lo; int end_state; };
+    Ends ends{nullptr, 0, 0, 0};
+    const bool sub1 = two_valued && have_match && have_mis;
+    // One fill of band ww with kernel type K (K = T, or int16_t saturating); the score as a double.
+    auto fill_k = [&]<class K>(int ww, bool codes, bool sat) -> double {
+        static thread_local std::vector<K> rows, kblk;
+        const K* bk;
+        if constexpr (std::is_same_v<K, T>) bk = blk;
+        else {
+            kblk.resize(N * N);
+            for (std::size_t k = 0; k < N * N; ++k)
+                kblk[k] = static_cast<K>(std::clamp<double>(static_cast<double>(blk[k]), -32767.0, 32767.0));
+            bk = kblk.data();
+        }
+        BandJob<K> job{};
+        job.ar = sc.ar.data(); job.m = m;
+        job.b = sc.b.data(); job.n = n;
+        job.blk = bk; job.nalpha = q.nalpha;
+        job.go_a = static_cast<K>(goa); job.ge_a = static_cast<K>(gea);
+        job.go_b = static_cast<K>(gob); job.ge_b = static_cast<K>(geb);
+        job.linear = q.linear ? 1 : 0;
+        job.sat = sat ? 1 : 0;
+        job.sub = sub1 ? 1 : 0;
+        job.s_match = static_cast<K>(s_match); job.s_mis = static_cast<K>(s_mis);
+        job.scratch = &rows;
         const int wr = std::max(1, std::min(ww, wcap));
         job.lo = std::min(0, D) - wr; job.hi = std::max(0, D) + wr;
         if (codes) {
@@ -418,47 +463,64 @@ int band_run(BandReq& q, double& score) {
         } else {
             job.codes = nullptr; job.cstride = 0;
         }
-        fn(job);
+        level_kernels(q.backend).template band_of<K>()(job);
         if (counting) {
             st.fills.fetch_add(1, std::memory_order_relaxed);
             st.band_cells.fetch_add(static_cast<long long>(frac(wr) * full_cells), std::memory_order_relaxed);
         }
+        ends = Ends{job.codes, job.cstride, job.lo, job.end_state};
+        return static_cast<double>(job.score);
     };
+    // A fill whose result is exact: int16 lanes when the score clears the test, else T's own.
+    auto fill = [&](int ww, bool codes) -> double {
+        if constexpr (std::is_integral_v<T>) {
+            if (sat16) {
+                const double s16 = fill_k.template operator()<int16_t>(ww, codes, true);
+                if (s16 > (codes ? 2.0 : 1.0) * gpos - 32768.0) return s16;
+                if (std::is_same_v<T, int16_t>) return -1e300;   // (a saturating-regime int16 problem: no plain run)
+                sat16 = false;                                  // this problem's scores sit too low: T's lanes from here on
+            }
+        }
+        return fill_k.template operator()<T>(ww, codes, false);
+    };
+    (void)tgoa; (void)tgob; (void)tgea; (void)tgeb; (void)fn;
 
     const bool want_path = q.hops != nullptr;
-    double spent = 0.0;
+    double spent = 0.0, sfin = 0.0;
     int w_final = -1;
     for (;;) {
-        fill(w, false);
+        const double s = fill(w, false);
+        if (s == -1e300) return decline();
         spent += frac(w);
-        const double s = static_cast<double>(job.score);
+        sfin = s;
         const int w1 = width_for(s);
-        if (w1 <= w) { w_final = w1; if (!want_path) break; fill(w1, true); break; }
+        if (w1 <= w) { w_final = w1; if (want_path) sfin = fill(w1, true); break; }
         if (w1 >= wcap && mode != 2) return decline();
-        if (spent + frac(w1) <= max_frac) { w_final = w1; fill(w1, want_path); break; }
+        if (spent + frac(w1) <= max_frac) { w_final = w1; sfin = fill(w1, want_path); break; }
         // The lower bound may be the probe's fault (a band too narrow for the true path):
         // one wider probe, if it is still cheap; otherwise the full fill.
         if (4 * w < w1 && spent + frac(4 * w) <= 0.25 * max_frac) { w *= 4; continue; }
         return decline();
     }
+    if (sfin == -1e300) return decline();
     if (counting) {
         st.proved.fetch_add(1, std::memory_order_relaxed);
         st.last_w.store(w_final, std::memory_order_relaxed);
     }
     if (mode == 1) pr.fails[key] = 0;
-    score = static_cast<double>(job.score);
+    score = sfin;
     if (want_path) {
         // The walk of walk_affine / the linear code walk over the band's bytes.
         std::vector<unsigned char>& hops = *q.hops;
         hops.clear();
         hops.reserve(static_cast<std::size_t>(m) + n);
-        const int lo = job.lo;
-        int i = m, j = n, stt = job.end_state;
+        const int lo = ends.lo;
+        int i = m, j = n, stt = ends.end_state;
         while (i > 0 || j > 0) {
             if (i == 0) { hops.insert(hops.end(), static_cast<std::size_t>(j), 2); break; }
             if (j == 0) { hops.insert(hops.end(), static_cast<std::size_t>(i), 1); break; }
             const int t = i + j, p = (t - lo) & 1;
-            const unsigned char c = job.codes[static_cast<std::size_t>(t) * job.cstride +
+            const unsigned char c = ends.codes[static_cast<std::size_t>(t) * ends.cstride +
                                               static_cast<std::size_t>((j - i - lo - p) / 2)];
             if (q.linear) {
                 hops.push_back(c);

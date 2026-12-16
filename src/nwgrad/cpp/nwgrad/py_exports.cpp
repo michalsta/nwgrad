@@ -1819,7 +1819,10 @@ NB_MODULE(nwgrad_ext, m) {
             {"score_int8_min_segs", int64_t(score_int8_min_segs(score_int8_lanes(be < 0 ? 0 : be), false, 4))},
             {"inter_profile_bytes", int64_t(0)},   // no cap (kInterProfileMaxBytes)
             {"inter_group_tiles", int64_t(0)},   // (auto: _tuning.defaults() says so)
-            {"soft_guide_defer", int64_t(1)}};
+            {"soft_guide_defer", int64_t(1)},
+            {"band_global", int64_t(kBandModeDefault)},
+            {"band_min_len", int64_t(kBandMinLenDefault)},
+            {"band_max_pct", int64_t(kBandMaxPctDefault)}};
     });
 
     m.def(

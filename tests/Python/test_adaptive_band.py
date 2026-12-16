@@ -234,3 +234,31 @@ def test_tiny_and_degenerate():
             _tuning.set_gate("band_global", 2)
             got = run(cls, A, B, p, gap, tb="pointers", keep=True, grad="hard")
             same(got, ref)
+
+
+@pytest.mark.parametrize("dtype", ["int16", "int32", "int64"])
+@pytest.mark.parametrize("gap", ["affine", "linear"])
+def test_int16_lanes_and_their_fallback(dtype, gap):
+    """Integer problems run the band in saturating int16 lanes when the score proves the
+    run; scores too low for the proof (heavy penalties on unrelated or lopsided pairs)
+    re-run in the type's own lanes, gains past int16 never start there, and int16
+    problems in the saturating regime (long BLOSUM62 pairs) have no other lanes."""
+    rng = np.random.default_rng(zlib.crc32(repr((dtype, gap)).encode()))
+    cases = []
+    heavy = np.where(np.eye(4, dtype=bool), 5.0, -60.0)
+    big = 30.0 if dtype == "int16" else 300.0
+    cases.append((pairs(rng, DNA, 12, 60, 300, "mixed"),
+                  nwgrad.AlignParams(nwgrad.SubstMatrix(heavy, alphabet=DNA), big, big / 3, big, big / 2)))
+    rich = np.where(np.eye(4, dtype=bool), 90.0, -7.0)   # gains past 32766 from L ~ 370
+    if dtype != "int16":
+        cases.append((pairs(rng, DNA, 8, 300, 600, "mixed"),
+                      nwgrad.AlignParams(nwgrad.SubstMatrix(rich, alphabet=DNA), 11.0, 3.0, 9.0, 4.0)))
+    cases.append((pairs(rng, AA, 8, 300, 900, "mixed"), nwgrad.AlignParams(BLOSUM62, 11.0, 1.0, 11.0, 1.0)))
+    for (A, B), p in cases:
+        for tb, keep, grad in ((None, False, "none"), ("pointers", True, "hard")):
+            _tuning.set_gate("band_global", 0)
+            ref = run(CLASSES[dtype], A, B, p, gap, tb=tb, keep=keep, grad=grad)
+            _tuning.set_gate("band_global", 2)
+            got = run(CLASSES[dtype], A, B, p, gap, tb=tb, keep=keep, grad=grad)
+            same(got, ref)
+    assert E._band_stats()[1] > 0

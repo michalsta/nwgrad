@@ -1327,11 +1327,11 @@ struct Aligner {
 
     // ── The adaptive band (Global, Full; band_try in simd_levels.cpp) ────────────
     // A Global problem with non-negative gap parameters, filled on a diagonal band whose
-    // width the tier then proves sufficient (the bound and the argument are at band_try):
+    // width the tier then proves sufficient (the bound and the argument are at band_try;
+    // an integer problem runs in saturating int16 lanes where the score proves that too):
     // the score is the full fill's, bit for bit; the path (band_viterbi_) is the
     // Pointers class's, ties included.  On a decline nothing has changed and the caller
-    // runs its own fill.  Not run: tracked problems (per-row gaps), int16's saturating
-    // regime, the scalar backend, and -- for paths -- a splitting Hirschberg mode (a
+    // runs its own fill.  Not run: tracked problems (per-row gaps), the scalar backend, and -- for paths -- a splitting Hirschberg mode (a
     // different tie-break, and at float32 `hirschberg_pmax` a different score), Scores
     // and rowwise tables (kept for reading).  One out-of-line call, as score_i8_.
     static constexpr int kBandTkind = std::is_same_v<T, double> ? 0 : std::is_same_v<T, float> ? 1
@@ -1340,7 +1340,6 @@ struct Aligner {
         const int mode = band_mode();
         if (mode == 0 || tr_ || m_ < 1 || n_ < 1) return false;
         if (mode == 1 && std::min(m_, n_) < band_min_len()) return false;
-        if constexpr (nw_is_int<T>) { if (sat_) return false; }
         const auto f = level_kernels(backend).band_try;
         if (!f) return false;
         BandReq q;
@@ -1351,6 +1350,7 @@ struct Aligner {
         q.go_b = params_->gap_open_b; q.ge_b = params_->gap_extend_b;
         q.linear = GM == GapModel::Linear; q.backend = backend; q.mode = mode;
         q.hops = hops;
+        if constexpr (nw_is_int<T>) q.sat = sat_ ? 1 : 0;
         return f(q, out) == 1;
     }
     bool band_score_(int backend, double& out) {

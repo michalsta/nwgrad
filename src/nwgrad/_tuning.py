@@ -34,7 +34,13 @@ never moves results: under ``soft_guide="eager"`` a soft ``score_and_grad()`` ma
 of the params it scored (the same guide, bit for bit).  1 (the default): adaptive, it
 defers unless at least half the batch's guides were read after each of its last two soft
 calls; 2: always defer; 0: never, the guide inside the call as before
-(``NWGRAD_SOFT_GUIDE_DEFER`` is its environment fallback).  A batch regroups its
+(``NWGRAD_SOFT_GUIDE_DEFER`` is its environment fallback).  The adaptive band's three
+never move results either: ``band_global`` (0: never; 1: Global pairs of at least
+``band_min_len`` residues try a diagonal band whose width is then proved sufficient, held
+off after pairs that declined; 2: every Global problem, at any length and band width --
+the tests' setting; ``NWGRAD_BAND`` is its environment fallback), ``band_min_len`` and
+``band_max_pct`` (the band's cells as a percentage of the table's above which mode 1
+declines).  A batch regroups its
 cached inter-pair plan on the next call after any change.  Not thread-safe to change
 while work is in flight.
 """

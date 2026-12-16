@@ -39,18 +39,19 @@
 // run's top by up to W - 1 slots; those are never read before they are rewritten.
 // Integers: every value an overrun slot can take is formed from sentinels and earlier
 // values by the recurrence's own steps, so the quarter rule (scalar_traits.hpp) covers it
-// as it covers the full fill's unreachable cells.  The saturating int16 regime is not
-// run here (the caller declines it).
+// as it covers the full fill's unreachable cells.  Sat (int16): every add and subtract
+// clamps at the bottom and the sentinel is lowest(); the caller proves the result from
+// the score (band_try: the int8 tier's argument at int16).
 
 #ifndef NWGRAD_LEVEL_NS
 #  error "band_kernel_impl.inl must be included inside a level namespace by a level TU"
 #endif
 
-template <class T, bool Linear, bool Codes, bool MatchSub>
+template <class T, bool Linear, bool Codes, bool MatchSub, bool Sat>
 static void band_antidiag(BandJob<T>& job) {
     using V = stdx::native_simd<T>;
     constexpr int W = static_cast<int>(V::size());
-    constexpr T NINF = nw_ninf<T>;
+    constexpr T NINF = nw_ninf_s<T, Sat>;
     constexpr int PADL = 2;
     const int m = job.m, n = job.n, lo = job.lo, hi = job.hi;
     const int Wd = (hi - lo) / 2 + 1;
@@ -83,6 +84,16 @@ static void band_antidiag(BandJob<T>& job) {
     const auto st = [](T* p, const V& v) { v.copy_to(p, stdx::element_aligned); };
     const auto ldc = [](const unsigned char* p) { V v; v.copy_from(p, stdx::element_aligned); return v; };
 
+    // A border cell's value, as the scalar fills form it; the saturating regime clamps it
+    // at the bottom, as every other value.
+    const auto border = [](T go, T ge, int t) -> T {
+        if constexpr (Sat) {
+            const long long v = -(static_cast<long long>(go) + static_cast<long long>(t) * ge);
+            return static_cast<T>(std::max<long long>(v, std::numeric_limits<T>::lowest()));
+        } else {
+            return static_cast<T>(-(go + static_cast<T>(t) * ge));
+        }
+    };
     // Anti-diagonal 0: the cell (0, 0), into generation 1 (the first step writes 0, reads 1 and 2).
     {
         const int p = (0 - lo) & 1;
@@ -121,9 +132,9 @@ static void band_antidiag(BandJob<T>& job) {
                 s = ld(sbuf + e);
             }
             if constexpr (Linear) {
-                const V d0 = ld(g[2][0] + e) + s;
-                const V u = ld(g[1][0] + e + voff) - vgeB;
-                const V l = ld(g[1][0] + e + hoff) - vgeA;
+                const V d0 = vadd<Sat>(ld(g[2][0] + e), s);
+                const V u = vsub<Sat>(ld(g[1][0] + e + voff), vgeB);
+                const V l = vsub<Sat>(ld(g[1][0] + e + hoff), vgeA);
                 const V tu = stdx::max(d0, u);
                 st(g[0][0] + e, stdx::max(tu, l));
                 if constexpr (Codes) {
@@ -133,25 +144,25 @@ static void band_antidiag(BandJob<T>& job) {
                     store_codes<T, W>(c, crow + e);
                 }
             } else if constexpr (!Codes) {
-                const V mv = ld(g[2][0] + e) + s;
-                const V x = stdx::max((ld(g[1][0] + e + voff) - vgoB) - vgeB, ld(g[1][1] + e + voff) - vgeB);
-                const V y = stdx::max((ld(g[1][0] + e + hoff) - vgoA) - vgeA, ld(g[1][2] + e + hoff) - vgeA);
+                const V mv = vadd<Sat>(ld(g[2][0] + e), s);
+                const V x = stdx::max(vsub<Sat>(vsub<Sat>(ld(g[1][0] + e + voff), vgoB), vgeB), vsub<Sat>(ld(g[1][1] + e + voff), vgeB));
+                const V y = stdx::max(vsub<Sat>(vsub<Sat>(ld(g[1][0] + e + hoff), vgoA), vgeA), vsub<Sat>(ld(g[1][2] + e + hoff), vgeA));
                 st(g[0][1] + e, x);
                 st(g[0][2] + e, y);
                 st(g[0][0] + e, stdx::max(stdx::max(mv, x), y));
             } else {
                 const V dM = ld(g[2][0] + e), dX = ld(g[2][1] + e), dY = ld(g[2][2] + e);
                 const V dmx = stdx::max(stdx::max(dM, dX), dY);
-                const V mv = dmx + s;
+                const V mv = vadd<Sat>(dmx, s);
                 const V km = pick_code_mx(dmx, dM, dX, dY, vzero, vone, vtwo);
-                const V ux = (ld(g[1][0] + e + voff) - vgoB) - vgeB;
-                const V vx = ld(g[1][1] + e + voff) - vgeB;
-                const V wx = (ld(g[1][2] + e + voff) - vgoB) - vgeB;
+                const V ux = vsub<Sat>(vsub<Sat>(ld(g[1][0] + e + voff), vgoB), vgeB);
+                const V vx = vsub<Sat>(ld(g[1][1] + e + voff), vgeB);
+                const V wx = vsub<Sat>(vsub<Sat>(ld(g[1][2] + e + voff), vgoB), vgeB);
                 const V x = stdx::max(stdx::max(ux, vx), wx);
                 const V kx = pick_code_mx(x, ux, vx, wx, vzero, v4, v8);
-                const V uy = (ld(g[1][0] + e + hoff) - vgoA) - vgeA;
-                const V vy = (ld(g[1][1] + e + hoff) - vgoA) - vgeA;
-                const V wy = ld(g[1][2] + e + hoff) - vgeA;
+                const V uy = vsub<Sat>(vsub<Sat>(ld(g[1][0] + e + hoff), vgoA), vgeA);
+                const V vy = vsub<Sat>(vsub<Sat>(ld(g[1][1] + e + hoff), vgoA), vgeA);
+                const V wy = vsub<Sat>(ld(g[1][2] + e + hoff), vgeA);
                 const V y = stdx::max(stdx::max(uy, vy), wy);
                 const V ky = pick_code_mx(y, uy, vy, wy, vzero, v16, v32);
                 st(g[0][0] + e, mv);
@@ -162,13 +173,13 @@ static void band_antidiag(BandJob<T>& job) {
         }
         // The border cells, as the scalar fills write them.
         if (top) {
-            const T yb = -(go_a + static_cast<T>(t) * ge_a);
+            const T yb = border(go_a, ge_a, t);
             if constexpr (Linear) g[0][0][e_hi] = yb;
             else if constexpr (!Codes) { g[0][0][e_hi] = yb; g[0][1][e_hi] = NINF; g[0][2][e_hi] = yb; }
             else { g[0][0][e_hi] = NINF; g[0][1][e_hi] = NINF; g[0][2][e_hi] = yb; }
         }
         if (left) {
-            const T xb = -(go_b + static_cast<T>(t) * ge_b);
+            const T xb = border(go_b, ge_b, t);
             if constexpr (Linear) g[0][0][e_lo] = xb;
             else if constexpr (!Codes) { g[0][0][e_lo] = xb; g[0][1][e_lo] = xb; g[0][2][e_lo] = NINF; }
             else { g[0][0][e_lo] = NINF; g[0][1][e_lo] = xb; g[0][2][e_lo] = NINF; }
@@ -199,19 +210,26 @@ static void band_antidiag(BandJob<T>& job) {
     }
 }
 
-// The registered entry (TypedKernels<T>::band).  Preconditions (the caller's): m, n >= 1,
-// lo <= min(0, n - m) - 1, hi >= max(0, n - m) + 1, every gap parameter >= 0 (linear:
-// go = 0), finite parameters, the plain integer regime; job.ar and job.b readable for
-// native_simd<T>::size() bytes past their ends; job.codes (code variant) holds
-// (m + n + 1) rows of job.cstride >= (hi - lo) / 2 + 1 + size() bytes.
-template <class T>
-static void band_entry(BandJob<T>& job) {
+template <class T, bool Sat>
+[[gnu::always_inline]] static inline void band_dispatch(BandJob<T>& job) {
     const bool codes = job.codes != nullptr;
     if (job.linear) {
-        if (codes) { if (job.sub == 1) band_antidiag<T, true, true, true>(job);  else band_antidiag<T, true, true, false>(job); }
-        else       { if (job.sub == 1) band_antidiag<T, true, false, true>(job); else band_antidiag<T, true, false, false>(job); }
+        if (codes) { if (job.sub == 1) band_antidiag<T, true, true, true, Sat>(job);  else band_antidiag<T, true, true, false, Sat>(job); }
+        else       { if (job.sub == 1) band_antidiag<T, true, false, true, Sat>(job); else band_antidiag<T, true, false, false, Sat>(job); }
     } else {
-        if (codes) { if (job.sub == 1) band_antidiag<T, false, true, true>(job);  else band_antidiag<T, false, true, false>(job); }
-        else       { if (job.sub == 1) band_antidiag<T, false, false, true>(job); else band_antidiag<T, false, false, false>(job); }
+        if (codes) { if (job.sub == 1) band_antidiag<T, false, true, true, Sat>(job);  else band_antidiag<T, false, true, false, Sat>(job); }
+        else       { if (job.sub == 1) band_antidiag<T, false, false, true, Sat>(job); else band_antidiag<T, false, false, false, Sat>(job); }
     }
+}
+// The registered entry (TypedKernels<T>::band).  Preconditions (the caller's): m, n >= 1,
+// lo <= min(0, n - m) - 1, hi >= max(0, n - m) + 1, every gap parameter >= 0 (linear:
+// go = 0), finite parameters; job.sat (int16 only) selects the saturating regime, whose
+// result the caller must prove by the score it returns (band_try), else the plain integer
+// regime under the quarter rule; job.ar and job.b readable for native_simd<T>::size()
+// bytes past their ends; job.codes (code variant) holds (m + n + 1) rows of job.cstride
+// >= (hi - lo) / 2 + 1 + size() bytes.
+template <class T>
+static void band_entry(BandJob<T>& job) {
+    if constexpr (nw_sat<T>) { if (job.sat) { band_dispatch<T, true>(job); return; } }
+    band_dispatch<T, false>(job);
 }

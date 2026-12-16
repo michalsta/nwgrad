@@ -323,6 +323,7 @@ struct BandJob {
     T go_a, ge_a, go_b, ge_b;
     int linear;                             // 1: linear gaps (go_a = go_b = 0)
     int lo, hi;                             // the band's diagonals
+    int sat = 0;                            // int16: the saturating regime (the caller proves the result)
     int sub;                                // 1: match / mismatch, 0: blk
     T s_match, s_mis;
     std::vector<T>* scratch;
@@ -342,6 +343,7 @@ struct BandReq {
     int nalpha;
     double go_a, ge_a, go_b, ge_b;
     int linear, backend, mode;              // mode: band_mode()
+    int sat = 0;                            // an int16 problem in the saturating regime (Aligner::sat_)
     std::vector<unsigned char>* hops = nullptr;
 };
 using band_try_fn = int (*)(BandReq&, double& score);
