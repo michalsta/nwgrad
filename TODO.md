@@ -264,6 +264,25 @@ the sweep only has square protein pairs and 22 x L DNA pairs, so a short-A shape
   0.77x of October). Which hardware the SSE table should follow is a decision to make
   before changing it (Westmere / Sandy Bridge unmeasured; cudak has no bench setup).
 
+## Gate follow-ups from the 2026-12-16 round (AGENTS.md, "The gates after 0.8.0")
+
+- **A narrowed Scores walk.** int16 `auto` runs the Scores fill (1.3-1.9x the Pointers one
+  at L60-L400), but an int32 / int64 pair narrowed onto int16 keeps Pointers, because the
+  wide aligner adopts codes.  Letting the narrow aligner walk its own tables (path, guide,
+  gradient counts are type-free) would give int32 batches the same gain.
+- **AVX-512 is unmeasured for all of it** (solace down): its int16 small-alphabet caps are
+  already off, its budgets (1024 / 1024) and `auto_scores_` are not touched.  SSE2 likewise.
+- `int8_own_` / `run8_` decide in the worker: a group they send to own fills is one task of
+  W (or 32) pairs; 22 x 1000 linear Local loses 2.3x to the shared kernel at 1 thread.
+- int64 pairs that fit int16: NI is int32, whose groups win only to L130 on AVX2 (own fill,
+  chained to int16, 1.06-1.37x faster from L160 on DNA); no int16 groups for int64.
+- The DNA one-thread floor (`group_small_kb_1`, 16 MiB) was measured against the Pointers
+  own fill: against the Scores one, int16 Global loses 1.1-1.3x at L160-L300 on AVX2 (Local
+  still wins to L300).  The budget has no mode.
+- SSE with several threads (group_kb 1024) not re-measured: wloczykij at 8 threads was too
+  noisy (another user's jobs) to read.
+- fleetbench's warm-up (one pass) sits inside the CPU's ramp for passes of a few ms.
+
 ## Per-pair gradients stored contiguously (weighted_grad, grads)
 
 `weighted_grad()` and `grads()` read every pair's cached gradient from its own

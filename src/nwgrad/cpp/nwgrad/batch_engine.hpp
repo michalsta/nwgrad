@@ -2598,6 +2598,15 @@ private:
         return la != 0 && lb != 0 &&
                nw_int_bound_check<NI, AM == AlignMode::Local, false>(params_->nib, static_cast<int>(la), static_cast<int>(lb)) == 0;
     }
+    // The pair's own fill would narrow (Aligner::narrow_viterbi_'s bound: NI's plain or
+    // saturating regime, wider than the quarter rule -- protein L300 at BLOSUM62 11/1 passes
+    // this and not that, and went on to int32 groups of 4 lanes at 0.62 of its own fill's
+    // speed on wloczykij).
+    bool own_narrow_holds_(size_t i) const {
+        const size_t la = len_a(i), lb = len_b(i);
+        return la != 0 && lb != 0 &&
+               nw_int_bound_check<NI, AM == AlignMode::Local, false>(params_->nib, static_cast<int>(la), static_cast<int>(lb)) >= 0;
+    }
     bool narrow_eligible_(size_t i, const LevelKernels& K, bool rows) const {
         const size_t la = len_a(i), lb = len_b(i);
         if (!narrow_holds_(i)) return false;
@@ -2666,7 +2675,7 @@ private:
                                      s_.traceback != TracebackMode::Scores;
             for (size_t i = 0; i < N; ++i) {
                 if (narrow_eligible_(i, KN, rows)) nkeys.push_back({len_b(i), len_a(i), i});
-                else if (own_narrows && narrow_holds_(i)) P.other.push_back(i);
+                else if (own_narrows && own_narrow_holds_(i)) P.other.push_back(i);
                 else rest.push_back(i);
             }
             std::sort(nkeys.begin(), nkeys.end(), by_len);

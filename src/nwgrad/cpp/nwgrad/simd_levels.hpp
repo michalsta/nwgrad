@@ -1042,7 +1042,7 @@ inline constexpr GateLevelCaps kGateCapsSse    { {       6600,     1700,      20
                                                  { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0, 200000 };
 inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20000,     3072,      12288,       4700, kGateNoCap, kGateNoCap,      31000,      10300,      31000,      31000 },
                                                  {       6600,     1700,      20000,     3072,      12288,       1900, kGateNoCap, kGateNoCap,       6600,       6600,       6600,       6600 },
-                                                 {       1700,     1700,       4000,     2048,       1536,      41000,     400000, kGateNoCap,       1700,       1700,       1700,       1700,    1600000 },   // int16 (2026-12-16, below)
+                                                 {       1700,     1700,       4000,     1280,       1536,      41000,     400000, kGateNoCap,       1700,       1700,       1700,       1700,    1600000 },   // int16 (2026-12-16, below)
                                                  {       1700,     3800,       4000,     2560,       2048,       1900,       1900, kGateNoCap,       1700,       3800,       1700,       1700 },
                                                  {       3800,     1700,       2500,     3072,      12288,       2800,       1900, kGateNoCap,       3800,       1700,       3800,       3800 },
                                                  3072, 8192, 20000,
@@ -1073,9 +1073,11 @@ inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8
 //     Local cap's business: with 41000 it runs as before (mix shape, default / best 0.94-1.0).
 //   group_kb / group_kb_1 (hard and path fills; protein and DNA of +-10 % lengths, shared /
 //     own speed with the own fill now the Scores one, Aligner::auto_scores_): 6 threads the
-//     shared fill wins to L130 (1.2-2.0x the old own fill, 0.9-1.3x the new) and collapses
-//     from L200 (0.45, 0.1 at L300) -> 2048; 1 thread it wins at L80-L100 (Local to L160)
-//     -> 1536 (the +-10 % L100 groups whole).  SSE one thread (wloczykij sse4, and nighthaven
+//     shared fill wins to L130 against the old own fill (1.2-2.0x) and collapses from L200
+//     (0.45, 0.1 at L300); against the Scores fill it wins at L100 for DNA and protein Local
+//     (own 0.61-0.98) and loses for protein Global (1.07-1.17), and at L130 protein loses
+//     outright (Global 1.24-1.41) where DNA ties (0.93-0.97) -> 1280 (the +-10 % L100 groups
+//     whole, L130 out; 1024 cut them in two); 1 thread the same picture -> 1536.  SSE one thread (wloczykij sse4, and nighthaven
 //     forced to sse4 against the old own fill 0.54-0.62 to L300): to L200-L250 -> 3072.
 // NEON (spot, M1, Fedora Asahi, 1 and 8 threads, the same sweeps on 0.8.0): the shared score
 //   kernel wins at L100 in every mode (0.55-0.92), at L160 only affine (0.80-0.93; linear

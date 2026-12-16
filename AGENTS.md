@@ -3045,6 +3045,63 @@ Also from the same sweep, **AVX-512 float score caps** the original sweep had no
 and float64 linear Global L300 (1.24-1.28x) lose with full groups while their neighbours
 win (L3000 0.66x, float64 L1000 0.78x); reproduced, not chased.
 
+### The gates after 0.8.0: stale int16 budgets, serial groups, the Scores fill (branch `perf/gates-catchup`, 2026-12-16)
+
+**Found** by re-running, on 0.8.0 (`2834185`), the fleet cells a competitor still won
+(nighthaven AVX2, wloczykij sse4, spot NEON under Fedora; solace down: AVX-512 untouched).
+Most were routing, not kernels: a fast fill existed and a gate, or the plan, kept the pair
+off it.  Sweeps: `tools/gate_sweep_dna.py` (score only, small alphabets, pair-sized L x L of
++-10 % lengths, 22 x L, mixed and wide batches; arms inter / own / default in one process)
+and `tools/gate_sweep_paths.py` (path and hard, arms traceback x byte budget), 1 / 6 / 12
+threads (spot 1 / 8), scores checked equal across arms.
+
+1. **A gated score-only group ran its pairs in a row on one worker.**  `inter_plan_cut` kept
+   a group past `inter_score_ok`'s cap as a group ("its pairs run their own fills"), so the
+   call's tasks were W pairs each: 33 protein L3000 pairs, int32 Local, 6 threads = 5
+   tasks, 3.3x of one thread (Global, never grouped, 5.1x).  Now such a group's pairs go to
+   `other`, one task each (the plan cut takes the gate at every tile size).  nighthaven, 6
+   threads, protein L3000 int32 Local score: 12300 -> 18200 Mcell/s (`fill="striped"`
+   19000; parasail striped 17700).  Left: `int8_own_` and `run8_`'s cap are still decided
+   in the worker, so a group they send to own fills is one task (22 x 1000 linear Local,
+   1 thread: 2.3x from the better arm, as before this branch).
+2. **A pair the narrower type holds fell back to a shared fill at the wide type.**  An
+   int32 / int64 pair that passes NI's quarter rule but not NI's byte budget went back to
+   T's plan, whose budget (wider, measured before the own fills narrowed) took it: int64
+   groups under 12 MiB where the own fill runs at int16.  Hard affine protein, default /
+   better arm: nighthaven AVX2 1 thread int64 L160-L300 2.4-3.6x, int32 L80-L140 1.36-1.51;
+   wloczykij sse4 int32 L160-L300 1.6-1.85 (the fleet's protein L300 int32 path: 355 ->
+   647 Mcell/s with `fill="striped"`).  Now it runs its own fill (table fills only; not
+   where the own fill does not narrow).  Piledriver was not the cause: nighthaven forced to
+   sse4 lost the same way, so the SSE table is not split by microarchitecture.
+3. **int16 `auto` runs the Scores fill for a short affine pair** (`Aligner::auto_scores_`,
+   AVX2 / SSE4 / NEON, up to hb_cutoff rows and 2^18 cells).  The int16 Pointers kernel is
+   1.3-1.9x slower than the Scores one at every length from L60 to L400 (nighthaven 1 and 6
+   threads, wloczykij, spot 1 and 8 threads; path and hard alike), the same result bit for
+   bit (`test_auto_scores.py`).  Never compared before: the fleet run's variants were
+   floating-point only.  The narrowed run of an int32 / int64 pair keeps Pointers (it hands
+   codes to the wide aligner), so those own fills did not gain: a narrowed Scores walk is
+   the open follow-up (TODO.md).
+4. **int16's gates** (simd_levels.hpp has the numbers): AVX2 small-alphabet score caps 4700
+   -> Local 41000 / Global affine 400000 / Global linear 1.6 M (`score_small_global_lin`,
+   new); the old cap was the widest pair of a 22 x L sweep and cost DNA L100 2.1-4.4x
+   (fleet DNA L100 int16 Global linear score 6900 -> 34500 Mcell/s; SeqAn 2 17100), L300
+   Global 1.4-1.5x.  The mixed batch that sank the first raise (miRNA + DNA L300-500) lost
+   in Local past L200, which the per-mode cap leaves alone.  AVX2 shared-fill budget 1024 /
+   450 KiB -> 1280 / 1536 (against the Scores own fill the shared one wins at L100 except
+   protein Global, loses at L130 for protein, and collapses from L200 at 6 threads, 0.45 ->
+   0.1: the budget takes the +-10 % L100 groups whole and stops before L130);
+   SSE one thread 1024 -> 3072; NEON score caps 4700 -> 17000 / 100000 / 17000 and one
+   thread 1400 -> 3072 KiB.
+5. **The fleet harness times the ramp.**  Every arm of ~4 ms passes ran its first 3-6
+   calls 1.3-1.6x slower than the rest on nighthaven (DNA L1000 int32 Local linear: 4.6 ms
+   x 6, then 2.95; float32 8.4, 8.0, 7.3, then 5.9; narrowing off 5.2, 5.0, 4.0, then
+   3.9), and fleetbench takes one warm-up and the best of 3-5: its number for that cell,
+   7000 Mcell/s, is the ramp's, the steady state 10700.  Not chased (the CPU's frequency
+   ramp is the suspect); a time-based warm-up in `arm.py` and the C drivers would remove it.
+
+**Verified** (nighthaven, the compiled table as the default arm, default / better arm):
+see TODO.md for what stayed open.
+
 ### Score-only integer kernel: two segments a trip (branch `perf/int-unroll`, 2026-10-31)
 
 **Why.** The gcc-vs-clang residue on the integer striped kernels (clang 4-20 % faster on
