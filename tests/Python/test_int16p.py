@@ -79,6 +79,10 @@ def _all(fn, a, b, p, kernel="auto"):
         with _tuning.override(score_int16=gate):
             out.append(getattr(nwgrad, fn + "_int32")(a, b, p, kernel=kernel))
             out.append(getattr(nwgrad, fn + "_int64")(a, b, p, kernel=kernel))
+            try:      # int16 itself: where the type takes the problem (gate 2 runs the tier for it too)
+                out.append(getattr(nwgrad, fn + "_int16")(a, b, p, kernel=kernel))
+            except (OverflowError, ValueError):
+                pass
     out.append(getattr(nwgrad, fn + "_double")(a, b, p))
     return out
 
@@ -254,6 +258,30 @@ def test_the_predictor_holds_off_after_a_failed_proof():
     assert E._score16_stats(True) == (0, 0)
     assert nwgrad.nw_score_affine_int32(*r, p2) == want_r
     assert E._score16_stats(True) == (1, 0)
+
+
+def test_long_linear_rows_come_first_for_every_type():
+    # Linear gaps from 64 int16 segments on: the tier's one-row kernel runs before the
+    # a-priori narrowing, for int16 / int32 / int64 alike; affine int16 / int32 problems
+    # within the a-priori bound keep their own kernels.
+    if not (SIMD and DEFAULT_ON):
+        pytest.skip("the int16 proving tier is off by default at this level")
+    m = np.where(np.eye(4, dtype=bool), 1.0, -1.0)
+    p = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet=DNA), 2.0, 1.0, 2.0, 1.0)
+    rng = np.random.default_rng(9)
+    a, b = _long_pair(rng, 1500)
+    for fn in ("sw_score", "nw_score", "glocal_score"):
+        want = getattr(nwgrad, fn + "_double")(a, b, p)
+        for ty, runs in (("_int16", 1), ("_int32", 1), ("_int64", 1)):
+            E._score16_stats(True)
+            assert getattr(nwgrad, fn + ty)(a, b, p) == want
+            assert E._score16_stats() == (runs, 0), (fn, ty)
+    for fn in ("sw_score_affine", "nw_score_affine"):
+        want = getattr(nwgrad, fn + "_double")(a, b, p)
+        for ty, runs in (("_int16", 0), ("_int32", 0), ("_int64", 1)):
+            E._score16_stats(True)
+            assert getattr(nwgrad, fn + ty)(a, b, p) == want
+            assert E._score16_stats() == (runs, 0), (fn, ty)
 
 
 def test_narrow_off_and_the_env_switch():

@@ -54,6 +54,21 @@ mode and every problem; `NWGRAD_INT_NARROW=0` turns off all narrowing, the int8 
 Results never change, only speed. The batch's shared inter-pair score kernel (short pairs)
 has no int8 form; those pairs run at their own type.
 
+Past the a-priori int16 bound there is one more tier, **the proving int16 lanes**: an int32 /
+int64 score-only problem whose parameters fit int16 and whose rows are long (from 32 int16
+segments: 512 columns on AVX2) runs a saturating int16 kernel that proves its result after
+the fact, as the int8 tier does (Local: the score stays below 32767; Global / Glocal: the
+score clears G - 32768, with G the most the pair's own residues can gain, at most 32766),
+and re-runs at its own type when the proof fails. That reaches where the a-priori bound
+cannot: BLOSUM62 11 + k from ~L2300 up (a related pair's Local score passes 32767 only near
+L10000), DNA 2 / -4 at L10000. Long linear-gap rows (from 64 segments) take the same tier
+first, at every integer type, where its one-row kernel outruns the narrowed one. A thread
+that just failed a proof holds the tier off until a problem's score says it would hold again.
+Switches, process-wide: `NWGRAD_INT16P` or `_tuning.set_gate("score_int16", v)`: 0 off, 1
+as described (the default at SSE2 / SSE4 / AVX2; 0 at AVX-512 and on AArch64, where it has
+not been timed), 2 every eligible problem at any length (the tests);
+`NWGRAD_INT_NARROW=0` turns it off with the other narrowing. Results never change.
+
 ## Traceback modes
 
 `SeqPair` and `SeqPairBatch` take `traceback=`, fixed at construction. It decides
@@ -157,6 +172,11 @@ on pairs that fit; L1000 0.45-1.00; SSE4 forced on nighthaven: related DNA L100-
 more than 8 letters (solace: L1000 DNA 0.45-0.55 and protein affine 0.74 at 16 segments,
 protein linear 1.02-1.06; L300 1.30-1.84). An override applies at every level; the default
 shown by `_tuning.defaults()` is the affine one.
+
+`score_int16` is a mode too: 0 never runs the proving int16 score kernel, 1 runs it for
+long int32 / int64 score-only problems past int16's a-priori bound and for long linear rows
+(the default at SSE2 / SSE4 / AVX2), 2 for every eligible problem
+([Integer types](#integer-types)); `NWGRAD_INT16P` is its environment fallback.
 
 `score_int8` is a mode, not a threshold: 0 never runs the int8 score kernel, 1 (the
 default) runs it first for Local integer score-only calls unless the thread's previous one

@@ -914,6 +914,12 @@ inline int score_int16p_mode(int level) noexcept {
 // Its minimum row, in int16 segments (ceil(n / lanes)), gate 1 only: lazy-F's carries
 // across the lane boundaries cost a short row more than the doubled width returns.
 inline constexpr int kScoreInt16pMinSegs = 32;
+// ... and the row from which its linear (lazy-F, one row) kernel runs BEFORE the a-priori
+// narrowing, for every integer type: from there it beats the narrowed int16 linear kernel.
+inline constexpr int kScoreInt16pLinearFirstSegs = 64;
+// The shortest row gate 1 looks at (kScoreInt16pMinSegs segments of 8 lanes): the caller's
+// inline test, so short pairs pay no call.
+inline constexpr int kScoreInt16pMinCols = 256;
 // The int16 kernels' lane count at a level (native_simd<int16_t>).
 inline int score_int16_lanes(int level) noexcept {
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """A/B fuzz of the int16 proving score tier: every score with the tier forced on
-(score_int16=2), at its default and off (0) must be the same integer, at int32 and int64,
+(score_int16=2), at its default and off (0) must be the same integer, at int32, int64 and
+(where the type takes the problem) int16,
 in every mode and gap model, at every ISA level, per pair and in batches.
 
     python tools/fuzz_int16p.py [--n 20000] [--seed 1] [--max-len 600]
@@ -83,17 +84,21 @@ def main():
         k = int(rng.integers(1, 9))
         prs = [pair(rng, alpha, a.max_len) for _ in range(k)]
         fn = FN[(gm, mode)]
+        nthr = int(rng.choice([1, 3]))
         got = {}
         for gate in (2, "default", 0):
             with _tuning.override(score_int16=gate, score_int8=i8):
                 row = []
-                for ty in ("_int32", "_int64"):
-                    row.append([getattr(nwgrad, fn + ty)(x, y, p, kernel=level) for x, y in prs])
-                    b = getattr(nwgrad, "SeqPairBatchInt" + ty[-2:])([x for x, _ in prs], [y for _, y in prs], p,
-                                                                   gap_model=gm, mode=mode, grad_mode="none",
-                                                                   n_threads=int(rng.choice([1, 3])), kernel=level)
-                    b.score_and_grad()
-                    row.append(list(b.scores()))
+                for ty in ("_int32", "_int64", "_int16"):
+                    try:
+                        row.append([getattr(nwgrad, fn + ty)(x, y, p, kernel=level) for x, y in prs])
+                        b = getattr(nwgrad, "SeqPairBatchInt" + ty[-2:])([x for x, _ in prs], [y for _, y in prs], p,
+                                                                       gap_model=gm, mode=mode, grad_mode="none",
+                                                                       n_threads=nthr, kernel=level)
+                        b.score_and_grad()
+                        row.append(list(b.scores()))
+                    except (OverflowError, ValueError):   # int16 refuses what is past its own bound
+                        assert ty == "_int16"
                 got[gate] = row
         ref = [getattr(nwgrad, fn + "_double")(x, y, p) for x, y in prs]
         for gate, row in got.items():
@@ -104,7 +109,7 @@ def main():
                           np.asarray(p.matrix.to_matrix()).tolist(), [p.gap_open_a, p.gap_extend_a, p.gap_open_b, p.gap_extend_b], file=sys.stderr)
         done += k
     runs, over = E._score16_stats()
-    print(f"{done} problems x (3 gates x 2 types x pair+batch), levels {levels}: {bad} mismatches; "
+    print(f"{done} problems x (3 gates x 3 types x pair+batch), levels {levels}: {bad} mismatches; "
           f"tier runs {runs}, of which failed the proof {over}")
     sys.exit(1 if bad else 0)
 

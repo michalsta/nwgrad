@@ -201,7 +201,12 @@ int score16_try_impl(const Score8Req& q, int& score) {
     const int mode = q.mode;
     if (q.m < 1 || q.n < 1) return 0;
     const int W = score_int16_lanes(q.backend);
-    if (mode == 1 && (q.n + W - 1) / W < kScoreInt16pMinSegs) return 0;
+    if (mode == 1) {   // gate 1: what runs where (q.real: before the a-priori narrowing)
+        const int segs = (q.n + W - 1) / W;
+        if (q.real) {
+            if (q.linear ? segs < kScoreInt16pLinearFirstSegs : (q.tbytes != 8 || segs < kScoreInt16pMinSegs)) return 0;
+        } else if (segs < kScoreInt16pMinSegs) return 0;
+    }
     const score16_fn fn = level_kernels(q.backend).score_i16p;
     if (!fn || q.smax_pos < 0 || q.nalpha > 256) return 0;
     if (q.smax_pos > 32767 || q.smax_neg > 32767) return 0;
@@ -216,7 +221,9 @@ int score16_try_impl(const Score8Req& q, int& score) {
     const int na = q.nalpha;
     const std::size_t nn = static_cast<std::size_t>(na) * na;
     sc.blk.resize(nn);
-    if (q.tbytes == 4) { const auto* s = static_cast<const int32_t*>(q.blk);
+    if (q.tbytes == 2) { const auto* s = static_cast<const int16_t*>(q.blk);
+                         for (std::size_t k = 0; k < nn; ++k) sc.blk[k] = s[k]; }
+    else if (q.tbytes == 4) { const auto* s = static_cast<const int32_t*>(q.blk);
                          for (std::size_t k = 0; k < nn; ++k) sc.blk[k] = static_cast<int16_t>(s[k]); }
     else if (q.tbytes == 8) { const auto* s = static_cast<const int64_t*>(q.blk);
                          for (std::size_t k = 0; k < nn; ++k) sc.blk[k] = static_cast<int16_t>(s[k]); }

@@ -3299,6 +3299,130 @@ With the predictor in place of the back-off (wloczykij, A'/A 0.99-1.01): protein
 rel affine 1.00 / linear 0.99, DNA L300 Local rel 1.00 (A' 1.007), protein L1000 linear
 Local rand 1.01 (A' 1.00); DNA L300 Local rand 0.33, miRNA Local affine 0.79.
 
+### The int16 proving tier (branch `proto/int16-proof`, 2026-12-16)
+
+**Why.** The December rebench of the cells parasail still won left the long integer
+score-only ones: protein L3000 (BLOSUM62 11 + k) and DNA L10000 (2 / -4, 4 + 2k) at int32,
+3600-3800 Mcell/s on AVX2 against parasail's 3900-4800, while a NARROWED int32 problem
+(protein L1000) ran 11200.  Those lengths fail int16's a-priori bound twice over
+(`nw_int_bound_check<int16_t>`): the worst-case path (min(m, n) * smax_pos: 33000 at L3000)
+and the D/X score kernel's prefix ramp (open + k * ge over the row: 20128 for DNA L10000 on
+top of the scores).  The actual values fit: a related protein pair at L3000 scores ~11000,
+DNA L10000 ~12000.
+
+**What.** Integer score-only (`compute_score`, untracked, simd backend, not the runtime
+semi-global ends) has one more tier, `Aligner::score_i16p_` -> `score16_try`
+(simd_levels.cpp) -> `score16_kernel_impl.inl`: saturating int16 lanes (8 SSE / NEON, 16
+AVX2, 32 AVX-512BW) that PROVE the result or report `overflow`, after which the wide kernel
+runs; the score is the int32 / int64 integer bit for bit.
+- **Kernels** (no ramp in either; gap parameters >= 0, so every transition but the diagonal
+  subtracts and the cell is Gotoh's two-state one, as in score8):
+  - linear: the int8 tier's Farrar / lazy-F one-row kernel at int16 (`score16_striped`).
+  - affine: a prefix SCAN (`score16_scan`; Rognes' / parasail's "scan" form), two fixed
+    passes a row.  Pass 1: Ht = max(H(diag) + s, X) per segment and each lane's own running
+    F; the carry: C(l), the F entering lane l, = max(T(l-1), C(l-1) - seg * ge), W - 1
+    steps on one vector; pass 2: F from C down the segments, H = max(Ht, F), the next row's
+    X.  F over Ht is F over H (an open out of F loses to F's extension, go >= 0).  Needs
+    seg * ge_a <= 32767 (one exact-or-clamped subtraction a lane hop), else lazy-F runs.
+    Lazy-F for affine was the first form and LOST: with a small extend under a large open
+    the carried F stays above H - goe along most of a row, so every row re-walks its
+    segments once a lane boundary -- nighthaven protein L3000 2333 Mcell/s against int32's
+    3789 (DNA L10000 Local 6551 lazy-F, 8307 scan).  `NWGRAD_INT16P_LAZYF=1` keeps it
+    reachable (the A/B switch; the fuzz runs it).
+- **Proof** (score8's, with 127 / -128 read as 32767 / -32768; every operation is a
+  saturating add / subtract or a max, all monotone; S the stored value, V the exact one):
+  Local -- H >= 0 is exact unless an add clamped at the top, which leaves that H at 32767,
+  and a clamped X / F is <= -32768 in truth and never wins; so a maximum < 32767 is exact
+  (tested per row: an overflowing problem stops early).  Global / Glocal -- S(c) >= V(c)
+  and S(c) <= max(V(c), -32768 + G), G an upper bound on what a path's diagonals gain; with
+  G <= 32766 nothing reaches the top, and a score S > G - 32768 is exact.
+- **The gain bound G is per residue**: a path's diagonals take distinct residues of A and
+  of B, so they gain at most min(sum_i rmax(a_i), sum_j cmax(b_j)), rmax / cmax the largest
+  non-negative score of a residue's row / column of the block (O(nalpha^2 + m + n) per
+  problem).  For BLOSUM62 that is ~5.6 a residue against smax_pos = 11: 17000 at L3000, where
+  min(m, n) * smax_pos = 33000 would refuse every Global problem.  Protein L10000 Global
+  (G ~ 56000) is refused and runs int32 as before; Local has no precondition on G.
+- **Preconditions** (else nothing runs): m, n >= 1, every |substitution| <= 32767, gaps
+  >= 0 with go + ge <= 32767 a side, untracked.
+- **Routing** (`compute_score_impl_`), gate 1: after the int8 tier; BEFORE the a-priori
+  narrowing for linear rows of >= `kScoreInt16pLinearFirstSegs` (64) int16 segments at
+  every integer type (int16 too: the lazy-F one-row kernel outruns the narrowed / int16
+  linear kernel from there) and for int64 from `kScoreInt16pMinSegs` (32) segments (its
+  a-priori narrowing is to int32 lanes); AFTER it for the int32 / int64 problems it refused,
+  from 32 segments.  An int32 affine problem inside the a-priori bound keeps
+  `narrow_score_`: the D/X int16 kernel is still the faster one there (11200 against the
+  scan's 8500 at protein L1000).  Rows under `kScoreInt16pMinCols` (256) never leave the
+  inline path (one compare).
+- **Predictor** (`Score16Pred`, per thread and problem type, `score8_key`): the proof can
+  fail only on what the data decide, and the wide score says exactly whether it would
+  have, so each problem leaves its RATE -- Local: score / G; Global: (G - score) / (m + n)
+  -- and the next problem of the type runs the tier only while that rate, at its own G and
+  lengths, stays inside int16 (x 0.97).  Local with G < 32767 cannot overflow and always
+  runs.  An all-failing workload pays one wasted run a thread.
+- **Gate** `score_int16` / `NWGRAD_INT16P` (its own override, `score_int16p_gate()`, not a
+  GateTable slot: see Gate::SoftGuideDefer): 0 off; 1 as above -- the default at SSE2 /
+  SSE4 / AVX2; 2 every eligible problem, any length, before the narrowing, no predictor
+  (the tests).  **0 at AVX-512 and on AArch64: untimed** (solace was down; spot went down
+  before its package ran -- the cross-built `i16bd` is in cudak's farm; the int8 tier lost
+  on the M1, so no default was guessed).  `NWGRAD_INT_NARROW=0` turns it off with the
+  other narrowing.  Counters: `_score16_stats` (as `_score8_stats`).
+- **Batches**: long score-only pairs run their own `compute_score`, so they take the tier;
+  the inter-pair score kernels and every path / gradient fill are untouched.
+
+**Measured** (score-only, Mcell/s, 1 thread unless noted, fleet fixtures, release-wheel
+flags; main `2834185` -> branch, two builds, probe.py best of 21; the short / narrowable
+controls read 1.00-1.06):
+
+| nighthaven (AVX2) | main | branch | | competitor's best (rebench 2026-12-15) |
+|---|---|---|---|---|
+| protein L3000 int32 affine Global / Local | 3768 / 3745 | 9849 / 9546 | 2.61 / 2.55 | parasail scan 3873 |
+| protein L3000 int32 linear Global | 9514 | 21476 | 2.26 | |
+| DNA L10000 int32 affine Local / Global | 3601 / 3663 | 8293 / 8286 | 2.30 / 2.26 | parasail 4759 / WFA2 5277 |
+| DNA L10000 int32 linear Global / Local (edit distance / +1 -1) | 6162 / 7807 | 24226 / 20214 | 3.93 / 2.59 | WFA2 / edlib 56000-146000 |
+| protein L10000 int32 affine Local / Global | 3608 / 3645 | 8244 / 3645 | 2.28 / 1.00 (G refused) | |
+| DNA L1000 int32 linear Local / Global | 10352 / 10356 | 15464 / 19436 | 1.49 / 1.88 | parasail 7775 |
+| DNA L1000 int16 linear Global | 15135 | 19411 | 1.28 | SeqAn 2 18132 |
+| protein L1000 int32 linear Global | 10709 | 13185 | 1.23 | |
+| protein L3000 / L1000 int64 affine Global | 3677 / 6788 | 10284 / 8379 | 2.80 / 1.23 | |
+| protein L3000 int32 affine Local, 6 threads (fill default / striped) | 11828 / 15944 | 32177 / 45402 | 2.72 / 2.85 | parasail 17740 |
+| protein L3000 int32 affine / linear Global, 6 threads | 15931 / 40082 | 43927 / 89531 | 2.76 / 2.23 | |
+| DNA L1000 int32 linear Global, 6 threads | 47926 | 80127 | 1.67 | |
+
+wloczykij (Piledriver, sse4, 8 lanes; one binary, gate 0 -> default): protein L3000 affine
+Global / Local 917 -> 1895 / 886 -> 1791, linear Global 1598 -> 4022; DNA L10000 affine
+Local / Global 893 -> 1858 / 923 -> 2026 (parasail 1221 there), linear Global 1882 -> 4297;
+protein L1000 linear Global 2242 -> 4033, DNA L1000 linear Local 2163 -> 3319; protein
+L1000 / L300 affine (narrowable) 1.00.
+
+Thresholds (synthetic pairs, 20 %-mutated and unrelated, parameters x 25 so that short
+int32 problems leave the a-priori bound; gate 2 / gate 0): AVX2 affine L100 0.44-0.59,
+L200 0.74-0.87, L300 (19 segments) 0.94-1.01, L600 (38) 0.99-1.22; linear against the
+NARROWED int16 kernel L150 0.49-0.96, L300 0.67-1.10, L600 0.95-1.47, L1000 (63) 1.20-1.75,
+L3000 1.75-2.41; int64 affine L300 0.86-1.03, L600 1.09-1.21, L1000 1.22-1.33.  sse4 (8
+lanes) gains from L150 for affine (1.34-1.64) and from L300 everywhere measured, so its 32
+segments (L256) are conservative.  A failing workload: gate 2 pays the run twice (protein
+L600 Local x 25, scores 56850: 0.65; unrelated DNA Global x 25: 0.53), gate 1's predictor
+0.99.
+
+**Tests.** `tests/Python/test_int16p.py` (gate 2 / 0 / default at int16 / int32 / int64
+against double: every mode, gap model and level, parameters to the int16 limits, Local
+across 32767, Global across G - 32768 and G = 32766, the per-residue G, the routing and
+the predictor by the counters, the env switches, batches); `[int16p]` in
+test_score_only.cpp (against the same type's Pointers fill); `tools/fuzz_int16p.py`, the
+A/B fuzz (per pair and batch, three gates, three types, with and without the int8 tier
+ahead): cudak sse2 / sse4, 400000+ problems over the three builds of the branch, and
+nighthaven sse2 / sse4 / avx2, 68000 on the last (one run in each place with lazy-F forced,
+one with lengths to 4000): 0 mismatches, ~3.5 tier runs a problem of which ~16 % failed
+the proof.  avx512 and neon compile (the aarch64 cross-build), not run.
+
+**Open.** (1) AVX-512 and NEON defaults (above).  (2) The a-priori D/X int16 kernel with
+the per-residue G in `nw_int_bound_check`'s `hi` would take protein L3000 at ~11000 instead
+of the scan's ~9800 (the bound would hold to ~L3800 for BLOSUM62 11 + k); DNA L10000 stays
+out (the ramp).  (3) The scan at int8 / for the int8 tier's Global (lazy-F is why Global is
+off there) and an inter-pair form are untried.  (4) Paths and gradients of these problems
+still fill at int32.  (5) Protein Global past G = 32766 (L ~5800) and Local past a score of
+32767 stay at int32: a biased / rebased lane would be the next step.
+
 ### Narrowing for paths and inter-pair groups (branch `proto/narrow-paths`, 2026-11-10)
 
 Review r2 proposal 1: the half-width lanes of `narrow_score_` extended to every
