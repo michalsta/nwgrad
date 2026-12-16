@@ -230,11 +230,142 @@ static void score16_striped(Score16Job& job) {
     job.score = score;
 }
 
+// The affine kernel: the same recurrence without lazy-F -- the prefix scan (Rognes' /
+// parasail's "scan" form).  Lazy-F is a data-dependent fixpoint, and with a small extend
+// under a large open (BLOSUM62 11 + k) the carried F stays above H - goe along most of a
+// row, so every row re-walks its segments once per lane boundary (protein L3000: 2300
+// Mcell/s against the int32 D/X kernel's 3800 on AVX2).  Here a row is two fixed passes:
+//   pass 1  Ht = max(H(diag) + s, X) (Local: and 0) per segment -- H without the
+//           horizontal state -- and each lane's own running F over its segments, so its
+//           last value T(l) is what lane l alone hands to lane l + 1;
+//   carry   C(l), the F entering lane l's first segment: C(0) from column 0, C(l) =
+//           max(T(l-1), C(l-1) - seg * ge) -- W - 1 steps on one vector;
+//   pass 2  F from C down the segments, H = max(Ht, F), the next row's X.
+// F over Ht alone is F over H (an open out of F loses to F's own extension, go >= 0).
+// Every operation is still a saturating add / subtract or a max and only the diagonal
+// adds, so the proof at the file's head stands as written; seg * ge_a must fit int16
+// (the caller's test: one exact-or-clamped subtraction per lane hop), else the lazy-F
+// kernel runs.  No ramp is formed (the D/X kernel's open + k * ge), which is what keeps
+// DNA at L10000 in range.
+template <bool Local, bool Glocal, bool Sym>
+static void score16_scan(Score16Job& job) {
+    using V = stdx::native_simd<int16_t>;
+    constexpr int W = static_cast<int>(V::size());
+    constexpr int16_t NINF = std::numeric_limits<int16_t>::lowest();
+    const int m = job.m, n = job.n, nalpha = job.nalpha;
+    const int seg = (n + W - 1) / W;
+    const std::size_t sw = static_cast<std::size_t>(seg) * W;
+    const unsigned char* a = job.a;
+    const unsigned char* b = job.b;
+
+    std::vector<int16_t>& sc = *job.scratch;
+    const std::size_t need = static_cast<std::size_t>(nalpha + 3) * sw + 64;
+    if (sc.size() < need) sc.resize(need);
+    int16_t* base = reinterpret_cast<int16_t*>((reinterpret_cast<std::uintptr_t>(sc.data()) + 63) & ~std::uintptr_t(63));
+    int16_t* prof = base;
+    int16_t* Hp = prof + static_cast<std::size_t>(nalpha) * sw;
+    int16_t* Hc = Hp + sw;
+    int16_t* X = Hc + sw;
+
+    bool used[256] = {};
+    for (int i = 0; i < m; ++i) used[a[i]] = true;
+    for (int c = 0; c < nalpha; ++c) {
+        if (!used[c]) continue;
+        const int16_t* row = job.blk + static_cast<std::size_t>(c) * nalpha;
+        int16_t* p = prof + static_cast<std::size_t>(c) * sw;
+        for (int s = 0; s < seg; ++s)
+            for (int l = 0; l < W; ++l) {
+                const int j = l * seg + s;
+                p[static_cast<std::size_t>(s) * W + l] = j < n ? row[b[j]] : int16_t(0);
+            }
+    }
+    const int goe_a = int(job.go_a) + job.ge_a, goe_b = int(job.go_b) + job.ge_b;
+    auto sat16 = [](int v) { return static_cast<int16_t>(std::max(v, -32768)); };
+    auto h0 = [&](int i) -> int16_t {
+        if (Local || i == 0) return 0;
+        return sat16(-(int(job.go_b) + i * int(job.ge_b)));
+    };
+    for (int s = 0; s < seg; ++s)
+        for (int l = 0; l < W; ++l) {
+            const int j = l * seg + s;   // column j + 1
+            const std::size_t k = static_cast<std::size_t>(s) * W + l;
+            if constexpr (Local || Glocal) Hp[k] = 0;
+            else Hp[k] = j < n ? sat16(-(int(job.go_a) + (j + 1) * int(job.ge_a))) : NINF;
+            X[k] = sat16(int(Hp[k]) - goe_b);
+        }
+
+    const V vgoeA(static_cast<int16_t>(goe_a)), vgeA(job.ge_a);
+    const V vgoeB(static_cast<int16_t>(goe_b)), vgeB(job.ge_b);
+    const V vhop(static_cast<int16_t>(seg * int(job.ge_a)));   // <= 32767: the caller's test
+    const V vzero(int16_t(0)), vninf(NINF), vtop(int16_t(32766));
+    V vmax(int16_t(0));   // Local: the running maximum of H
+    const auto ld = [](const int16_t* p) { V v; v.copy_from(p, stdx::vector_aligned); return v; };
+    const auto st = [](int16_t* p, const V& v) { v.copy_to(p, stdx::vector_aligned); };
+
+    for (int i = 1; i <= m; ++i) {
+        const int16_t* P = prof + static_cast<std::size_t>(a[i - 1]) * sw;
+        const int16_t left = h0(i);
+        V vH = i16p_shift_in(ld(Hp + static_cast<std::size_t>(seg - 1) * W), h0(i - 1));
+        V vT = vninf;   // each lane's own F, running down its segments
+        for (int s = 0; s < seg; ++s) {
+            const std::size_t k = static_cast<std::size_t>(s) * W;
+            V h = i16p_adds(vH, ld(P + k));
+            vH = ld(Hp + k);
+            h = stdx::max(h, ld(X + k));
+            if constexpr (Local) h = stdx::max(h, vzero);
+            st(Hc + k, h);
+            vT = stdx::max(i16p_subs(vT, vgeA), i16p_subs(h, vgoeA));
+        }
+        // The F entering each lane's first segment.
+        V vC = i16p_shift_in(vT, sat16(int(left) - goe_a));
+        for (int q = 1; q < W; ++q) vC = stdx::max(vC, i16p_shift_in(i16p_subs(vC, vhop), NINF));
+        V vF = vC;
+        for (int s = 0; s < seg; ++s) {
+            const std::size_t k = static_cast<std::size_t>(s) * W;
+            const V h = stdx::max(ld(Hc + k), vF);
+            st(Hc + k, h);
+            if constexpr (Local) vmax = stdx::max(vmax, h);
+            const V hoB = i16p_subs(h, vgoeB);
+            const V hoA = Sym ? hoB : i16p_subs(h, vgoeA);
+            st(X + k, stdx::max(i16p_subs(ld(X + k), vgeB), hoB));
+            vF = stdx::max(i16p_subs(vF, vgeA), hoA);
+        }
+        std::swap(Hp, Hc);
+        if constexpr (Local) {
+            if (i16p_any_gt(vmax, vtop)) { job.overflow = 1; job.score = 32767; return; }
+        }
+    }
+
+    int score;
+    if constexpr (Local) {
+        score = 0;
+        for (int l = 0; l < W; ++l) score = std::max(score, int(vmax[l]));
+        job.overflow = 0;
+    } else {
+        if constexpr (Glocal) {
+            score = h0(m);
+            for (int s = 0; s < seg; ++s)
+                for (int l = 0; l < W; ++l)
+                    if (l * seg + s < n) score = std::max(score, int(Hp[static_cast<std::size_t>(s) * W + l]));
+        } else {
+            const int j = n - 1;
+            score = Hp[static_cast<std::size_t>(j % seg) * W + j / seg];
+        }
+        job.overflow = score > job.gain - 32768 ? 0 : 1;
+    }
+    job.score = score;
+}
+
 template <bool Local, bool Glocal>
 [[gnu::always_inline]] static inline void score16_gm(Score16Job& job) {
-    if (job.linear)                                           score16_striped<Local, Glocal, true, false>(job);
-    else if (job.go_a == job.go_b && job.ge_a == job.ge_b)   score16_striped<Local, Glocal, false, true>(job);
-    else                                                      score16_striped<Local, Glocal, false, false>(job);
+    constexpr int W = static_cast<int>(stdx::native_simd<int16_t>::size());
+    const bool sym = job.go_a == job.go_b && job.ge_a == job.ge_b;
+    const bool scan = static_cast<long long>((job.n + W - 1) / W) * job.ge_a <= 32767 && job.variant != 1;
+    if (job.linear)        score16_striped<Local, Glocal, true, false>(job);
+    else if (scan && sym)  score16_scan<Local, Glocal, true>(job);
+    else if (scan)         score16_scan<Local, Glocal, false>(job);
+    else if (sym)          score16_striped<Local, Glocal, false, true>(job);
+    else                   score16_striped<Local, Glocal, false, false>(job);
 }
 // The registered entry (LevelKernels::score_i16p).  Preconditions (the caller's): m, n >= 1,
 // every gap parameter >= 0 with go + ge <= 32767 per side (linear: go = 0), every

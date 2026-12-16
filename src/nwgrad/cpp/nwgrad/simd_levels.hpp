@@ -322,6 +322,7 @@ struct Score16Job {
     int local;                              // 0 = Global, 1 = Local, 2 = Glocal
     int linear;                             // 1: linear gaps (go_a = go_b = 0)
     int gain;                               // Global / Glocal: the gain bound G
+    int variant;                            // 1: lazy-F for affine too (the tests; else the scan)
     std::vector<int16_t>* scratch;
     int score;                              // out
     int overflow;                           // out: 1 = re-run wider

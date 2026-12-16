@@ -253,6 +253,10 @@ int score16_try_impl(const Score8Req& q, int& score) {
     job.local = q.am;
     job.linear = q.linear ? 1 : 0;
     job.gain = static_cast<int>(std::min<long long>(gain, 32766));
+    {   // NWGRAD_INT16P_LAZYF=1: lazy-F for affine too (the A/B switch; the tests run both)
+        static const int64_t lazy = env_nonneg_int("NWGRAD_INT16P_LAZYF");
+        job.variant = lazy == 1 ? 1 : 0;
+    }
     job.scratch = &sc.rows;
     fn(job);
     Score8Stats& st = score16_stats();
