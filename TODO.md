@@ -272,6 +272,16 @@ the sweep only has square protein pairs and 22 x L DNA pairs, so a short-A shape
   gradient counts are type-free) would give int32 batches the same gain.
 - **AVX-512 is unmeasured for all of it** (solace down): its int16 small-alphabet caps are
   already off, its budgets (1024 / 1024) and `auto_scores_` are not touched.  SSE2 likewise.
+- **NEON: measured by override, not shipped.**  spot (M1, Fedora Asahi, 0.8.0, 1 and 8
+  threads) read int16 score caps Local 17000 / Global affine 100000 / Global linear 17000
+  (4700 costs L100 1.2-1.7x), one-thread budget 3072 KiB (1400; the shared fill wins to
+  L200, 1.8-1.9x), and the Scores fill 1.26-1.6x the Pointers one at L60-L400; it went down
+  before a build with them could be timed.  Cross-build `gatesad` (f4e3859, with those
+  values on) is on cudak (`~/fable-farm/xarm/farm/gatesad`): time it, then restore the
+  values (simd_levels.hpp's NEON note, `auto_scores_`'s aarch64 branch).
+- DNA L1000 linear int16 score-only passes sit in one of two states on nighthaven (2.08 /
+  2.7 ms a pass of 3 * 10^7 cells) that swap between builds of this branch and main:
+  placement of the engine code against the score kernel, unresolved.
 - `int8_own_` / `run8_` decide in the worker: a group they send to own fills is one task of
   W (or 32) pairs; 22 x 1000 linear Local loses 2.3x to the shared kernel at 1 thread.
 - int64 pairs that fit int16: NI is int32, whose groups win only to L130 on AVX2 (own fill,

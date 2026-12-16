@@ -3048,7 +3048,8 @@ win (L3000 0.66x, float64 L1000 0.78x); reproduced, not chased.
 ### The gates after 0.8.0: stale int16 budgets, serial groups, the Scores fill (branch `perf/gates-catchup`, 2026-12-16)
 
 **Found** by re-running, on 0.8.0 (`2834185`), the fleet cells a competitor still won
-(nighthaven AVX2, wloczykij sse4, spot NEON under Fedora; solace down: AVX-512 untouched).
+(nighthaven AVX2, wloczykij sse4; solace down: AVX-512 untouched; spot's NEON swept by
+override on 0.8.0 but gone before the new build could be timed: NEON untouched, TODO.md).
 Most were routing, not kernels: a fast fill existed and a gate, or the plan, kept the pair
 off it.  Sweeps: `tools/gate_sweep_dna.py` (score only, small alphabets, pair-sized L x L of
 +-10 % lengths, 22 x L, mixed and wide batches; arms inter / own / default in one process)
@@ -3074,7 +3075,7 @@ threads (spot 1 / 8), scores checked equal across arms.
    where the own fill does not narrow).  Piledriver was not the cause: nighthaven forced to
    sse4 lost the same way, so the SSE table is not split by microarchitecture.
 3. **int16 `auto` runs the Scores fill for a short affine pair** (`Aligner::auto_scores_`,
-   AVX2 / SSE4 / NEON, up to hb_cutoff rows and 2^18 cells).  The int16 Pointers kernel is
+   AVX2 / SSE4, up to hb_cutoff rows and 2^18 cells).  The int16 Pointers kernel is
    1.3-1.9x slower than the Scores one at every length from L60 to L400 (nighthaven 1 and 6
    threads, wloczykij, spot 1 and 8 threads; path and hard alike), the same result bit for
    bit (`test_auto_scores.py`).  Never compared before: the fleet run's variants were
@@ -3090,8 +3091,7 @@ threads (spot 1 / 8), scores checked equal across arms.
    450 KiB -> 1280 / 1536 (against the Scores own fill the shared one wins at L100 except
    protein Global, loses at L130 for protein, and collapses from L200 at 6 threads, 0.45 ->
    0.1: the budget takes the +-10 % L100 groups whole and stops before L130);
-   SSE one thread 1024 -> 3072; NEON score caps 4700 -> 17000 / 100000 / 17000 and one
-   thread 1400 -> 3072 KiB.
+   SSE one thread 1024 -> 3072.
 5. **The fleet harness times the ramp.**  Every arm of ~4 ms passes ran its first 3-6
    calls 1.3-1.6x slower than the rest on nighthaven (DNA L1000 int32 Local linear: 4.6 ms
    x 6, then 2.95; float32 8.4, 8.0, 7.3, then 5.9; narrowing off 5.2, 5.0, 4.0, then
@@ -3099,8 +3099,19 @@ threads (spot 1 / 8), scores checked equal across arms.
    7000 Mcell/s, is the ramp's, the steady state 10700.  Not chased (the CPU's frequency
    ramp is the suspect); a time-based warm-up in `arm.py` and the C drivers would remove it.
 
-**Verified** (nighthaven, the compiled table as the default arm, default / better arm):
-see TODO.md for what stayed open.
+**Verified.**  Suites: pytest 6982 passed, ctest 17 / 17 (cudak, sse2 / sse4).  The DNA
+score sweep with the compiled table as the default arm (nighthaven, default / better arm,
+506 + 256 configurations): median 1.000 at 1 and 6 threads; over 1.15 8 of 506 at 1 thread
+(22 x 1000-2000 linear Local, `int8_own_`; int32 linear Local L200), 6 of 256 at 6.  The
+path sweep (384): `auto` within 1-2 % of the best arm in the median, `pointers` at
+0.56-0.74 of it past the budget.  The fleet's lost cells re-run (fleetbench arms, against
+0.8.0's own run of them): nighthaven 19 lost -> 12, of them 7 to WFA2 / edlib (unit-cost
+Global DNA) and 5 to parasail / SeqAn (10 before); wloczykij 16 -> 13, 12 of them WFA2 /
+edlib and 1 parasail (4 before: DNA L10000 Local affine score, a kernel matter).  Three of
+nighthaven's five are DNA L1000 linear score cells whose passes last 2-3 ms and sit in one
+of two states, 2.08 or 2.7 ms, that swap between builds (0.8.0: Global slow, Local fast;
+this branch's first build both fast, its last Global fast, Local slow): placement ("Code
+placement" below: this branch edits the engine units), not a gate.
 
 ### Score-only integer kernel: two segments a trip (branch `perf/int-unroll`, 2026-10-31)
 
