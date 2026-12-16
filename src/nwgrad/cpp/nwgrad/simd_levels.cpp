@@ -190,6 +190,81 @@ bool score8_own_impl(const Score8Req& q) {
     return goa >= 0 && gob >= 0 && q.ge_a >= 0 && q.ge_b >= 0 &&
            goa + q.ge_a <= 127 && gob + q.ge_b <= 127;
 }
+
+// ── The int16 proving tier's gates and run (Aligner::score_i16p_) ─────────────────
+// The int8 tier's request (Score8Req; mode = score_int16p_mode).  The gain bound G: a
+// path's diagonal moves take distinct residues of A and distinct residues of B, so they
+// gain at most min(sum_i rmax(a_i), sum_j cmax(b_j)), rmax / cmax the largest
+// non-negative score in a residue's row / column of the block -- for related proteins
+// about half of min(m, n) * smax_pos, which is what brings BLOSUM62 at L3000 under 32766.
+int score16_try_impl(const Score8Req& q, int& score) {
+    const int mode = q.mode;
+    if (q.m < 1 || q.n < 1) return 0;
+    const int W = score_int16_lanes(q.backend);
+    if (mode == 1 && (q.n + W - 1) / W < kScoreInt16pMinSegs) return 0;
+    const score16_fn fn = level_kernels(q.backend).score_i16p;
+    if (!fn || q.smax_pos < 0 || q.nalpha > 256) return 0;
+    if (q.smax_pos > 32767 || q.smax_neg > 32767) return 0;
+    const long long goa = q.linear ? 0 : static_cast<long long>(q.go_a);
+    const long long gob = q.linear ? 0 : static_cast<long long>(q.go_b);
+    const long long gea = static_cast<long long>(q.ge_a);
+    const long long geb = static_cast<long long>(q.ge_b);
+    if (goa < 0 || gob < 0 || gea < 0 || geb < 0 || goa + gea > 32767 || gob + geb > 32767) return 0;
+    // Per-thread scratch: the int16 block (cast per problem), the kernel's rows.
+    struct Scratch { std::vector<int16_t> blk, rows; };
+    static thread_local Scratch sc;
+    const int na = q.nalpha;
+    const std::size_t nn = static_cast<std::size_t>(na) * na;
+    sc.blk.resize(nn);
+    if (q.tbytes == 4) { const auto* s = static_cast<const int32_t*>(q.blk);
+                         for (std::size_t k = 0; k < nn; ++k) sc.blk[k] = static_cast<int16_t>(s[k]); }
+    else if (q.tbytes == 8) { const auto* s = static_cast<const int64_t*>(q.blk);
+                         for (std::size_t k = 0; k < nn; ++k) sc.blk[k] = static_cast<int16_t>(s[k]); }
+    else return 0;
+    long long rmax[256], cmax[256];
+    for (int c = 0; c < na; ++c) rmax[c] = cmax[c] = 0;
+    for (int c = 0; c < na; ++c)
+        for (int d = 0; d < na; ++d) {
+            const long long v = sc.blk[static_cast<std::size_t>(c) * na + d];
+            if (v > rmax[c]) rmax[c] = v;
+            if (v > cmax[d]) cmax[d] = v;
+        }
+    long long ga = 0, gb = 0;
+    for (int i = 0; i < q.m; ++i) ga += rmax[q.a[i]];
+    for (int j = 0; j < q.n; ++j) gb += cmax[q.b[j]];
+    const long long gain = std::min(ga, gb);
+    const bool local = q.am == kScore8Local;
+    if (!local && gain > 32766) return 0;
+    Score16Pred& pr = score16_pred();
+    if (mode == 1) {
+        // Local with G < 32767 cannot overflow at all; else the last problem's rate decides.
+        const double r = pr.rate[q.key];
+        const bool hold = local ? (gain >= 32767 && r * static_cast<double>(gain) >= 32767.0 * 0.97)
+                                : r * (static_cast<double>(q.m) + q.n) >= 32768.0 * 0.97;
+        pr.g = static_cast<float>(gain); pr.len = static_cast<float>(q.m) + static_cast<float>(q.n);
+        if (hold) return -1;
+    }
+    Score16Job job{};
+    job.a = q.a; job.m = q.m;
+    job.b = q.b; job.n = q.n;
+    job.blk = sc.blk.data(); job.nalpha = na;
+    job.go_a = static_cast<int16_t>(goa); job.ge_a = static_cast<int16_t>(gea);
+    job.go_b = static_cast<int16_t>(gob); job.ge_b = static_cast<int16_t>(geb);
+    job.local = q.am;
+    job.linear = q.linear ? 1 : 0;
+    job.gain = static_cast<int>(std::min<long long>(gain, 32766));
+    job.scratch = &sc.rows;
+    fn(job);
+    Score8Stats& st = score16_stats();
+    if (st.on.load(std::memory_order_relaxed)) {
+        st.runs.fetch_add(1, std::memory_order_relaxed);
+        if (job.overflow) st.overflows.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (job.overflow) return mode == 2 ? 0 : -1;
+    if (mode == 1) score16_note(q.key, local, static_cast<double>(job.score));
+    score = job.score;
+    return 1;
+}
 }   // namespace
 
 void register_level_common(SimdLevel l, int row_block, score8_fn score_i8) {
@@ -199,6 +274,11 @@ void register_level_common(SimdLevel l, int row_block, score8_fn score_i8) {
     k.score8_own = &score8_own_impl;
     k.level     = static_cast<int>(l);
     k.row_block = row_block;
+}
+void register_level_score16(SimdLevel l, score16_fn score_i16p) {
+    LevelKernels& k = level_table()[(int)l];
+    k.score_i16p  = score_i16p;
+    k.score16_try = &score16_try_impl;
 }
 void register_level_inter8(SimdLevel l, void (*inter_score_i8)(InterJobT<int8_t>&), int inter_w8) {
     LevelKernels& k = level_table()[(int)l];

@@ -308,6 +308,31 @@ struct Score8Req {
 using score8_try_fn = int (*)(const Score8Req&, int& score);
 using score8_own_fn = bool (*)(const Score8Req&);
 
+// ── Score only at int16 with a proof (score16_kernel_impl.inl) ────────────────
+// The int8 tier's kernel and proof at int16 lanes, for the int32 / int64 problems that
+// int16's a-priori bound refuses (Aligner::score_i16p_; "The int16 proving tier" in
+// AGENTS.md).  Gap parameters >= 0, go + ge <= 32767 per side, every substitution within
+// [-32767, 32767]; Global / Glocal `gain` = an upper bound on what a path's diagonals
+// gain, <= 32766.  `overflow` set = the result may have saturated: re-run wider.
+struct Score16Job {
+    const unsigned char* a; int m;
+    const unsigned char* b; int n;
+    const int16_t* blk; int nalpha;
+    int16_t go_a, ge_a, go_b, ge_b;
+    int local;                              // 0 = Global, 1 = Local, 2 = Glocal
+    int linear;                             // 1: linear gaps (go_a = go_b = 0)
+    int gain;                               // Global / Glocal: the gain bound G
+    std::vector<int16_t>* scratch;
+    int score;                              // out
+    int overflow;                           // out: 1 = re-run wider
+};
+using score16_fn = void (*)(Score16Job&);
+// Its out-of-line entry (simd_levels.cpp; the request is the int8 tier's, mode =
+// score_int16p_mode): 1 = the proven score in `score`; 0 = not run (off, not eligible,
+// or gate 2's overflow); -1 = gate 1, held off by the predictor or overflowed -- the
+// caller hands the wide kernel's score to score16_note().
+using score16_try_fn = int (*)(const Score8Req&, int& score);
+
 // ── Grid forward pass (TracebackMode::Grid) ──────────────────────────────────
 //
 // The score kernel's D/X recurrence over the rectangle rows r0..r1 x columns c0..c1
@@ -717,7 +742,7 @@ enum class Gate : int {
     InterMinFill, SoftCkptRows, SoftCkptMinBytes, SoftDoubleFtz, ScoreInt8, InterScoreSmallCells, InterScoreInt8, ScoreInt8MinSegs, InterProfileBytes, InterGroupTiles, Count_,
     // Switches kept out of GateTable (their own override, soft_guide_defer_gate()): growing
     // the table moved its epoch and changed every gate reader's code in the engine units.
-    SoftGuideDefer = Count_, CountAll_
+    SoftGuideDefer = Count_, ScoreInt16, CountAll_
 };
 inline constexpr const char* kGateNames[] = {
     "inter_group_bytes", "inter_soft_bytes", "inter_score_gather_cells",
@@ -727,7 +752,7 @@ inline constexpr const char* kGateNames[] = {
     "inter_min_fill", "soft_ckpt_rows", "soft_ckpt_min_bytes",
     "soft_double_ftz", "score_int8", "inter_score_small_cells",
     "inter_score_int8", "score_int8_min_segs", "inter_profile_bytes", "inter_group_tiles",
-    "soft_guide_defer"};
+    "soft_guide_defer", "score_int16"};
 static_assert(sizeof(kGateNames) / sizeof(kGateNames[0]) == static_cast<size_t>(Gate::CountAll_));
 inline constexpr int64_t kGateUnset = -1;
 inline constexpr int64_t kGateOff = INT64_MAX;
@@ -857,6 +882,61 @@ inline constexpr int score8_key(int tbytes, bool linear, int align_mode) noexcep
 }
 struct Score8Pred { float last[18]; };
 inline Score8Pred& score8_pred() noexcept { static thread_local Score8Pred p{}; return p; }
+// The int16 proving tier (Aligner::score_i16p_, score16_kernel_impl.inl): score_int16 /
+// NWGRAD_INT16P.  0: never; 1: the int32 / int64 score-only problems int16's a-priori
+// bound refuses whose rows reach score_int16p_min_segs() int16 segments, held off by the
+// predictor after a problem that failed its proof; 2: every eligible problem, any row
+// length, no predictor, and BEFORE the a-priori narrowing (the tests: every length runs
+// the kernel).  Exact at every value (a run that may have saturated is re-run wider), so
+// it moves speed only.  NWGRAD_INT_NARROW=0 turns it off with the other narrowing.  Its
+// own override (not a GateTable slot: see Gate::SoftGuideDefer).
+// The default (neither set): 1 at SSE2 / SSE4 / AVX2, where it was timed (AGENTS.md);
+// 0 at AVX-512 and on AArch64, untimed (the int8 tier lost on the M1).
+inline std::atomic<int64_t>& score_int16p_gate() noexcept {
+    static std::atomic<int64_t> v{kGateUnset};
+    return v;
+}
+inline int score_int16p_default(int level) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    (void)level; return 0;
+#else
+    return level == static_cast<int>(SimdLevel::Avx512) ? 0 : 1;
+#endif
+}
+inline int score_int16p_mode(int level) noexcept {
+    const int64_t o = score_int16p_gate().load(std::memory_order_relaxed);
+    if (o >= 0) return o >= 2 ? 2 : static_cast<int>(o);
+    static const int64_t v = env_nonneg_int("NWGRAD_INT16P");
+    if (v >= 0) return v >= 2 ? 2 : static_cast<int>(v);
+    return score_int16p_default(level);
+}
+// Its minimum row, in int16 segments (ceil(n / lanes)), gate 1 only: lazy-F's carries
+// across the lane boundaries cost a short row more than the doubled width returns.
+inline constexpr int kScoreInt16pMinSegs = 32;
+// The int16 kernels' lane count at a level (native_simd<int16_t>).
+inline int score_int16_lanes(int level) noexcept {
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
+    return level == static_cast<int>(SimdLevel::Avx512) ? 32 : level == static_cast<int>(SimdLevel::Avx2) ? 16 : 8;
+#else
+    (void)level; return 8;
+#endif
+}
+// Its counters (tests), as Score8Stats.
+inline Score8Stats& score16_stats() noexcept { static Score8Stats s; return s; }
+// Its predictor (score16_try), per thread and problem type (score8_key).  The proof can
+// only fail on what the data decide -- Local: the score reaches 32767; Global / Glocal:
+// the score falls to G - 32768 or below -- and the wide kernel's score says exactly
+// whether it would have: so each problem leaves its RATE (Local: score / G; Global: (G -
+// score) / (m + n)), and the next problem of the type runs the tier only when that rate,
+// at its own G and lengths, stays within the int16 range.  `g` / `len` hold the pending
+// problem's until the caller notes the wide score (score16_note).
+struct Score16Pred { float rate[18]; float g, len; };
+inline Score16Pred& score16_pred() noexcept { static thread_local Score16Pred p{}; return p; }
+inline void score16_note(int key, bool local, double wide) noexcept {
+    Score16Pred& p = score16_pred();
+    if (local) p.rate[key] = p.g > 0 ? static_cast<float>(wide / p.g) : 0.0f;
+    else       p.rate[key] = p.len > 0 ? static_cast<float>((p.g - wide) / p.len) : 0.0f;
+}
 // soft_guide "eager"'s guide Viterbi: soft_guide_defer / NWGRAD_SOFT_GUIDE_DEFER.
 // 1 (DEFAULT, 2026-11-13): adaptive -- defer it to first use, under the params the soft
 // call scored (BatchEngine::soft_pend_), unless the guides were read after each of the
@@ -1352,6 +1432,8 @@ struct LevelKernels {
     int           inter_w8 = 0;
     score8_try_fn score8_try = nullptr;         // its gates and run (simd_levels.cpp), set with score_i8
     score8_own_fn score8_own = nullptr;         // BatchEngine::int8_own_'s test (simd_levels.cpp)
+    score16_fn     score_i16p = nullptr;        // score only in proving int16 lanes (score16_kernel_impl.inl)
+    score16_try_fn score16_try = nullptr;       // its gates and run (simd_levels.cpp), set with score_i16p
     inter_soft_fn inter_soft = nullptr;         // inter-pair soft pass, double (W = d.inter_w)
     soft_pair_fn  soft_pair_linear = nullptr;   // per-pair scaled forward-backward ↓
     soft_pair_fn  soft_pair_affine = nullptr;
@@ -1460,6 +1542,9 @@ void register_level_profile(SimdLevel l, typename TypedKernels<T>::profile_fn pr
 
 NWGRAD_BASELINE_ONLY
 void register_level_common(SimdLevel l, int row_block, score8_fn score_i8);
+// The int16 proving score kernel (score16_kernel_impl.inl), from the level's typed unit.
+NWGRAD_BASELINE_ONLY
+void register_level_score16(SimdLevel l, score16_fn score_i16p);
 // The inter-pair int8 score kernel, from the level's inter TU.
 NWGRAD_BASELINE_ONLY
 void register_level_inter8(SimdLevel l, void (*inter_score_i8)(InterJobT<int8_t>&), int inter_w8);

@@ -1761,11 +1761,13 @@ NB_MODULE(nwgrad_ext, m) {
     });
     m.def("_gate_get", [gate_of](const std::string& name) {
               const Gate g = gate_of(name);
-              return g == Gate::SoftGuideDefer ? soft_guide_defer_gate().load() : gate_override(g);
+              return g == Gate::SoftGuideDefer ? soft_guide_defer_gate().load()
+                   : g == Gate::ScoreInt16 ? score_int16p_gate().load() : gate_override(g);
           }, nb::arg("name"));
     m.def("_gate_set", [gate_of](const std::string& name, int64_t v) {
               const Gate g = gate_of(name);
               if (g == Gate::SoftGuideDefer) soft_guide_defer_gate().store(v < 0 ? kGateUnset : v);
+              else if (g == Gate::ScoreInt16) score_int16p_gate().store(v < 0 ? kGateUnset : v);
               else set_gate_override(g, v);
           }, nb::arg("name"), nb::arg("value"));
     m.def("_gate_off_value", []() { return kGateOff; });
@@ -1773,6 +1775,14 @@ NB_MODULE(nwgrad_ext, m) {
     // reset=True zeroes them; count=True/False switches counting (off by default).
     m.def("_score8_stats", [](bool reset, nb::handle count) {
               Score8Stats& st = score8_stats();
+              const auto r = std::make_pair(st.runs.load(), st.overflows.load());
+              if (reset) { st.runs.store(0); st.overflows.store(0); }
+              if (!count.is_none()) st.on.store(nb::cast<bool>(count));
+              return r;
+          }, nb::arg("reset") = false, nb::arg("count").none() = nb::none());
+    // The int16 proving tier's counters (tests), as _score8_stats.
+    m.def("_score16_stats", [](bool reset, nb::handle count) {
+              Score8Stats& st = score16_stats();
               const auto r = std::make_pair(st.runs.load(), st.overflows.load());
               if (reset) { st.runs.store(0); st.overflows.store(0); }
               if (!count.is_none()) st.on.store(nb::cast<bool>(count));
@@ -1805,7 +1815,8 @@ NB_MODULE(nwgrad_ext, m) {
             {"score_int8_min_segs", int64_t(score_int8_min_segs(score_int8_lanes(be < 0 ? 0 : be), false, 4))},
             {"inter_profile_bytes", int64_t(0)},   // no cap (kInterProfileMaxBytes)
             {"inter_group_tiles", int64_t(0)},   // (auto: _tuning.defaults() says so)
-            {"soft_guide_defer", int64_t(1)}};
+            {"soft_guide_defer", int64_t(1)},
+            {"score_int16", int64_t(score_int16p_default(be < 0 ? 0 : be))}};
     });
 
     m.def(
