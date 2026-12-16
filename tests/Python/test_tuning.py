@@ -123,7 +123,10 @@ def test_kept_paths_keep_the_byte_budget():
     A, B = _pairs(64, 400, 401, seed=3)
     b = nwgrad.SeqPairBatch(A, B, _params(), n_threads=2, grad_mode="none")
     assert b._inter_plan()[:2] == [0, len(A)]
-    elig, other, _ = b._inter_plan(score_only=True)
+    # (score only: no byte budget -- with the score kernel's own cell cap lifted, whose
+    # groups past it are own-fill pairs in the plan, every pair shares)
+    with _tuning.override(inter_score_gather_cells=None):
+        elig, other, _ = b._inter_plan(score_only=True)
     assert elig > 0 and elig + other == len(A)
     ref = nwgrad.SeqPairBatch(A, B, _params(), n_threads=2, grad_mode="none")
     ref.fill = "striped"
