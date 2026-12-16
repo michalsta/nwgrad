@@ -999,6 +999,7 @@ struct GateTypeCaps {
     uint32_t linear_small;                 // hard linear shared fill, alphabets <= 8: cells
     uint32_t score_affine_g, score_linear_g;   // as score_affine / score_linear, Global mode
     uint32_t score_affine_1, score_affine_g1;  // score_affine / score_affine_g when n_threads == 1
+    uint32_t score_small_global_lin = 0;       // score_small_global for LINEAR gaps (0: the same cap)
 };
 // A float32 batch's soft pass runs in float32 from these cells (M+1)(n+1) on; below, in
 // double (0 = always float32).  bench_soft_f32 on nighthaven, solace and the M1, 1 thread
@@ -1034,14 +1035,14 @@ inline constexpr uint32_t kGateNoCap = 0xFFFFFFFFu;
 //                                          score_aff  score_lin  lin_gather  group_kb  group_kb_1   small_loc  small_glob   lin_small  score_aff_g score_lin_g  score_aff_1 score_aff_g1
 inline constexpr GateLevelCaps kGateCapsSse    { {       6600,     1700,      20000,     3072,      12288,       1900,    1000000, kGateNoCap,       6600,       3800,       6600,       6600 },   // float32
                                                  {          0,        0,       8000,     3072,      12288,          0,       1200, kGateNoCap,          0,          0,       1700,       1700 },   // double
-                                                 {          0,     1700,       4000,     1024,       1024,       1900,       1900, kGateNoCap,          0,       1700,          0,          0 },   // int16
+                                                 {          0,     1700,       4000,     1024,       3072,       1900,       1900, kGateNoCap,          0,       1700,          0,          0 },   // int16 (group_kb_1: kGateCapsAvx2's note)
                                                  {          0,     3800, kGateNoCap,     3072,      12288,       1200,        800, kGateNoCap,          0,       1700,       1700,       1700 },   // int32 (its own linear fill is slow at W=4: shared to L400)
                                                  {          0,     1700,          0,     3072,      12288,          0,          0,          0,          0,       1700,       3800,       3800 },   // int64
                                                  3072, 8192, 33000,
                                                  { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0, 200000 };
 inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20000,     3072,      12288,       4700, kGateNoCap, kGateNoCap,      31000,      10300,      31000,      31000 },
                                                  {       6600,     1700,      20000,     3072,      12288,       1900, kGateNoCap, kGateNoCap,       6600,       6600,       6600,       6600 },
-                                                 {       1700,     1700,       4000,     1024,        450,       4700,       4700, kGateNoCap,       1700,       1700,       1700,       1700 },   // int16: main's small caps (see kGateCapsSse4)
+                                                 {       1700,     1700,       4000,     2048,       1536,      41000,     400000, kGateNoCap,       1700,       1700,       1700,       1700,    1600000 },   // int16 (2026-12-16, below)
                                                  {       1700,     3800,       4000,     2560,       2048,       1900,       1900, kGateNoCap,       1700,       3800,       1700,       1700 },
                                                  {       3800,     1700,       2500,     3072,      12288,       2800,       1900, kGateNoCap,       3800,       1700,       3800,       3800 },
                                                  3072, 8192, 20000,
@@ -1055,11 +1056,33 @@ inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33
                                                  { 7000, 10000, 1000, 7000 }, { 5000, 5000, 0, 0 }, 16384, 40000000 };
 inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8000,     5120,      12288,       2800,     250000, kGateNoCap,      14700,      10300,      10300,      14700 },
                                                  {          0,        0,       3000,     3072,      12288,        800,       1900, kGateNoCap,          0,          0,          0,          0 },
-                                                 {       1700,     1700,       8000,     3072,       1400,       4700,       4700, kGateNoCap,       1700,       1700,       1700,       1700 },
+                                                 {       1700,     1700,       8000,     3072,       3072,      17000,     100000, kGateNoCap,       1700,       1700,       1700,       1700,      17000 },   // int16 (2026-12-16, below)
                                                  {       1700,     1700,       8000,     4608,       6144,       4700,       4700, kGateNoCap,       1700,       1700,       1700,       1700 },
                                                  {      14700,        0,          0,     4608,      12288,       2800, kGateNoCap,          0,      63100,          0,      14700,      63100 },
                                                  3072, 8192, 20000,
                                                  { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0, 250000 };
+// int16 on AVX2, and int16's one-thread budget at SSE, re-measured 2026-12-16 on the 0.8.0
+// kernels (nighthaven, 1 / 6 threads; wloczykij sse4; AGENTS.md "The gates after 0.8.0"):
+//   score_small_* (DNA, score only, pair-sized L x L of +-10 % lengths, mixed and 22 x L
+//     batches; own / shared time): Local shared wins to L160 (0.83-0.93), ties at L200,
+//     loses past (L300 1.07-1.18; 22 x 700 still 0.77) -> 41000; Global affine wins to L500
+//     (0.82-0.87), ties at L700 -> 400000; Global linear wins to L1000 (0.82-0.89) -> 1.6 M
+//     (score_small_global_lin).  The 4700 before stopped at 22 x 200 -- the widest pair of
+//     the sweep that set it -- and cost L100 2.1-4.4x, L300 Global 1.4-1.5x.  The mixed
+//     batch that lost under the first raise (miRNA + DNA L300-500, Local 1.15-1.24) is the
+//     Local cap's business: with 41000 it runs as before (mix shape, default / best 0.94-1.0).
+//   group_kb / group_kb_1 (hard and path fills; protein and DNA of +-10 % lengths, shared /
+//     own speed with the own fill now the Scores one, Aligner::auto_scores_): 6 threads the
+//     shared fill wins to L130 (1.2-2.0x the old own fill, 0.9-1.3x the new) and collapses
+//     from L200 (0.45, 0.1 at L300) -> 2048; 1 thread it wins at L80-L100 (Local to L160)
+//     -> 1536 (the +-10 % L100 groups whole).  SSE one thread (wloczykij sse4, and nighthaven
+//     forced to sse4 against the old own fill 0.54-0.62 to L300): to L200-L250 -> 3072.
+// NEON (spot, M1, Fedora Asahi, 1 and 8 threads, the same sweeps on 0.8.0): the shared score
+//   kernel wins at L100 in every mode (0.55-0.92), at L160 only affine (0.80-0.93; linear
+//   loses 1.09-1.30), Global affine to L300-L500 (0.90-0.96) -> Local 17000, Global affine
+//   100000, Global linear 17000 (4700 cost L100 1.2-1.7x).  One thread the shared hard fill
+//   wins to L200 (1.8-1.9x the old own fill, 1.3x the Scores one) and at L300 loses to the
+//   Scores fill -> group_kb_1 3072 (1400).
 // The small-alphabet score caps of int16 per level (score_small_local / _global), measured
 // with the inter-pair int8 tier in (proto/int8-inter; the int8 groups of int16 AND int32
 // batches take int16's caps), DNA related pairs, cap lifted / default:
@@ -1167,6 +1190,7 @@ inline bool inter_score_ok(size_t nalpha, int M, int n, bool affine, bool local,
                                : (single ? c.score_affine_g1 : c.score_affine_g);
     const uint32_t small = local ? c.score_small_local
                          : (std::is_same_v<T, float> && !affine) ? gate_caps(level).f32_small_global_lin
+                         : (!affine && c.score_small_global_lin)  ? c.score_small_global_lin
                                                                  : c.score_small_global;
     // Up to 8 letters its own override (inter_score_small_cells): without one, a sweep
     // that set the gather cap off still sent DNA pairs past ~L43 to their own fill.
