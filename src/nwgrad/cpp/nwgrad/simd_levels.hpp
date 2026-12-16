@@ -308,6 +308,44 @@ struct Score8Req {
 using score8_try_fn = int (*)(const Score8Req&, int& score);
 using score8_own_fn = bool (*)(const Score8Req&);
 
+// ── The adaptive band (band_kernel_impl.inl; band_try in simd_levels.cpp) ─────────
+// Global, Full: the recurrence on the diagonals j - i in [lo, hi] only, filled along
+// anti-diagonals.  `ar` is A's codes REVERSED (ar[x] = a[m - 1 - x]); `ar` and `b` must be
+// readable for a vector past their ends.  sub 1: a match / mismatch matrix (s_match on
+// equal codes, s_mis otherwise); 0: looked up in blk.  codes null: score only; else
+// Pointers' direction bytes, row t = i + j at codes + t * cstride, slot
+// (j - i - lo - ((t - lo) & 1)) / 2 (affine M | X << 2 | Y << 4; linear 0 / 1 / 2).
+template <class T>
+struct BandJob {
+    const unsigned char* ar; int m;
+    const unsigned char* b; int n;
+    const T* blk; int nalpha;
+    T go_a, ge_a, go_b, ge_b;
+    int linear;                             // 1: linear gaps (go_a = go_b = 0)
+    int lo, hi;                             // the band's diagonals
+    int sub;                                // 1: match / mismatch, 0: blk
+    T s_match, s_mis;
+    std::vector<T>* scratch;
+    unsigned char* codes; std::size_t cstride;
+    T score;                                // out
+    int end_state;                          // out (codes, affine): the state at (m, n), 0 M / 1 X / 2 Y
+};
+template <class T> using band_fn_t = void (*)(BandJob<T>&);
+// The tier's out-of-line entry (simd_levels.cpp), as Score8Req: the problem as the
+// Aligner holds it.  Returns 1 with the exact score (and, when `hops` is set, the
+// Pointers-class path start to end: 0 diagonal, 1 a gap in B, 2 a gap in A); 0: not run or
+// declined (nothing changed but the predictor).
+struct BandReq {
+    const unsigned char* a; int m;
+    const unsigned char* b; int n;
+    const void* blk; int tkind;             // the block's type: 0 double, 1 float, 2 int16, 3 int32, 4 int64
+    int nalpha;
+    double go_a, ge_a, go_b, ge_b;
+    int linear, backend, mode;              // mode: band_mode()
+    std::vector<unsigned char>* hops = nullptr;
+};
+using band_try_fn = int (*)(BandReq&, double& score);
+
 // ── Grid forward pass (TracebackMode::Grid) ──────────────────────────────────
 //
 // The score kernel's D/X recurrence over the rectangle rows r0..r1 x columns c0..c1
@@ -717,7 +755,7 @@ enum class Gate : int {
     InterMinFill, SoftCkptRows, SoftCkptMinBytes, SoftDoubleFtz, ScoreInt8, InterScoreSmallCells, InterScoreInt8, ScoreInt8MinSegs, InterProfileBytes, InterGroupTiles, Count_,
     // Switches kept out of GateTable (their own override, soft_guide_defer_gate()): growing
     // the table moved its epoch and changed every gate reader's code in the engine units.
-    SoftGuideDefer = Count_, CountAll_
+    SoftGuideDefer = Count_, BandGlobal, BandMinLen, BandMaxPct, CountAll_
 };
 inline constexpr const char* kGateNames[] = {
     "inter_group_bytes", "inter_soft_bytes", "inter_score_gather_cells",
@@ -727,7 +765,7 @@ inline constexpr const char* kGateNames[] = {
     "inter_min_fill", "soft_ckpt_rows", "soft_ckpt_min_bytes",
     "soft_double_ftz", "score_int8", "inter_score_small_cells",
     "inter_score_int8", "score_int8_min_segs", "inter_profile_bytes", "inter_group_tiles",
-    "soft_guide_defer"};
+    "soft_guide_defer", "band_global", "band_min_len", "band_max_pct"};
 static_assert(sizeof(kGateNames) / sizeof(kGateNames[0]) == static_cast<size_t>(Gate::CountAll_));
 inline constexpr int64_t kGateUnset = -1;
 inline constexpr int64_t kGateOff = INT64_MAX;
@@ -876,6 +914,49 @@ inline int soft_guide_defer() noexcept {
     static const int64_t v = env_nonneg_int("NWGRAD_SOFT_GUIDE_DEFER");
     return v < 0 ? 1 : (v >= 2 ? 2 : static_cast<int>(v));   // unset (-1): the default, adaptive
 }
+// The adaptive band (Aligner::band_score_ / band_viterbi_, band_try in simd_levels.cpp):
+// Global problems with non-negative gap parameters run on a diagonal band whose width is
+// then PROVED sufficient, or fall back to the full fill.  Exact at every setting, so
+// these move speed only.  Kept out of GateTable, as soft_guide_defer.
+//   band_global / NWGRAD_BAND: 0 never; 1 the default policy (long enough pairs, a
+//     predictor that holds the tier off after pairs it declined); 2 every Global problem
+//     the kernel can run, at any length, however wide the band comes out (the tests).
+//   band_min_len: min(m, n) from which mode 1 tries the band.
+//   band_max_pct: mode 1 declines when the band's cells would exceed this percentage of
+//     the table's.
+inline std::atomic<int64_t>* band_gates() noexcept {
+    static std::atomic<int64_t> v[3] = {{kGateUnset}, {kGateUnset}, {kGateUnset}};
+    return v;
+}
+#if defined(__aarch64__) || defined(_M_ARM64)
+inline constexpr int kBandModeDefault = 0;      // untimed on AArch64
+#else
+inline constexpr int kBandModeDefault = 1;
+#endif
+inline constexpr int kBandMinLenDefault = 400;
+inline constexpr int kBandMaxPctDefault = 50;
+inline int band_mode() noexcept {
+    const int64_t o = band_gates()[0].load(std::memory_order_relaxed);
+    if (o >= 0) return o >= 2 ? 2 : static_cast<int>(o);
+    static const int64_t v = env_nonneg_int("NWGRAD_BAND");
+    if (v >= 0) return v >= 2 ? 2 : static_cast<int>(v);
+    return kBandModeDefault;
+}
+inline int band_min_len() noexcept {
+    const int64_t o = band_gates()[1].load(std::memory_order_relaxed);
+    return o < 0 ? kBandMinLenDefault : (o > (1 << 30) ? (1 << 30) : static_cast<int>(o));
+}
+inline int band_max_pct() noexcept {
+    const int64_t o = band_gates()[2].load(std::memory_order_relaxed);
+    return o < 0 ? kBandMaxPctDefault : (o > 100 ? 100 : static_cast<int>(o));
+}
+// Counters of the tier (problems tried, proved, declined; band fills run and their cells),
+// for the tests and the sweeps; counted only while switched on.
+struct BandStats {
+    std::atomic<bool> on{false};
+    std::atomic<long long> tries{0}, proved{0}, declined{0}, fills{0}, band_cells{0}, full_cells{0}, last_w{0};
+};
+inline BandStats& band_stats() noexcept { static BandStats s; return s; }
 // The per-lane profile's byte cap (kInterProfileMaxBytes, InterJobT::prof_max) with its
 // override: kGateOff (None) = no cap, 0 = always the gather.
 inline int64_t inter_profile_max() noexcept {
@@ -1390,6 +1471,21 @@ struct LevelKernels {
     template <class T> SgTypedKernels<T>& sg_of() {
         return const_cast<SgTypedKernels<T>&>(static_cast<const LevelKernels*>(this)->sg_of<T>());
     }
+    // The adaptive band's kernels (band_kernel_impl.inl, the level's band unit) and the
+    // tier's entry (simd_levels.cpp).  After everything else, as the sg slots.
+    band_fn_t<double>  band_d = nullptr;
+    band_fn_t<float>   band_f = nullptr;
+    band_fn_t<int16_t> band_i16 = nullptr;
+    band_fn_t<int32_t> band_i32 = nullptr;
+    band_fn_t<int64_t> band_i64 = nullptr;
+    band_try_fn        band_try = nullptr;
+    template <class T> band_fn_t<T> band_of() const noexcept {
+        if constexpr (std::is_same_v<T, double>)        return band_d;
+        else if constexpr (std::is_same_v<T, float>)    return band_f;
+        else if constexpr (std::is_same_v<T, int16_t>)  return band_i16;
+        else if constexpr (std::is_same_v<T, int32_t>)  return band_i32;
+        else { static_assert(std::is_same_v<T, int64_t>, "unsupported scalar type"); return band_i64; }
+    }
 };
 
 // One slot per possible level; index by (int)SimdLevel.  Populated by the level TUs'
@@ -1458,6 +1554,10 @@ template <class T>
 NWGRAD_BASELINE_ONLY
 void register_level_profile(SimdLevel l, typename TypedKernels<T>::profile_fn profile_build);
 
+// The adaptive band's kernels, from the level's band TU (level_<name>_band.cpp).
+NWGRAD_BASELINE_ONLY
+void register_level_band(SimdLevel l, band_fn_t<double> d, band_fn_t<float> f, band_fn_t<int16_t> i16,
+                         band_fn_t<int32_t> i32, band_fn_t<int64_t> i64);
 NWGRAD_BASELINE_ONLY
 void register_level_common(SimdLevel l, int row_block, score8_fn score_i8);
 // The inter-pair int8 score kernel, from the level's inter TU.
