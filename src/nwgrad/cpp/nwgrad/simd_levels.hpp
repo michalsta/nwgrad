@@ -1024,11 +1024,13 @@ inline std::atomic<int64_t>* band_gates() noexcept {
     static std::atomic<int64_t> v[3] = {{kGateUnset}, {kGateUnset}, {kGateUnset}};
     return v;
 }
-#if defined(__aarch64__) || defined(_M_ARM64)
-inline constexpr int kBandModeDefault = 0;      // untimed on AArch64
-#else
+// 1 at every level.  AArch64: spot (M1, macOS, Homebrew gcc 16, 2026-12-17), every Global
+// fleet cell, band 0 against 1, one thread: DNA L10000 5.5-9.6x (int64 linear score 26x),
+// L1000 1.8-3.8x, floating types 1.9-4.3x, protein and the cells under band_min_len 1.00;
+// 8 threads (a game running beside it): DNA L1000 1.85-3.7x, protein 0.92-1.01 over
+// repeats (the probing worker; to be re-read on a quiet machine).  fuzz_band 500 batches
+// at neon, 0 differences.
 inline constexpr int kBandModeDefault = 1;
-#endif
 inline constexpr int kBandMinLenDefault = 300;
 inline constexpr int kBandMaxPctDefault = 50;
 // ... and, when the scores are looked up one by one (many letters, a general matrix:

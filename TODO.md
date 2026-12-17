@@ -467,11 +467,13 @@ Open before it can go in:
 
 ## The adaptive band: what is left (branch `proto/adaptive-band`, 2026-12-17; AGENTS "The adaptive band")
 
-- **Untimed levels.** AVX-512 (solace was off) and NEON for the final kernel (spot went
-  down after one run of the first, int32-lane form: linear L10000 1.9x, affine 3.0x,
-  affine L1000 0.79): `kBandModeDefault` is 0 on AArch64 until it is timed there; on x86
-  the AVX2 numbers decide for AVX-512 too (wloczykij, Piledriver sse4, agrees with
-  nighthaven on every cell timed).  cudak ran it for correctness only.
+- **Levels timed after the branch (the merge, 2026-12-17).** AVX-512 (solace): fuzz_band
+  2000 batches at sse2..avx512, 0 differences; the fleet's lost cells and all 790 cells in
+  `rebench1215/solace-*abd.jsonl`.  NEON (spot under macOS, Homebrew gcc 16): band 0
+  against 1 on every Global fleet cell, DNA 1.8-9.6x at one thread, protein 1.00; on by
+  default since (`kBandModeDefault`).  Left: the 8-thread protein cells read 0.92-1.01
+  with a game running beside them -- re-read on a quiet spot, and under Fedora (the
+  wheel's gcc 14).
 - **Batches route float32 score-only pairs to the inter-pair score kernel first** (no cap
   for float32 on AVX2), so Global L500-L1000 affine float32 pairs never reach the tier,
   where L3000 gained 4.6-18x.  The planner would have to hold band candidates out of the
