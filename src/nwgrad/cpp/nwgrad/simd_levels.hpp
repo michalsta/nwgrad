@@ -957,7 +957,8 @@ inline constexpr int kBandAffineIntLong = 1000;
 // workers those tables leave the shared cache and the fill becomes bandwidth-bound
 // (nighthaven, 6 threads, DNA L10000 float32 path, band / full: linear 1.14, affine 1.18,
 // at 14 and 30 MB a worker; 1 thread 0.42 / 0.62).  Declined past this many bytes over
-// all workers.  The integer types kept winning there (int16 lanes: affine 0.70).
+// all workers (four times it for a lone worker: 30 MB at 1 thread is the 0.62 above).
+// The integer types kept winning there (int16 lanes: affine 0.70).
 inline constexpr std::size_t kBandFloatCodeBytes = std::size_t(32) << 20;
 inline int band_mode() noexcept {
     const int64_t o = band_gates()[0].load(std::memory_order_relaxed);

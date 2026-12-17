@@ -283,9 +283,13 @@ namespace {
 // The predictor: per problem type (scalar type, gap model), process-wide -- a batch call's
 // workers are fresh threads, so per-thread state forgot every call's lesson (nighthaven,
 // protein L1000 Global, 6 threads: every call re-probed, 0.96 of the tier-off speed).
-// After a decline the next 1, 3, 7, 15, 31 problems of the type skip the tier; a proof
-// clears it.  The counters race benignly: they only decide whether a problem tries.
-struct BandPred { std::atomic<unsigned char> fails[10]; std::atomic<unsigned char> skip[10]; };
+// After a decline the next 1, 3, 7, ... 255 problems of the type skip the tier; a proof
+// clears it.  While the last verdict is a decline only ONE worker at a time may try
+// (`busy`): with the skip run out, every worker saw 0 at once and all of them probed
+// (nighthaven, protein L1000 Global score, a probe there costing half a pair: tries 3.5 %
+// of the pairs at 1 thread, 12 % at 6; 0.974 and 0.93 of the tier-off speed).  The
+// counters race benignly: they only decide whether a problem tries.
+struct BandPred { std::atomic<unsigned char> fails[10], skip[10], busy[10]; };
 inline BandPred& band_pred() noexcept { static BandPred p{}; return p; }
 
 template <class T> constexpr int band_tkind() {
@@ -313,9 +317,17 @@ int band_run(BandReq& q, double& score) {
     const T tgoa = static_cast<T>(goa), tgob = static_cast<T>(gob), tgea = static_cast<T>(gea), tgeb = static_cast<T>(geb);
     const int key = band_tkind<T>() * 2 + (q.linear ? 1 : 0);
     BandPred& pr = band_pred();
+    struct Busy {   // the one try allowed while the type's last verdict is a decline
+        std::atomic<unsigned char>* b = nullptr;
+        ~Busy() { if (b) b->store(0, std::memory_order_relaxed); }
+    } busy;
     if (mode == 1) {
         const unsigned char sk = pr.skip[key].load(std::memory_order_relaxed);
         if (sk > 0) { pr.skip[key].store(static_cast<unsigned char>(sk - 1), std::memory_order_relaxed); return 0; }
+        if (pr.fails[key].load(std::memory_order_relaxed) > 0) {
+            if (pr.busy[key].exchange(1, std::memory_order_relaxed)) return 0;
+            busy.b = &pr.busy[key];
+        }
     }
     const int D = n - m;
     const double full_cells = static_cast<double>(m) * n;
@@ -334,9 +346,9 @@ int band_run(BandReq& q, double& score) {
     auto decline = [&]() {
         if (mode == 1) {
             unsigned char f = pr.fails[key].load(std::memory_order_relaxed);
-            if (f < 5) ++f;
+            if (f < 8) ++f;
             pr.fails[key].store(f, std::memory_order_relaxed);
-            pr.skip[key].store(static_cast<unsigned char>((1u << f) - 1), std::memory_order_relaxed);   // 1, 3, ... 31
+            pr.skip[key].store(static_cast<unsigned char>((1u << f) - 1), std::memory_order_relaxed);   // 1, 3, ... 255
         }
         if (counting) st.declined.fetch_add(1, std::memory_order_relaxed);
         return 0;
@@ -345,7 +357,7 @@ int band_run(BandReq& q, double& score) {
         st.tries.fetch_add(1, std::memory_order_relaxed);
         st.full_cells.fetch_add(static_cast<long long>(full_cells), std::memory_order_relaxed);
     }
-    if (frac(w) > 0.5 * max_frac) return decline();
+
 
     static thread_local BandScratch<T> sc;
     const T* blk = static_cast<const T*>(q.blk);
@@ -447,6 +459,9 @@ int band_run(BandReq& q, double& score) {
     if (subk == 0 && mode != 2) max_frac *= kBandLookupPctOfMax / 100.0;
     if (std::is_integral_v<T> && !q.linear && mn < kBandAffineIntLong && mode != 2)
         max_frac *= kBandAffineIntPctOfMax / 100.0;
+    // The probe must be cheap against what it can save: at most half the budget, a quarter
+    // when its scores are looked up (that band cell runs 3-5x slower).
+    if (frac(w) > (subk == 0 ? 0.25 : 0.5) * max_frac) return decline();
     // One fill of band ww with kernel type K (K = T, or int16_t saturating); the score as a double.
     auto fill_k = [&]<class K>(int ww, bool codes, bool sat) -> double {
         static thread_local std::vector<K> rows, kblk, kprof;
@@ -487,7 +502,7 @@ int band_run(BandReq& q, double& score) {
             job.cstride = wd + kPad;
             const std::size_t need = (static_cast<std::size_t>(m) + n + 1) * job.cstride + kPad;
             if (std::is_floating_point_v<T> && mode != 2 &&
-                need * static_cast<std::size_t>(std::max(1, q.workers)) > kBandFloatCodeBytes) return -1e300;
+                need * static_cast<std::size_t>(std::max(1, q.workers)) > kBandFloatCodeBytes * (q.workers > 1 ? 1 : 4)) return -1e300;
             if (sc.codes.size() < need) sc.codes.resize(need);
             job.codes = sc.codes.data();
         } else {
@@ -582,6 +597,7 @@ void band_pred_reset() noexcept {
     BandPred& p = band_pred();
     for (auto& x : p.fails) x.store(0, std::memory_order_relaxed);
     for (auto& x : p.skip) x.store(0, std::memory_order_relaxed);
+    for (auto& x : p.busy) x.store(0, std::memory_order_relaxed);
 }
 void register_level_band(SimdLevel l, band_fn_t<double> d, band_fn_t<float> f, band_fn_t<int16_t> i16,
                          band_fn_t<int32_t> i32, band_fn_t<int64_t> i64) {
