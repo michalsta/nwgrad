@@ -191,7 +191,16 @@ struct InterScoreGate {
             for (size_t k = g; k < e; ++k) { M = std::max(M, old[k].len_a); n = std::max(n, old[k].len_b); }
             if (!gate.ok(gate.nalpha, static_cast<int>(M), static_cast<int>(n), gate.affine, gate.local,
                          gate.single, gate.level)) {
-                for (size_t k = g; k < e; ++k) gated.push_back(old[k].i);
+                // ... from 2^18 cells a pair.  Shorter pairs stay one group, as before: a task
+                // each for 272 727 miRNA pairs (22 x 50, float64, score only) read 0.62-0.77
+                // of 0.8.0 at 32 threads on wloczykij (probe and harness, 2026-12-17), 1.00 at
+                // 8 threads on one node and on the other hosts.
+                if (M * n >= (size_t(1) << 18)) {
+                    for (size_t k = g; k < e; ++k) gated.push_back(old[k].i);
+                    return;
+                }
+                groups.emplace_back(elig.size(), elig.size() + (e - g));
+                for (size_t k = g; k < e; ++k) elig.push_back(old[k].i);
                 return;
             }
             if (tile > 1) { keep.insert(keep.end(), old.begin() + g, old.begin() + e); return; }
