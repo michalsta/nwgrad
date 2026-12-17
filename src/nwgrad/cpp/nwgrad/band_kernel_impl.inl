@@ -48,6 +48,44 @@
 #  error "band_kernel_impl.inl must be included inside a level namespace by a level TU"
 #endif
 
+// where(a == b, dst) = val and where(a < b, dst) = val.  Under clang at AVX-512 the
+// std::simd mask of a 64-bit lane does not compile (kernels_impl.inl, "AVX-512/clang
+// std::simd mask workaround"): those go through its avx512d_* substitutes.
+template <class V>
+static inline void band_set_eq(V& dst, const V& a, const V& b, const V& val) {
+#if defined(__clang__) && defined(__AVX512F__) && !defined(NWGRAD_STD_SIMD_AVX512_MASK_OK)
+    if constexpr (sizeof(typename V::value_type) == 8) dst = avx512d_blend(avx512d_eq(a, b), dst, val);
+    else stdx::where(a == b, dst) = val;
+#else
+    stdx::where(a == b, dst) = val;
+#endif
+}
+template <class V>
+static inline void band_set_lt(V& dst, const V& a, const V& b, const V& val) {
+#if defined(__clang__) && defined(__AVX512F__) && !defined(NWGRAD_STD_SIMD_AVX512_MASK_OK)
+    if constexpr (sizeof(typename V::value_type) == 8) dst = avx512d_blend(avx512d_gt(b, a), dst, val);
+    else stdx::where(a < b, dst) = val;
+#else
+    stdx::where(a < b, dst) = val;
+#endif
+}
+
+// pick_code_mx (kernels_pointers_impl.inl), with the same substitute.
+template <class V>
+[[gnu::always_inline]] static inline V band_pick(const V& mx, const V& m, const V& x, const V& y,
+                                                 const V& vzero, const V& vone, const V& vtwo) {
+#if defined(__clang__) && defined(__AVX512F__) && !defined(NWGRAD_STD_SIMD_AVX512_MASK_OK)
+    if constexpr (sizeof(typename V::value_type) == 8) {
+        V k = avx512d_blend(avx512d_ge(x, y), vtwo, vone);
+        return avx512d_blend(avx512d_eq(mx, m), k, vzero);
+    } else {
+        return pick_code_mx(mx, m, x, y, vzero, vone, vtwo);
+    }
+#else
+    return pick_code_mx(mx, m, x, y, vzero, vone, vtwo);
+#endif
+}
+
 template <class T, bool Linear, bool Codes, int Sub, bool Sat>
 static void band_antidiag(BandJob<T>& job) {
     using V = stdx::native_simd<T>;
@@ -134,12 +172,12 @@ static void band_antidiag(BandJob<T>& job) {
             V s;
             if constexpr (Sub == 1) {
                 s = vmis;
-                stdx::where(ldc(arow + e) == ldc(brow + e), s) = vmatch;
+                band_set_eq(s, ldc(arow + e), ldc(brow + e), vmatch);
             } else if constexpr (Sub == 2) {
                 const V av = ldc(arow + e);
                 s = ld(prof + (j0 - 1) + e);
                 for (int k = 1; k < nprof; ++k)
-                    stdx::where(av == vcode[k], s) = ld(prof + static_cast<std::size_t>(k) * pstride + (j0 - 1) + e);
+                    band_set_eq(s, av, vcode[k], ld(prof + static_cast<std::size_t>(k) * pstride + (j0 - 1) + e));
             } else {
                 s = ld(sbuf + e);
             }
@@ -151,8 +189,8 @@ static void band_antidiag(BandJob<T>& job) {
                 st(g[0][0] + e, stdx::max(tu, l));
                 if constexpr (Codes) {
                     V c = vzero;
-                    stdx::where(d0 < u, c) = vone;
-                    stdx::where(tu < l, c) = vtwo;
+                    band_set_lt(c, d0, u, vone);
+                    band_set_lt(c, tu, l, vtwo);
                     store_codes<T, W>(c, crow + e);
                 }
             } else if constexpr (!Codes) {
@@ -166,17 +204,17 @@ static void band_antidiag(BandJob<T>& job) {
                 const V dM = ld(g[2][0] + e), dX = ld(g[2][1] + e), dY = ld(g[2][2] + e);
                 const V dmx = stdx::max(stdx::max(dM, dX), dY);
                 const V mv = vadd<Sat>(dmx, s);
-                const V km = pick_code_mx(dmx, dM, dX, dY, vzero, vone, vtwo);
+                const V km = band_pick(dmx, dM, dX, dY, vzero, vone, vtwo);
                 const V ux = vsub<Sat>(vsub<Sat>(ld(g[1][0] + e + voff), vgoB), vgeB);
                 const V vx = vsub<Sat>(ld(g[1][1] + e + voff), vgeB);
                 const V wx = vsub<Sat>(vsub<Sat>(ld(g[1][2] + e + voff), vgoB), vgeB);
                 const V x = stdx::max(stdx::max(ux, vx), wx);
-                const V kx = pick_code_mx(x, ux, vx, wx, vzero, v4, v8);
+                const V kx = band_pick(x, ux, vx, wx, vzero, v4, v8);
                 const V uy = vsub<Sat>(vsub<Sat>(ld(g[1][0] + e + hoff), vgoA), vgeA);
                 const V vy = vsub<Sat>(vsub<Sat>(ld(g[1][1] + e + hoff), vgoA), vgeA);
                 const V wy = vsub<Sat>(ld(g[1][2] + e + hoff), vgeA);
                 const V y = stdx::max(stdx::max(uy, vy), wy);
-                const V ky = pick_code_mx(y, uy, vy, wy, vzero, v16, v32);
+                const V ky = band_pick(y, uy, vy, wy, vzero, v16, v32);
                 st(g[0][0] + e, mv);
                 st(g[0][1] + e, x);
                 st(g[0][2] + e, y);
