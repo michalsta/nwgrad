@@ -1145,7 +1145,7 @@ inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33
                                                  { 7000, 10000, 1000, 7000 }, { 5000, 5000, 0, 0 }, 16384, 40000000 };
 inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8000,     5120,      12288,       2800,     250000, kGateNoCap,      14700,      10300,      10300,      14700 },
                                                  {          0,        0,       3000,     3072,      12288,        800,       1900, kGateNoCap,          0,          0,          0,          0 },
-                                                 {       1700,     1700,       8000,     3072,       1400,       4700,       4700, kGateNoCap,       1700,       1700,       1700,       1700 },
+                                                 {       1700,     1700,       8000,     3072,       3072,      17000,     100000, kGateNoCap,       1700,       1700,       1700,       1700,      17000 },   // int16 (2026-12-17, below)
                                                  {       1700,     1700,       8000,     4608,       6144,       4700,       4700, kGateNoCap,       1700,       1700,       1700,       1700 },
                                                  {      14700,        0,          0,     4608,      12288,       2800, kGateNoCap,          0,      63100,          0,      14700,      63100 },
                                                  3072, 8192, 20000,
@@ -1168,12 +1168,14 @@ inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8
 //     outright (Global 1.24-1.41) where DNA ties (0.93-0.97) -> 1280 (the +-10 % L100 groups
 //     whole, L130 out; 1024 cut them in two); 1 thread the same picture -> 1536.  SSE one thread (wloczykij sse4, and nighthaven
 //     forced to sse4 against the old own fill 0.54-0.62 to L300): to L200-L250 -> 3072.
-// NEON: NOT changed.  The same sweeps ran on spot (M1, Fedora Asahi, 1 and 8 threads) on
-//   0.8.0 with the caps overridden -- the shared score kernel wins at L100 in every mode
-//   (0.55-0.92), at L160 only affine (0.80-0.93; linear loses 1.09-1.30), Global affine to
-//   L300-L500 (0.90-0.96); one thread the shared hard fill wins to L200 -- which reads as
-//   Local 17000, Global affine 100000, Global linear 17000 and group_kb_1 3072, but spot went
-//   down before a build with those values could be timed there.  TODO.md.
+// NEON (spot, M1, Fedora Asahi, 1 and 8 threads, the same sweeps on 0.8.0): the shared score
+//   kernel wins at L100 in every mode (0.55-0.92), at L160 only affine (0.80-0.93; linear
+//   loses 1.09-1.30), Global affine to L300-L500 (0.90-0.96) -> Local 17000, Global affine
+//   100000, Global linear 17000 (4700 cost L100 1.2-1.7x).  One thread the shared hard fill
+//   wins to L200 (1.8-1.9x the old own fill, 1.3x the Scores one) and at L300 loses to the
+//   Scores fill -> group_kb_1 3072 (1400).  The build with these on (gatesad, f4e3859) against
+//   0.8.0 on spot, 2026-12-17, best of 3 alternated: DNA L100 int16 score 1.22-1.72x (1 and
+//   8 threads), protein L300 int16 paths 1.33-1.50x, L100 paths, L1000 and mirna 1.00.
 // The small-alphabet score caps of int16 per level (score_small_local / _global), measured
 // with the inter-pair int8 tier in (proto/int8-inter; the int8 groups of int16 AND int32
 // batches take int16's caps), DNA related pairs, cap lifted / default:

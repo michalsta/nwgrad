@@ -2521,13 +2521,14 @@ private:
 
     // int16 `auto`, affine Full, a pair that does not split and would run the Pointers fill:
     // the Scores fill instead (the striped score tables, read by the same walk -- the same
-    // score, path, ties and gradient: test_auto_scores.py), on AVX2 and SSE4.  The int16 Pointers kernel is the slow one of the two at every length measured
+    // score, path, ties and gradient: test_auto_scores.py), on AVX2, AVX-512, SSE4 and NEON.  The int16 Pointers kernel is the slow one of the two at every length measured
     // (2026-12-16, own fills, path and hard gradient alike, pairs of +-10 % lengths, Scores /
     // Pointers speed): nighthaven AVX2 protein Global 1.3-1.8x at L60-L400 (1 thread: L80
     // 1.39, L130 1.61, L200 1.81, L300 1.55, L400 1.29; 6 threads: L100 1.49, L200 1.77, L400
     // 1.34), Local 1.2-1.6x, DNA 1.3-1.9x; wloczykij sse4 (Piledriver) protein 1.38-1.49 at
     // L160-L400, 1.40 at L100, DNA 1.3-1.45.  (spot, M1 NEON, 1 and 8 threads, traceback=
-    // "scores" against `auto`: 1.26-1.6 -- but no build with this on was timed there: off.)  Six bytes a cell where the codes took one, so
+    // "scores" against `auto`: 1.26-1.6; the build with it on, gatesad, 2026-12-17: protein L300
+    // paths 1.33-1.50x of 0.8.0 at 1 and 8 threads, L100 and the controls 1.00.)  Six bytes a cell where the codes took one, so
     // only up to hb_cutoff rows and 2^18 cells (the range measured ends at L400).  Not for a
     // tracked pair, the row-wise fill, the other semi-global ends (unmeasured), nor the
     // narrowed run of an int32 / int64 pair (narrow_viterbi_ adopts codes, not T-typed
@@ -2545,7 +2546,7 @@ private:
             if (hb_splits(rt, kAutoPointerCells, hb_cutoff_, m_, n_)) return false;
             const int be = (backend_ == kBackendAuto) ? global_default_backend() : backend_;
 #if defined(__aarch64__) || defined(_M_ARM64)
-            (void)be; return false;   // (measured faster on the M1 by override, the build untimed there)
+            return be != kBackendScalar;
 #else
             return be == static_cast<int>(SimdLevel::Avx2) || be == static_cast<int>(SimdLevel::Sse4) ||
                    be == static_cast<int>(SimdLevel::Avx512);

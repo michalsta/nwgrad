@@ -3048,8 +3048,10 @@ win (L3000 0.66x, float64 L1000 0.78x); reproduced, not chased.
 ### The gates after 0.8.0: stale int16 budgets, serial groups, the Scores fill (branch `perf/gates-catchup`, 2026-12-16)
 
 **Found** by re-running, on 0.8.0 (`2834185`), the fleet cells a competitor still won
-(nighthaven AVX2, wloczykij sse4; solace down: AVX-512 untouched; spot's NEON swept by
-override on 0.8.0 but gone before the new build could be timed: NEON untouched, TODO.md).
+(nighthaven AVX2, wloczykij sse4; spot's NEON swept by override on 0.8.0, then the build
+with those values timed there on 2026-12-17 and shipped: DNA L100 int16 score 1.22-1.72x,
+protein L300 int16 paths 1.33-1.50x of 0.8.0; solace's AVX-512 measured the same day: its
+caps and budgets already sat at their best values, only the Scores fill was added).
 Most were routing, not kernels: a fast fill existed and a gate, or the plan, kept the pair
 off it.  Sweeps: `tools/gate_sweep_dna.py` (score only, small alphabets, pair-sized L x L of
 +-10 % lengths, 22 x L, mixed and wide batches; arms inter / own / default in one process)
