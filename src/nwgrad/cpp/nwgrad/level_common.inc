@@ -74,6 +74,7 @@ namespace NWGRAD_LVL_NAME {
 #endif
 #if !defined(NWGRAD_LEVEL_INTER_TU) && !defined(NWGRAD_LEVEL_SOFT_TU)
 #include "score8_kernel_impl.inl" // score only in saturating int8 lanes (the typed unit only)
+#include "score16_kernel_impl.inl" // score only in proving int16 lanes (the typed unit only)
 #endif
 // The inter-pair hard kernels likewise (level_<name>_inter.cpp defines NWGRAD_LEVEL_INTER_TU):
 // with the lookup form a template parameter (inter_kernel_impl.inl, Lv) their instances
@@ -217,6 +218,7 @@ struct NwgradLevelRegistrar {
 #  endif
 #  if NWGRAD_LVL_PART_HAS(5)
         register_level_common(NWGRAD_LVL_ENUM, NWGRAD_LVL_NAME::ROW_BLOCK, &NWGRAD_LVL_NAME::score8_entry);
+        register_level_score16(NWGRAD_LVL_ENUM, &NWGRAD_LVL_NAME::score16_entry);
 #  endif
 #endif
     }

@@ -1153,9 +1153,31 @@ struct Aligner {
                 }
             }
             if (backend != kBackendScalar) {
-                if constexpr (!SGR && (std::is_same_v<T, std::int32_t> || std::is_same_v<T, std::int64_t>)) {
+                [[maybe_unused]] bool note16 = false;   // the int16 proving tier's predictor wants this score
+                if constexpr (!SGR && nw_is_int<T>) {
                     double r;
-                    if (!tr_ && int_narrow_env() && narrow_score_(backend, r)) return score8_noted_(note8, r);
+                    if (!tr_ && int_narrow_env()) {
+                        // The proving int16 lanes (score_i16p_) stand on both sides of the
+                        // a-priori narrowing: BEFORE it for what they run faster than the
+                        // narrowed kernel would (long linear rows of every type; int64,
+                        // whose narrowing is to int32 lanes; gate 2, the tests), AFTER it
+                        // for what it refused (int32 / int64 past int16's a-priori bound).
+                        // Gate 1 looks only at rows of kScoreInt16pMinCols columns or more.
+                        const int mode16 = score_int16p_mode(backend);
+                        int e = 0;
+                        if (mode16 == 2 || (mode16 == 1 && n_ >= kScoreInt16pMinCols)) {
+                            e = score_i16p_(backend, mode16, true, r);
+                            if (e > 0) return score8_noted_(note8, r);
+                        }
+                        if constexpr (!std::is_same_v<T, std::int16_t>) {
+                            if (narrow_score_(backend, r)) return score16_noted_(e < 0, score8_noted_(note8, r));
+                            if (e == 0 && mode16 == 1 && n_ >= kScoreInt16pMinCols) {
+                                e = score_i16p_(backend, mode16, false, r);
+                                if (e > 0) return score8_noted_(note8, r);
+                            }
+                        }
+                        note16 = e < 0;
+                    }
                 }
                 typename TypedKernels<T>::score_fn fn;   // SGR: the sg unit's
                 if constexpr (SGR) fn = level_kernels(backend).template sg_of<T>().score_sg;
@@ -1181,7 +1203,7 @@ struct Aligner {
                     job.buf = &buf;
                     if (tr_) fill_track_job_(job.tr, true, static_cast<size_t>(n_) + 16, lin);
                     fn(job);
-                    return score8_noted_(note8, static_cast<double>(job.score));
+                    return score16_noted_(note16, score8_noted_(note8, static_cast<double>(job.score)));
                 }
             }
             if constexpr (GM == GapModel::Linear) return score8_noted_(note8, score_linear_scalar<SGR>(buf));
@@ -1317,6 +1339,46 @@ struct Aligner {
             return e;
         } else {
             (void)backend; (void)out;
+            return 0;
+        }
+    }
+
+    // ── Score-only in proving int16 lanes (score16_kernel_impl.inl) ──────────────
+    // The int32 / int64 problems the a-priori narrowing refuses for int16 (narrow_score_:
+    // the D/X kernel's ramps and the worst-case path) run a saturating int16 kernel that
+    // proves its result or reports overflow; then the wide kernel runs and its score
+    // feeds the tier's predictor (score16_noted_).  One out-of-line call (score16_try in
+    // simd_levels.cpp), as score_i8_.  `first`: called before the a-priori narrowing
+    // (compute_score_impl_ orders the two; score16_try decides what runs there at gate 1:
+    // long linear rows of any integer type, int64).
+    // 1: the score in `out`; 0: not run; -1: held off or overflowed (note the wide score).
+    static double score16_noted_(bool note, double r) {
+        if constexpr (nw_is_int<T>) {
+            if (note) [[unlikely]] score16_note(kScore8Key, AM == AlignMode::Local, r);
+        }
+        return r;
+    }
+    [[gnu::noinline]] int score_i16p_(int backend, int mode, bool first, double& out) {
+        if constexpr (nw_is_int<T>) {
+            const auto f = level_kernels(backend).score16_try;
+            if (!f || !ib_.prepared()) return 0;
+            Score8Req q;
+            q.a = a_idx_.data(); q.m = m_;
+            q.b = b_idx_.data(); q.n = n_;
+            q.blk = blkT_; q.tbytes = static_cast<int>(sizeof(T)); q.nalpha = nalpha_;
+            q.go_a = params_->gap_open_a; q.ge_a = params_->gap_extend_a;
+            q.go_b = params_->gap_open_b; q.ge_b = params_->gap_extend_b;
+            q.smax_pos = static_cast<long long>(ib_.smax_pos);
+            q.smax_neg = static_cast<long long>(ib_.smax_neg);
+            q.backend = backend; q.mode = mode; q.am = static_cast<int>(AM);
+            q.linear = GM == GapModel::Linear; q.key = kScore8Key;
+            q.real = first ? 1 : 0;   // (the int8 tier's group size: here "before the a-priori narrowing")
+            int sc;
+            const int e = f(q, sc);
+            out = static_cast<double>(sc);
+            return e;
+        } else {
+            (void)backend; (void)mode; (void)first; (void)out;
             return 0;
         }
     }

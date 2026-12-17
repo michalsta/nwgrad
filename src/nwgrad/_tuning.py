@@ -29,7 +29,10 @@ the double soft kernels, as float32 always does; 0 restores gradual underflow, t
 arithmetic of 0.7 and earlier), with ``NWGRAD_SOFT_DOUBLE_FTZ`` as its environment fallback.  And
 ``inter_group_tiles``, the inter-pair planner's tile size in groups (default: sqrt of the
 eligible pairs over W; 0 or 1: the old grouping by (len B, len A); ``None``: one tile per
-ragged len-B window), which moves only speed.  ``soft_guide_defer`` is a switch that
+ragged len-B window), which moves only speed.  ``score_int16`` is the proving int16
+score tier's mode (0 off, 1 long rows past int16's a-priori bound and long linear rows, 2
+every eligible problem; ``NWGRAD_INT16P`` is its environment fallback; results never
+change).  ``soft_guide_defer`` is a switch that
 never moves results: under ``soft_guide="eager"`` a soft ``score_and_grad()`` may leave each guide to be computed on first use, under a snapshot
 of the params it scored (the same guide, bit for bit).  1 (the default): adaptive, it
 defers unless at least half the batch's guides were read after each of its last two soft

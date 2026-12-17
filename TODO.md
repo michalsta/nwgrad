@@ -233,6 +233,21 @@ and int64 kernels are slower than SSE4's (the shared fills win further there); a
 the sweep only has square protein pairs and 22 x L DNA pairs, so a short-A shape
 (`la` under the lane count) is not separated from the alphabet effect.
 
+## The int16 proving tier: what is left (branch `proto/int16-proof`, 2026-12-16; AGENTS.md)
+
+- **AVX-512 and NEON are untimed, so the tier defaults to off there** (`score_int16p_default`).
+  Measure tier on / off (`_tuning.set_gate("score_int16", 0 / 1 / 2)`, one binary) on solace
+  and on spot (package `i16bd` in cudak's xarm farm is the scan kernel without the
+  linear-first routing; rebuild from the branch head) -- protein L3000, DNA L10000, linear
+  L1000, the short controls -- and set the default and the segment thresholds per level.
+- The thresholds (32 segments; 64 for linear-first) come from nighthaven (AVX2); sse4
+  already gains at half of them (wloczykij).  A per-level table would take L150-L300 there.
+- The per-residue gain bound in the a-priori `nw_int_bound_check` (the D/X int16 kernel for
+  protein to ~L3800, ~10 % over the scan), the scan kernel for the int8 tier's Global, and
+  int16 lanes for these problems' paths: untried.
+- The December rebench's other long cells are unaffected: protein L10000 Global (G past
+  32766) and anything scoring past 32767 run int32.
+
 ## Gate follow-ups from the 2026-11-04 rebench (AGENTS.md, "Two holes in the gates")
 
 - nighthaven (AVX2): DNA float32 linear Global L1000 loses 1.30x with full shared groups,

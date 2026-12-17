@@ -609,7 +609,9 @@ the score is the int16 one either way; paths, guides and hard gradients are comp
 int16 (there is no int8 traceback). They take the same arguments as the int16 names,
 including `nw_grad_int8` … `glocal_affine_grad_int8`; there is no `_int8` soft function.
 The int16 / int32 / int64 score-only paths try the same int8 kernel by themselves when
-the parameters fit (gate `score_int8`, [Fill gates](tuning.md#fill-gates)).
+the parameters fit (gate `score_int8`, [Fill gates](tuning.md#fill-gates)). Long int32 /
+int64 score-only problems past int16's own bound run int16 lanes the same way, proved after
+the fact (gate `score_int16`).
 
 `band > 0` (or a non-empty `aligned_a` / `aligned_b` guide pair) runs a banded DP
 instead of the full one. The sequences are plain `str` and are validated and
