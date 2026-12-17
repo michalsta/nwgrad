@@ -38,6 +38,8 @@ DEFAULT_ON = (platform.machine().lower() not in ("aarch64", "arm64")
 def _stats():
     _tuning.reset_gates()
     _tuning.set_gate("score_int8", 0)     # the int8 tier would take the small problems first
+    if "band_global" in _tuning.GATES:    # ... and the adaptive band the Global ones
+        _tuning.set_gate("band_global", 0)
     E._score16_stats(True, True)
     yield
     E._score16_stats(True, False)

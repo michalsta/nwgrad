@@ -1145,11 +1145,11 @@ inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33
                                                  { 7000, 10000, 1000, 7000 }, { 5000, 5000, 0, 0 }, 16384, 40000000 };
 inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8000,     5120,      12288,       2800,     250000, kGateNoCap,      14700,      10300,      10300,      14700 },
                                                  {          0,        0,       3000,     3072,      12288,        800,       1900, kGateNoCap,          0,          0,          0,          0 },
-                                                 {       1700,     1700,       8000,     3072,       3072,      17000,     100000, kGateNoCap,       1700,       1700,       1700,       1700,      17000 },   // int16 (2026-12-17, below)
+                                                 {       1700,     1700,       8000,     3072,       5120,      17000,     100000, kGateNoCap,       1700,       1700,       1700,       1700,      17000 },   // int16 (2026-12-17, below)
                                                  {       1700,     1700,       8000,     4608,       6144,       4700,       4700, kGateNoCap,       1700,       1700,       1700,       1700 },
                                                  {      14700,        0,          0,     4608,      12288,       2800, kGateNoCap,          0,      63100,          0,      14700,      63100 },
                                                  3072, 8192, 20000,
-                                                 { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0, 250000 };
+                                                 { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 16384, 250000 };
 // int16 on AVX2, and int16's one-thread budget at SSE, re-measured 2026-12-16 on the 0.8.0
 // kernels (nighthaven, 1 / 6 threads; wloczykij sse4; AGENTS.md "The gates after 0.8.0"):
 //   score_small_* (DNA, score only, pair-sized L x L of +-10 % lengths, mixed and 22 x L
@@ -1176,6 +1176,12 @@ inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8
 //   Scores fill -> group_kb_1 3072 (1400).  The build with these on (gatesad, f4e3859) against
 //   0.8.0 on spot, 2026-12-17, best of 3 alternated: DNA L100 int16 score 1.22-1.72x (1 and
 //   8 threads), protein L300 int16 paths 1.33-1.50x, L100 paths, L1000 and mirna 1.00.
+//   One thread again the same day (gate_sweep_paths.py, pairs of +-10 % lengths, the budget
+//   lifted / 3072): protein affine 1.16-1.23 (int32 pairs int16 holds: 1.47-1.57) at L250,
+//   1.11 (1.22-1.25) at L300, 1.00 from L400 and at L160-L200 (0.97-1.01), 5120 KiB reading
+//   the same as no cap -> group_kb_1 5120; DNA affine 1.33-1.92 at L250, 1.5-2.3 at L300-L400,
+//   1.3-1.7 at L500, linear 1.06-1.13 at L400, 1.3-1.65 at L500-L700, <= 1.09 at L1000, 1.00
+//   from L1500, 16 MiB reading the same as no cap -> group_small_kb_1 16384 (it was 0).
 // The small-alphabet score caps of int16 per level (score_small_local / _global), measured
 // with the inter-pair int8 tier in (proto/int8-inter; the int8 groups of int16 AND int32
 // batches take int16's caps), DNA related pairs, cap lifted / default:
