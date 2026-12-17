@@ -1261,11 +1261,16 @@ inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33
                                                  {       1700,     3800,       6600,     1500,       2048,       4700,    2500000, kGateNoCap,       1700,       3800,       1700,       1700 },   // int64 (small_glob: 2026-12-17, below)
                                                  3072, 8192, 20000,
                                                  { 7000, 10000, 1000, 7000 }, { 5000, 5000, 0, 0 }, 16384, 40000000 };
+// int64 small_glob at NEON (spot M1 under macOS, 2026-12-17, the same DNA batches as AVX-512's
+// note above, 1 thread; own fill / shared 2-lane int64 fill): the band off 1.00 at L700-5000
+// (1.12 at L1000 affine); the band on 2.26 at L1000 affine, and at 2 threads 2 of 6 x L5000
+// pairs shared a group and so missed the band and the int16 tier.  Uncapped before; 450000
+// cells is just under the smallest size measured (L700), nothing below it measured.
 inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8000,     5120,      12288,       2800,     250000, kGateNoCap,      14700,      10300,      10300,      14700 },
                                                  {          0,        0,       3000,     3072,      12288,        800,       1900, kGateNoCap,          0,          0,          0,          0 },
                                                  {       1700,     1700,       8000,     3072,       5120,      17000,     100000, kGateNoCap,       1700,       1700,       1700,       1700,      17000 },   // int16 (2026-12-17, below)
                                                  {       1700,     1700,       8000,     4608,       6144,       4700,       4700, kGateNoCap,       1700,       1700,       1700,       1700 },
-                                                 {      14700,        0,          0,     4608,      12288,       2800, kGateNoCap,          0,      63100,          0,      14700,      63100 },
+                                                 {      14700,        0,          0,     4608,      12288,       2800,     450000,          0,      63100,          0,      14700,      63100 },   // int64 (small_glob: 2026-12-17, below)
                                                  3072, 8192, 20000,
                                                  { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 16384, 250000 };
 // int16 on AVX2, and int16's one-thread budget at SSE, re-measured 2026-12-16 on the 0.8.0
