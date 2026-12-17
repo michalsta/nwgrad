@@ -464,3 +464,32 @@ Open before it can go in:
 - The +6 % user instructions on small calls: measure wall clock on nighthaven,
   solace and spot (pool vs `NWGRAD_THREAD_POOL=0` vs main) before deciding.
 - Windows: no fork handler; the path is untested at runtime there.
+
+## The adaptive band: what is left (branch `proto/adaptive-band`, 2026-12-17; AGENTS "The adaptive band")
+
+- **Untimed levels.** AVX-512 (solace was off) and NEON for the final kernel (spot went
+  down after one run of the first, int32-lane form: linear L10000 1.9x, affine 3.0x,
+  affine L1000 0.79): `kBandModeDefault` is 0 on AArch64 until it is timed there; on x86
+  the AVX2 numbers decide for AVX-512 too (wloczykij, Piledriver sse4, agrees with
+  nighthaven on every cell timed).  cudak ran it for correctness only.
+- **Batches route float32 score-only pairs to the inter-pair score kernel first** (no cap
+  for float32 on AVX2), so Global L500-L1000 affine float32 pairs never reach the tier,
+  where L3000 gained 4.6-18x.  The planner would have to hold band candidates out of the
+  shared groups, and it cannot know which pairs are related: a probe per pair, or the
+  predictor's verdict per batch.
+- **Paths under a splitting Hirschberg** (`auto` affine Global past the pointer budget,
+  float32's `hirschberg_pmax`) keep their fill: another tie-break, and at float32 another
+  score.  A band Hirschberg, or `auto` preferring the band's Pointers-class path, is a
+  decision about results, not speed.
+- **The code table is a byte a band cell**: with 6 workers at L10000 the floating-type
+  paths went bandwidth-bound (declined past 32 MiB over the workers, 128 MiB for a lone one; one host).  Two bits
+  a cell (linear) or the dense fields would move that.
+- **Looked-up scores** (more than 8 letters in A, a general matrix: protein) run 3-5x
+  slower a band cell than compared codes; capped at 20 % of the table.  A gather on AVX2 /
+  AVX-512, or a profile blend past 8 letters, is unmeasured.
+- **The bound is the simple one** (per-residue best scores, one excursion): the fixtures'
+  16 % divergence needs 25-40 % of the table.  A bound from the band's own edge values
+  cannot beat it at an early exit; a seed heuristic could.
+- Local, glocal and the semi-global ends have no band.  The caps (`band_max_pct` and its
+  two factors, `band_min_len` 300) come from nighthaven alone (wloczykij only confirmed them).
+

@@ -1143,6 +1143,10 @@ struct Aligner {
     [[gnu::always_inline]] double compute_score_impl_(DpBuffer& buf) {
         {
             const int backend = (backend_ == kBackendAuto) ? global_default_backend() : backend_;
+            if constexpr (AM == AlignMode::Global && !SGR) {   // the adaptive band (band_score_)
+                double rb;
+                if (backend != kBackendScalar && band_score_(backend, rb)) return rb;
+            }
             [[maybe_unused]] bool note8 = false;   // the int8 tier's predictor wants this score
             if constexpr (nw_is_int<T> && !SGR) {   // the int8 tier knows glocal's ends only
                 if (backend != kBackendScalar && !tr_ && int_narrow_env()) {
@@ -1380,6 +1384,62 @@ struct Aligner {
         } else {
             (void)backend; (void)mode; (void)first; (void)out;
             return 0;
+        }
+    }
+
+    // ── The adaptive band (Global, Full; band_try in simd_levels.cpp) ────────────
+    // A Global problem with non-negative gap parameters, filled on a diagonal band whose
+    // width the tier then proves sufficient (the bound and the argument are at band_try;
+    // an integer problem runs in saturating int16 lanes where the score proves that too):
+    // the score is the full fill's, bit for bit; the path (band_viterbi_) is the
+    // Pointers class's, ties included.  On a decline nothing has changed and the caller
+    // runs its own fill.  Not run: tracked problems (per-row gaps), the scalar backend, and -- for paths -- a splitting Hirschberg mode (a
+    // different tie-break, and at float32 `hirschberg_pmax` a different score), Scores
+    // and rowwise tables (kept for reading).  One out-of-line call, as score_i8_.
+    static constexpr int kBandTkind = std::is_same_v<T, double> ? 0 : std::is_same_v<T, float> ? 1
+                                    : std::is_same_v<T, std::int16_t> ? 2 : std::is_same_v<T, std::int32_t> ? 3 : 4;
+    bool band_call_(int backend, double& out, std::vector<unsigned char>* hops) {
+        const int mode = band_mode();
+        if (mode == 0 || tr_ || m_ < 1 || n_ < 1) return false;
+        if (mode == 1 && std::min(m_, n_) < band_min_len()) return false;
+        const auto f = level_kernels(backend).band_try;
+        if (!f) return false;
+        BandReq q;
+        q.a = a_idx_.data(); q.m = m_;
+        q.b = b_idx_.data(); q.n = n_;
+        q.blk = blkT_; q.tkind = kBandTkind; q.nalpha = nalpha_;
+        q.go_a = params_->gap_open_a; q.ge_a = params_->gap_extend_a;
+        q.go_b = params_->gap_open_b; q.ge_b = params_->gap_extend_b;
+        q.linear = GM == GapModel::Linear; q.backend = backend; q.mode = mode;
+        q.hops = hops;
+        if constexpr (nw_is_int<T>) q.sat = sat_ ? 1 : 0;
+        q.workers = nw_concurrent_workers;
+        return f(q, out) == 1;
+    }
+    bool band_score_(int backend, double& out) {
+        if constexpr (AM == AlignMode::Global && AB == AlignBand::Full) return band_call_(backend, out, nullptr);
+        else { (void)backend; (void)out; return false; }
+    }
+    bool band_viterbi_() {
+        if constexpr (AM == AlignMode::Global && AB == AlignBand::Full) {
+            if (band_mode() == 0 || rowwise_full_) return false;
+            if (!tb_auto_ && tb_ == TracebackMode::Scores) return false;
+            const int backend = (backend_ == kBackendAuto) ? global_default_backend() : backend_;
+            if (backend == kBackendScalar) return false;
+            if (path_class_() != 0) return false;
+            double sc;
+            if (!band_call_(backend, sc, &hops_)) return false;
+            viterbi_score_ = static_cast<T>(sc);
+            best_i_ = m_; best_j_ = n_;
+            best_tbl_ = hops_.empty() ? TBTable::M
+                      : (hops_.back() == 1 ? TBTable::X : (hops_.back() == 2 ? TBTable::Y : TBTable::M));
+            tables_striped_ = false; pointers_ = false; dense_ = false; inter_w_ = 0;
+            hirschberg_ = true; grid_ = true;
+            grid_end_ = n_; grid_end_i_ = -1; grid_empty_ = false;
+            hb_start_i_ = 0; hb_start_j_ = 0;
+            return true;
+        } else {
+            return false;
         }
     }
 
@@ -3374,6 +3434,8 @@ private:
     // always_inline: resolved before the IPA inliner, so run_viterbi is main's one body.
     template <bool SGR>
     [[gnu::always_inline]] void run_viterbi_impl_(DpBuffer& buf) {
+        if constexpr (!SGR && AM == AlignMode::Global)
+            if (band_viterbi_()) return;        // a Global problem a proved diagonal band holds
         if constexpr (!SGR)
             if (narrow_viterbi_(buf)) return;   // an integer problem the narrower type holds
         // `auto` resolved to Grid where Grid does not apply: this run takes the previous

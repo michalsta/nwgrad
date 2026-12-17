@@ -1,0 +1,264 @@
+"""The adaptive band (band_kernel_impl.inl, band_try in simd_levels.cpp).
+
+The contract: a Global problem with non-negative gap parameters may run on a diagonal
+band whose width the tier proves sufficient; whatever it decides, the score is the full
+fill's bit for bit, and a path it returns is the Pointers class's (pointers == grid),
+ties included -- so alignment, guide and hard gradient are too.  Checked with the tier
+off (band_global=0), forced onto every problem (2) and under the default policy with a
+low length gate, across scalar types, gap models, integer and non-representable
+parameters, related / unrelated / lopsided pairs.  The counters (_band_stats) show the
+band really ran, proved and declined, so no branch passes vacuously.
+"""
+import zlib
+
+import numpy as np
+import pytest
+
+import nwgrad
+from nwgrad import _tuning
+from nwgrad import nwgrad_ext as E
+from nwgrad.matrices import BLOSUM62
+
+DNA = "ACGT"
+AA = "ACDEFGHIKLMNPQRSTVWY"
+CLASSES = {"float32": "SeqPairBatch", "float64": "SeqPairBatchDouble", "int16": "SeqPairBatchInt16",
+           "int32": "SeqPairBatchInt32", "int64": "SeqPairBatchInt64"}
+
+
+@pytest.fixture(autouse=True)
+def _gates():
+    _tuning.reset_gates()
+    E._band_stats(True, True)
+    yield
+    E._band_stats(True, False)
+    _tuning.reset_gates()
+
+
+def mutate(rng, a, alpha, sub, indel):
+    b = []
+    for c in a:
+        r = rng.random()
+        if r < indel:
+            continue
+        if r < 2 * indel:
+            b.extend(rng.choice(list(alpha), int(rng.integers(1, 6))))
+        b.append(c if rng.random() >= sub else str(rng.choice(list(alpha))))
+    return "".join(b)
+
+
+def pairs(rng, alpha, n, lo, hi, kind):
+    A, B = [], []
+    for k in range(n):
+        a = "".join(rng.choice(list(alpha), int(rng.integers(lo, hi))))
+        which = kind if kind != "mixed" else ("related", "unrelated", "lopsided", "near")[k % 4]
+        if which == "related":
+            b = mutate(rng, a, alpha, 0.10, 0.03)
+        elif which == "near":
+            b = mutate(rng, a, alpha, 0.01, 0.002)
+        elif which == "lopsided":   # a related core inside a much longer B
+            b = "".join(rng.choice(list(alpha), int(rng.integers(0, hi)))) + mutate(rng, a, alpha, 0.05, 0.01)
+        else:
+            b = "".join(rng.choice(list(alpha), int(rng.integers(lo, hi))))
+        A.append(a)
+        B.append(b if b else alpha[0])
+    return A, B
+
+
+def dna_params(style):
+    def P(ma, mi, *g):
+        m = np.where(np.eye(4, dtype=bool), float(ma), float(mi))
+        return nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet=DNA), *map(float, g))
+    if style == "edit":
+        return P(0, -1, 0, 1, 0, 1)
+    if style == "affine":
+        return P(2, -4, 4, 2, 4, 2)
+    if style == "asym":
+        return P(3, -2, 5, 1, 0, 3)
+    if style == "zero_ext":
+        return P(1, -1, 3, 0, 2, 0)
+    if style == "general":      # not match / mismatch: the looked-up scores
+        rng = np.random.default_rng(7)
+        m = np.where(np.eye(4, dtype=bool), rng.integers(1, 6, (4, 4)), rng.integers(-5, 1, (4, 4)))
+        return nwgrad.AlignParams(nwgrad.SubstMatrix(m.astype(float), alphabet=DNA), 3.0, 1.0, 2.0, 2.0)
+    raise ValueError(style)
+
+
+def run(cls, A, B, p, gap, tb=None, keep=False, grad="none", threads=1):
+    kw = dict(n_threads=threads, gap_model=gap, mode="global", grad_mode=grad)
+    if tb:
+        kw["traceback"] = tb
+    b = getattr(nwgrad, cls)(A, B, p, **kw)
+    b.fill = "striped"
+    b.score_and_grad(keep_paths=keep)
+    out = [np.array(b.scores())]
+    if keep:
+        out.append([b[i].aligned() for i in range(len(b))])
+        out.append([list(b[i].guide_j) for i in range(len(b))])
+    if grad == "hard":
+        mats, gaps = b.grads()
+        out += [np.array(mats), np.array(gaps)]
+    return out
+
+
+def same(x, y):
+    assert len(x) == len(y)
+    for u, v in zip(x, y):
+        if isinstance(u, np.ndarray):
+            assert u.tobytes() == v.tobytes() or np.array_equal(u, v)
+            np.testing.assert_array_equal(u, v)
+        else:
+            assert u == v
+
+
+@pytest.mark.parametrize("dtype", list(CLASSES))
+@pytest.mark.parametrize("gap", ["affine", "linear"])
+@pytest.mark.parametrize("style", ["edit", "affine", "asym", "zero_ext", "general"])
+def test_score_matches_full(dtype, gap, style):
+    rng = np.random.default_rng(zlib.crc32(repr((dtype, gap, style)).encode()))
+    A, B = pairs(rng, DNA, 24, 30, 400, "mixed")
+    p = dna_params(style)
+    _tuning.set_gate("band_global", 0)
+    ref = run(CLASSES[dtype], A, B, p, gap)
+    assert E._band_stats()[0] == 0
+    _tuning.set_gate("band_global", 2)
+    got = run(CLASSES[dtype], A, B, p, gap)
+    tried, proved = E._band_stats()[:2]
+    assert tried == len(A) and proved == len(A)      # mode 2: every problem, however wide
+    same(got, ref)
+    assert ref[0].tobytes() == got[0].tobytes()
+
+
+@pytest.mark.parametrize("dtype", list(CLASSES))
+@pytest.mark.parametrize("gap", ["affine", "linear"])
+@pytest.mark.parametrize("tb", ["pointers", "grid"])
+@pytest.mark.parametrize("style", ["edit", "affine", "asym", "general"])
+def test_path_and_gradient_match_pointers(dtype, gap, tb, style):
+    rng = np.random.default_rng(zlib.crc32(repr((dtype, gap, tb, style)).encode()))
+    A, B = pairs(rng, DNA, 16, 20, 300, "mixed")
+    p = dna_params(style)
+    _tuning.set_gate("band_global", 0)
+    ref = run(CLASSES[dtype], A, B, p, gap, tb=tb, keep=True, grad="hard")
+    _tuning.set_gate("band_global", 2)
+    got = run(CLASSES[dtype], A, B, p, gap, tb=tb, keep=True, grad="hard")
+    assert E._band_stats()[1] > 0
+    same(got, ref)
+
+
+@pytest.mark.parametrize("cls", ["SeqPairBatch", "SeqPairBatchDouble"])
+@pytest.mark.parametrize("gap", ["affine", "linear"])
+def test_non_representable_parameters(cls, gap):
+    """Rounding parameters: the float margin E is in force; ties are rare but the score's
+    last bit is at stake."""
+    rng = np.random.default_rng(11)
+    A, B = pairs(rng, AA, 12, 100, 500, "mixed")
+    p = nwgrad.AlignParams(BLOSUM62, 10.0, 1.0 / 3.0, 9.0, 1.0) * 0.3
+    for tb, keep, grad in ((None, False, "none"), ("pointers", True, "hard")):
+        _tuning.set_gate("band_global", 0)
+        ref = run(cls, A, B, p, gap, tb=tb, keep=keep, grad=grad)
+        _tuning.set_gate("band_global", 2)
+        got = run(cls, A, B, p, gap, tb=tb, keep=keep, grad=grad)
+        same(got, ref)
+    assert E._band_stats()[1] > 0
+
+
+def test_protein_integer_ties():
+    rng = np.random.default_rng(3)
+    A, B = pairs(rng, AA, 12, 100, 600, "mixed")
+    p = nwgrad.AlignParams(BLOSUM62, 11.0, 1.0, 11.0, 1.0)
+    for cls in ("SeqPairBatch", "SeqPairBatchInt32"):
+        _tuning.set_gate("band_global", 0)
+        ref = run(cls, A, B, p, "affine", tb="grid", keep=True, grad="hard")
+        _tuning.set_gate("band_global", 2)
+        got = run(cls, A, B, p, "affine", tb="grid", keep=True, grad="hard")
+        same(got, ref)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "int32"])
+def test_default_policy_proves_and_declines(dtype):
+    """Mode 1 with a low length gate: near-identical pairs are proved on a narrow band,
+    unrelated ones declined (and the predictor then holds the tier off); results equal."""
+    rng = np.random.default_rng(5)
+    p = dna_params("affine")
+    _tuning.set_gate("band_min_len", 64)
+    for kind, want_proved in (("near", True), ("unrelated", False)):
+        A, B = pairs(rng, DNA, 40, 600, 900, kind)
+        _tuning.set_gate("band_global", 0)
+        ref = run(CLASSES[dtype], A, B, p, "affine")
+        _tuning.set_gate("band_global", 1)
+        E._band_stats(True, True)
+        got = run(CLASSES[dtype], A, B, p, "affine")
+        tried, proved, declined, fills, band_cells, full_cells, _ = E._band_stats()
+        same(got, ref)
+        if want_proved:
+            assert proved == len(A) and declined == 0
+            assert band_cells < 0.5 * full_cells
+        else:
+            assert proved == 0 and 0 < declined == tried < len(A)   # the predictor skipped some
+
+
+def test_negative_gap_declines():
+    """A negative gap parameter voids the bound: the tier must not run."""
+    rng = np.random.default_rng(9)
+    A, B = pairs(rng, DNA, 8, 100, 300, "related")
+    m = np.where(np.eye(4, dtype=bool), 2.0, -3.0)
+    p = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet=DNA), 4.0, -0.5, 4.0, 1.0)
+    _tuning.set_gate("band_global", 0)
+    ref = run("SeqPairBatchDouble", A, B, p, "affine")
+    _tuning.set_gate("band_global", 2)
+    got = run("SeqPairBatchDouble", A, B, p, "affine")
+    assert E._band_stats()[1] == 0
+    same(got, ref)
+
+
+def test_threads_and_single_pair_functions():
+    rng = np.random.default_rng(13)
+    A, B = pairs(rng, DNA, 30, 200, 700, "mixed")
+    p = dna_params("affine")
+    _tuning.set_gate("band_global", 0)
+    ref = run("SeqPairBatch", A, B, p, "affine", tb="pointers", keep=True, grad="hard", threads=1)
+    ref_fn = [nwgrad.nw_score_affine(a, b, p) for a, b in zip(A, B)]
+    _tuning.set_gate("band_global", 2)
+    got = run("SeqPairBatch", A, B, p, "affine", tb="pointers", keep=True, grad="hard", threads=4)
+    same(got, ref)
+    assert [nwgrad.nw_score_affine(a, b, p) for a, b in zip(A, B)] == ref_fn
+
+
+def test_tiny_and_degenerate():
+    p = dna_params("affine")
+    A = ["A", "ACGT", "A", "ACGTACGTAC", "AAAAAAAAAAAAAAAAAAAA", "ACGT" * 30]
+    B = ["A", "A", "ACGTACGT", "ACGTACGTAC", "A", "TGCA" * 2]
+    for cls in CLASSES.values():
+        for gap in ("affine", "linear"):
+            _tuning.set_gate("band_global", 0)
+            ref = run(cls, A, B, p, gap, tb="pointers", keep=True, grad="hard")
+            _tuning.set_gate("band_global", 2)
+            got = run(cls, A, B, p, gap, tb="pointers", keep=True, grad="hard")
+            same(got, ref)
+
+
+@pytest.mark.parametrize("dtype", ["int16", "int32", "int64"])
+@pytest.mark.parametrize("gap", ["affine", "linear"])
+def test_int16_lanes_and_their_fallback(dtype, gap):
+    """Integer problems run the band in saturating int16 lanes when the score proves the
+    run; scores too low for the proof (heavy penalties on unrelated or lopsided pairs)
+    re-run in the type's own lanes, gains past int16 never start there, and int16
+    problems in the saturating regime (long BLOSUM62 pairs) have no other lanes."""
+    rng = np.random.default_rng(zlib.crc32(repr((dtype, gap)).encode()))
+    cases = []
+    heavy = np.where(np.eye(4, dtype=bool), 5.0, -60.0)
+    big = 30.0 if dtype == "int16" else 300.0
+    cases.append((pairs(rng, DNA, 12, 60, 300, "mixed"),
+                  nwgrad.AlignParams(nwgrad.SubstMatrix(heavy, alphabet=DNA), big, big / 3, big, big / 2)))
+    rich = np.where(np.eye(4, dtype=bool), 90.0, -7.0)   # gains past 32766 from L ~ 370
+    if dtype != "int16":
+        cases.append((pairs(rng, DNA, 8, 300, 600, "mixed"),
+                      nwgrad.AlignParams(nwgrad.SubstMatrix(rich, alphabet=DNA), 11.0, 3.0, 9.0, 4.0)))
+    cases.append((pairs(rng, AA, 8, 300, 900, "mixed"), nwgrad.AlignParams(BLOSUM62, 11.0, 1.0, 11.0, 1.0)))
+    for (A, B), p in cases:
+        for tb, keep, grad in ((None, False, "none"), ("pointers", True, "hard")):
+            _tuning.set_gate("band_global", 0)
+            ref = run(CLASSES[dtype], A, B, p, gap, tb=tb, keep=keep, grad=grad)
+            _tuning.set_gate("band_global", 2)
+            got = run(CLASSES[dtype], A, B, p, gap, tb=tb, keep=keep, grad=grad)
+            same(got, ref)
+    assert E._band_stats()[1] > 0

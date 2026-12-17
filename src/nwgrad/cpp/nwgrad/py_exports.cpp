@@ -1761,16 +1761,31 @@ NB_MODULE(nwgrad_ext, m) {
     });
     m.def("_gate_get", [gate_of](const std::string& name) {
               const Gate g = gate_of(name);
+              if (g >= Gate::BandGlobal && g <= Gate::BandMaxPct)
+                  return band_gates()[static_cast<int>(g) - static_cast<int>(Gate::BandGlobal)].load();
               return g == Gate::SoftGuideDefer ? soft_guide_defer_gate().load()
                    : g == Gate::ScoreInt16 ? score_int16p_gate().load() : gate_override(g);
           }, nb::arg("name"));
     m.def("_gate_set", [gate_of](const std::string& name, int64_t v) {
               const Gate g = gate_of(name);
-              if (g == Gate::SoftGuideDefer) soft_guide_defer_gate().store(v < 0 ? kGateUnset : v);
+              if (g >= Gate::BandGlobal && g <= Gate::BandMaxPct)
+              {   band_gates()[static_cast<int>(g) - static_cast<int>(Gate::BandGlobal)].store(v < 0 ? kGateUnset : v);
+                  band_pred_reset(); }
+              else if (g == Gate::SoftGuideDefer) soft_guide_defer_gate().store(v < 0 ? kGateUnset : v);
               else if (g == Gate::ScoreInt16) score_int16p_gate().store(v < 0 ? kGateUnset : v);
               else set_gate_override(g, v);
           }, nb::arg("name"), nb::arg("value"));
     m.def("_gate_off_value", []() { return kGateOff; });
+    // The adaptive band's counters (tests, sweeps): (tried, proved, declined, band fills,
+    // band cells, the table cells of the problems tried, the last proved half-width).
+    m.def("_band_stats", [](bool reset, nb::handle count) {
+              BandStats& st = band_stats();
+              if (!count.is_none()) st.on.store(nb::cast<bool>(count));
+              const std::vector<long long> r{st.tries.load(), st.proved.load(), st.declined.load(), st.fills.load(),
+                                             st.band_cells.load(), st.full_cells.load(), st.last_w.load()};
+              if (reset) { st.tries = 0; st.proved = 0; st.declined = 0; st.fills = 0; st.band_cells = 0; st.full_cells = 0; band_pred_reset(); }
+              return r;
+          }, nb::arg("reset") = false, nb::arg("count") = nb::none());
     // The int8 score tier's counters (tests): (problems run in int8, of which overflowed).
     // reset=True zeroes them; count=True/False switches counting (off by default).
     m.def("_score8_stats", [](bool reset, nb::handle count) {
@@ -1816,7 +1831,10 @@ NB_MODULE(nwgrad_ext, m) {
             {"inter_profile_bytes", int64_t(0)},   // no cap (kInterProfileMaxBytes)
             {"inter_group_tiles", int64_t(0)},   // (auto: _tuning.defaults() says so)
             {"soft_guide_defer", int64_t(1)},
-            {"score_int16", int64_t(score_int16p_default(be < 0 ? 0 : be))}};
+            {"score_int16", int64_t(score_int16p_default(be < 0 ? 0 : be))},
+            {"band_global", int64_t(kBandModeDefault)},
+            {"band_min_len", int64_t(kBandMinLenDefault)},
+            {"band_max_pct", int64_t(kBandMaxPctDefault)}};
     });
 
     m.def(
