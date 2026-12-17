@@ -1254,9 +1254,18 @@ inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20
 // Uncapped before, so 8 x L5000 ran at 3400 Mcell/s where AVX2 ran 19000-50000.  2.5 M
 // cells sits between L1400 and L1800.  With the band on, Global's own fill already wins
 // from L700 (1.8-4.8x) on these pairs, but not on dissimilar ones: left alone.
+// int16 small_loc / small_glob at AVX-512 (the same day and batches, full groups of 64+ pairs,
+// 1 / 8 threads): these gate the NARROW groups of an int32 / int64 batch too, which is where
+// its long DNA pairs went at 8 threads whatever int64's own cap said.  Own fill / shared, the
+// band off: linear gaps (Global, glocal, Local) 0.60-0.95 to L1800, 1.6-1.9 at L2600 and
+// L4000 (the int16 tier comes first from 64 segments, L2048); int64 Global affine 0.89-0.96
+// to L1800, 1.04-1.20 past; Local affine 1.02-1.42 from L500 (int32) / L700 (int64) -- a
+// gain the one cap for both gap models leaves between L700 and L2000.  An int16 batch
+// itself reads 1.00 from L700.  4 M cells (L2000).  Uncapped before.  With the band on,
+// Global's own fill wins from L500-700 (1.2-5.5x): the plan does not know the band (TODO).
 inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33000,     3072,      18432,   30000000,   40000000, kGateNoCap,     520000,      31000,     520000,     520000 },
                                                  {     160000,    14700,      33000,     3072,      18432,   16000000,   31000000, kGateNoCap,     160000,      23000,     160000,     160000 },
-                                                 {       1700,     1700,       4000,     1024,       1024, kGateNoCap, kGateNoCap, kGateNoCap,       1700,       1700,       1700,       1700 },
+                                                 {       1700,     1700,       4000,     1024,       1024,    4000000,    4000000, kGateNoCap,       1700,       1700,       1700,       1700 },   // int16 (small_*: 2026-12-17, above)
                                                  {       2600,     3800,       4000,     1024,       1024, kGateNoCap, kGateNoCap, kGateNoCap,       2600,       3800,       2600,       2600 },
                                                  {       1700,     3800,       6600,     1500,       2048,       4700,    2500000, kGateNoCap,       1700,       3800,       1700,       1700 },   // int64 (small_glob: 2026-12-17, below)
                                                  3072, 8192, 20000,
