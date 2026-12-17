@@ -981,6 +981,9 @@ struct BandStats {
     std::atomic<long long> tries{0}, proved{0}, declined{0}, fills{0}, band_cells{0}, full_cells{0}, last_w{0};
 };
 inline BandStats& band_stats() noexcept { static BandStats s; return s; }
+// Clears the tier's predictor (simd_levels.cpp; the extension's _band_stats(reset) and the
+// band gates' setter call it, so a test or a sweep starts from a clean slate).
+void band_pred_reset() noexcept;
 // The per-lane profile's byte cap (kInterProfileMaxBytes, InterJobT::prof_max) with its
 // override: kGateOff (None) = no cap, 0 = always the gather.
 inline int64_t inter_profile_max() noexcept {

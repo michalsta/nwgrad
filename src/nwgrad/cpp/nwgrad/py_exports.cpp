@@ -1768,7 +1768,8 @@ NB_MODULE(nwgrad_ext, m) {
     m.def("_gate_set", [gate_of](const std::string& name, int64_t v) {
               const Gate g = gate_of(name);
               if (g >= Gate::BandGlobal && g <= Gate::BandMaxPct)
-                  band_gates()[static_cast<int>(g) - static_cast<int>(Gate::BandGlobal)].store(v < 0 ? kGateUnset : v);
+              {   band_gates()[static_cast<int>(g) - static_cast<int>(Gate::BandGlobal)].store(v < 0 ? kGateUnset : v);
+                  band_pred_reset(); }
               else if (g == Gate::SoftGuideDefer) soft_guide_defer_gate().store(v < 0 ? kGateUnset : v);
               else set_gate_override(g, v);
           }, nb::arg("name"), nb::arg("value"));
@@ -1780,7 +1781,7 @@ NB_MODULE(nwgrad_ext, m) {
               if (!count.is_none()) st.on.store(nb::cast<bool>(count));
               const std::vector<long long> r{st.tries.load(), st.proved.load(), st.declined.load(), st.fills.load(),
                                              st.band_cells.load(), st.full_cells.load(), st.last_w.load()};
-              if (reset) { st.tries = 0; st.proved = 0; st.declined = 0; st.fills = 0; st.band_cells = 0; st.full_cells = 0; }
+              if (reset) { st.tries = 0; st.proved = 0; st.declined = 0; st.fills = 0; st.band_cells = 0; st.full_cells = 0; band_pred_reset(); }
               return r;
           }, nb::arg("reset") = false, nb::arg("count") = nb::none());
     // The int8 score tier's counters (tests): (problems run in int8, of which overflowed).

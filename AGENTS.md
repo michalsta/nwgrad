@@ -4245,6 +4245,105 @@ did at the limit, and the walks got slower. So the split pins those choices in t
   instead. The other walks keep `walk_affine_impl`: routing it through a shared always-inline body changed
   how gcc compiled every walk. aarch64 keeps `walk_affine_impl` too, as gated on M1.
 
+### The adaptive band: Global on a proved diagonal band (branch `proto/adaptive-band`, 2026-12-17)
+
+**Why.** The cells nwgrad still lost after 0.8.0 were Global DNA against WFA2 and edlib,
+whose cost grows with the differences, not the table (nighthaven: DNA L10000 unit-cost
+score 6.1k Mcell/s against edlib 146k).  A Global alignment of related sequences stays
+near the main diagonal; the band fills only that, and PROVES it was enough.
+
+**What.** `Aligner::band_score_` (in `compute_score`) and `band_viterbi_` (in
+`run_viterbi`, before the narrowing) hand a Global, Full, untracked problem with every
+gap parameter >= 0 to `band_try` (simd_levels.cpp, out of line as the int8 tier).  It
+fills the diagonals `j - i` in `[min(0, D) - w, max(0, D) + w]`, `D = n - m`, with the
+level's anti-diagonal kernel (`band_kernel_impl.inl`, its own unit per level,
+`level_<isa>_band.cpp`), and returns the exact score (and, for paths, `hops_` as Grid
+leaves it) or declines, in which case nothing has changed and the caller's own fill runs.
+- **The bound.** A path that leaves band `w` makes at least `max(0, D) + w + 1`
+  horizontal and `max(0, -D) + w + 1` vertical moves, so at most `K(w) = min(m, n) - w - 1`
+  diagonal ones.  With `q` diagonal moves it scores at most
+  `g(q) = min(TopA(q), TopB(q)) - go_a - go_b - ge_a (n - q) - ge_b (m - q)`,
+  `TopA(q)` the sum of the `q` largest per-residue best substitution scores of A (against
+  the letters present in B), `TopB` likewise.  `U(w) = max over q <= K(w) of g(q)`.
+- **The proof of a width, in two fills.** Any band fill's score `s` is a lower bound on
+  the optimum.  `w1` = the least `w` with `U(w) + E < s`: every path outside band `w1`
+  scores below the optimum, so the fill of band `w1` IS exact -- no doubling, no third
+  fill.  The probe runs at `w0 = max(8, ceil(sqrt(min(m, n))))`; if `w1 <= w0` the probe's
+  score is already proved.  One wider probe (4 w0) is tried when `w1` is over budget and
+  the probe was cheap.  Strict `<`, so every cell on an optimal path holds the full
+  fill's value and the walk over the band's Pointers bytes takes the full Pointers walk's
+  steps, ties included (the argument is written out above `band_run`).
+- **E.** Floating types: the fill's score is the best of its paths' ROUNDED evaluations,
+  so `E = (4 (m + n) + 16) eps Vmax` covers the rounding of both sides; when every
+  parameter is an integer below the type's exact range `E = 0`.  Integers: `E = 0`
+  (declined past 2^52).
+- **The kernel.** Anti-diagonal `t = i + j`, slot `e` for diagonal `lo + 2e + ((t - lo) & 1)`:
+  the three predecessors sit one or two anti-diagonals back at fixed offsets, so no cell
+  depends on its own vector -- no lazy-F, no carry, the scalar fill's operations in its
+  order, bit-identical for every type.  A runs reversed, B forward, both contiguous.
+  Score only: the D/X form on three rolling generations.  Paths: M, X, Y apart and
+  Pointers' byte (`pick_code_mx`), one per band cell.  Substitution scores: compared
+  codes for a match / mismatch matrix; a profile row per letter of A (blended) up to 8
+  letters; looked up scalar otherwise (3-5x slower a cell: the protein case).
+- **int16 lanes.** An integer problem (int16 in its saturating regime, int32, int64) runs
+  the same fills in SATURATING int16 lanes when the most a path can gain, `Gpos`, is at
+  most 32766: the int8 tier's argument at int16.  A score `> Gpos - 32768` is exact; a
+  path needs `s - Gpos > Gpos - 32768`.  Else T's own lanes (an int16 saturating-regime
+  problem: declined).
+- **Paths only in the Pointers class** (`path_class_() == 0`: Pointers, Grid, an unsplit
+  Hirschberg): a splitting Hirschberg has another tie-break (and `hirschberg_pmax` at
+  float32 another score), so those problems keep their fill.  `auto` affine Global splits
+  past the pointer budget: there the band serves score-only calls and explicit
+  `pointers` / `grid`; linear Global `auto` is Pointers-class throughout.
+- **Gates** (kept out of `GateTable`): `band_global` / `NWGRAD_BAND` 0 off, 1 the policy
+  (default on x86; 0 on AArch64, see below), 2 every Global problem at any length and
+  width (the tests); `band_min_len` (300); `band_max_pct` (50: the band's cells against
+  the table's), times 0.4 for looked-up scores, times 0.6 for affine integer problems
+  under 1000 residues (the narrowed full fill is fast there); floating-type paths decline
+  when workers x code bytes exceed 32 MiB.  A process-wide predictor per (type, gap
+  model) skips 1, 3, ... 31 problems after a decline.  `_band_stats` counts.
+
+**Exactness evidence.** `tests/Python/test_adaptive_band.py` (off / forced / policy:
+every type, both gap models, match and general matrices, rounding parameters, ties, the
+int16 fallbacks, declines, threads); the whole Python suite under `NWGRAD_BAND=2` (cudak,
+sse4: 7088 passed, the one failure Biopython 1.89's, on main too); `tools/fuzz_band.py`
+4500 batches at sse2 / sse4 on cudak, 0 differ (37k problems tried, 32k proved).
+
+**Measured** (nighthaven, AVX2, 1 thread unless said, Mcell/s of the full table, main
+`2834185` -> branch, fleet harness cells; the competitor's best arm beside it):
+
+| cell (Global, int32) | main | branch | WFA2 / edlib best |
+|---|---|---|---|
+| DNA L10000 linear score | 6138 | 53642 | 148088 (edlib) |
+| DNA L10000 linear path | 7460 | 38852 | 57076 (WFA2) |
+| DNA L10000 affine score | 3654 | 22749 | 5256 (WFA2) |
+| DNA L10000 affine path | 2575 | 11200 | 2362 (WFA2) |
+| DNA L1000 linear score | 7829 | 20731 | 55661 (WFA2) |
+| DNA L1000 linear path | 5736 | 21268 | 39153 (WFA2) |
+| DNA L1000 affine score | 11447 (probe: 11447 -> 14256) | 11971 | 5351 (SeqAn3) |
+| DNA L1000 linear score, 6 threads | 51102 | 116287 | 274399 (WFA2) |
+| DNA L1000 linear path, 6 threads | 35390 | 88500 | 197419 (WFA2) |
+
+The fixtures are 10 % substituted, 6 % indel: band 25 % of the table (linear, w 647 at
+L10000) and 40 % (affine, w 1420).  At lower divergence (generated pairs, band on / off):
+L3000 2 % + 1 %: linear int32 9761 -> 125605 (4 % of the table), affine float32 2155 ->
+39675; L1000 5 % + 2 %: linear float32 6952 -> 46736, affine int32 11362 -> 19777; L300
+2 % + 1 %: int32 10146 -> 19622.  Floating types at the fixtures: float32 linear L10000
+6492 -> 29678, affine 3057 -> 6335; float64 4049 -> 13160 / 1642 -> 2854.  A general 4 x 4
+integer DNA matrix (profile rows; band 35-39 %): L10000 linear int32 8122 -> 10675,
+affine 3650 -> 5650, float32 affine 3379 -> 5586.  Unrelated pairs and protein at 26 %
+divergence decline: 0.96-1.00 of the tier-off speed before the predictor went
+process-wide (protein L1000 6 threads 0.96, L300 0.98; DNA L10000 unrelated 1.00).
+Controls (short pairs, Local, protein paths, 6 threads; band off / main): 0.98-1.03.
+
+**Not done / open** (TODO.md): AVX-512 and NEON untimed for the final kernel (spot, M1,
+the first int32-lane form only: linear L10000 1.9x, affine 3.0x, affine L1000 0.79 --
+hence off on AArch64); wloczykij (sse4) untimed (the host was busy); a batch's float32
+score-only pairs under the inter-pair score kernel never reach the tier (L500-L1000
+affine float32: the shared kernel takes them first); splitting-Hirschberg paths; Local
+and the semi-global ends; a narrower code table (two bits a cell) for paths with many
+workers; the looked-up scores (protein) want a gather.
+
 ### Python bindings (`py_exports.cpp`)
 
 nanobind module `nwgrad_ext`, re-exported from `src/nwgrad/__init__.py`. Exposes:

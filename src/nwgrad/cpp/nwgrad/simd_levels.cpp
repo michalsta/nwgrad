@@ -280,8 +280,13 @@ void register_level_soft(SimdLevel l, inter_soft_fn inter_soft,
 // saturating regime has none: declined).
 namespace {
 
-struct BandPred { unsigned char fails[10]; unsigned char skip[10]; };
-inline BandPred& band_pred() noexcept { static thread_local BandPred p{}; return p; }
+// The predictor: per problem type (scalar type, gap model), process-wide -- a batch call's
+// workers are fresh threads, so per-thread state forgot every call's lesson (nighthaven,
+// protein L1000 Global, 6 threads: every call re-probed, 0.96 of the tier-off speed).
+// After a decline the next 1, 3, 7, 15, 31 problems of the type skip the tier; a proof
+// clears it.  The counters race benignly: they only decide whether a problem tries.
+struct BandPred { std::atomic<unsigned char> fails[10]; std::atomic<unsigned char> skip[10]; };
+inline BandPred& band_pred() noexcept { static BandPred p{}; return p; }
 
 template <class T> constexpr int band_tkind() {
     return std::is_same_v<T, double> ? 0 : std::is_same_v<T, float> ? 1 : std::is_same_v<T, int16_t> ? 2
@@ -308,7 +313,10 @@ int band_run(BandReq& q, double& score) {
     const T tgoa = static_cast<T>(goa), tgob = static_cast<T>(gob), tgea = static_cast<T>(gea), tgeb = static_cast<T>(geb);
     const int key = band_tkind<T>() * 2 + (q.linear ? 1 : 0);
     BandPred& pr = band_pred();
-    if (mode == 1 && pr.skip[key] > 0) { --pr.skip[key]; return 0; }
+    if (mode == 1) {
+        const unsigned char sk = pr.skip[key].load(std::memory_order_relaxed);
+        if (sk > 0) { pr.skip[key].store(static_cast<unsigned char>(sk - 1), std::memory_order_relaxed); return 0; }
+    }
     const int D = n - m;
     const double full_cells = static_cast<double>(m) * n;
     // The cells of band w against the table's: the band holds about (hi - lo + 1) / 2
@@ -325,8 +333,10 @@ int band_run(BandReq& q, double& score) {
     const bool counting = st.on.load(std::memory_order_relaxed);
     auto decline = [&]() {
         if (mode == 1) {
-            if (pr.fails[key] < 5) ++pr.fails[key];
-            pr.skip[key] = static_cast<unsigned char>((1u << pr.fails[key]) - 1);   // 1, 3, ... 31
+            unsigned char f = pr.fails[key].load(std::memory_order_relaxed);
+            if (f < 5) ++f;
+            pr.fails[key].store(f, std::memory_order_relaxed);
+            pr.skip[key].store(static_cast<unsigned char>((1u << f) - 1), std::memory_order_relaxed);   // 1, 3, ... 31
         }
         if (counting) st.declined.fetch_add(1, std::memory_order_relaxed);
         return 0;
@@ -527,7 +537,7 @@ int band_run(BandReq& q, double& score) {
         st.proved.fetch_add(1, std::memory_order_relaxed);
         st.last_w.store(w_final, std::memory_order_relaxed);
     }
-    if (mode == 1) pr.fails[key] = 0;
+    if (mode == 1) pr.fails[key].store(0, std::memory_order_relaxed);
     score = sfin;
     if (want_path) {
         // The walk of walk_affine / the linear code walk over the band's bytes.
@@ -568,6 +578,11 @@ int band_try_impl(BandReq& q, double& score) {
 }
 }   // namespace
 
+void band_pred_reset() noexcept {
+    BandPred& p = band_pred();
+    for (auto& x : p.fails) x.store(0, std::memory_order_relaxed);
+    for (auto& x : p.skip) x.store(0, std::memory_order_relaxed);
+}
 void register_level_band(SimdLevel l, band_fn_t<double> d, band_fn_t<float> f, band_fn_t<int16_t> i16,
                          band_fn_t<int32_t> i32, band_fn_t<int64_t> i64) {
     LevelKernels& k = level_table()[(int)l];
