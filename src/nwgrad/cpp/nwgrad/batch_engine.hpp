@@ -2671,7 +2671,12 @@ private:
             // 1.36-1.51; wloczykij sse4 int32 L160-300 1.6-1.85.  Not for a score-only
             // plan (its gates are per group, unmeasured this way), nor where the own fill
             // does not narrow (NWGRAD_INT_NARROW_PATHS=inter, an explicit Scores table).
-            const bool own_narrows = !rows && (int_narrow_paths() & kIntNarrowOwnPath) &&
+            // Affine only: with linear gaps T's shared fill is the faster one where the two
+            // differ (wloczykij sse4, 2026-12-17, protein int32 path / hard, this rule on /
+            // 0.8.0: L100 0.76-0.83, L300 0.84-0.89, 1 to 32 threads; AVX2, AVX-512 and NEON
+            // 0.95-1.07, nothing to keep).
+            const bool own_narrows = !rows && GM == GapModel::Affine &&
+                                     (int_narrow_paths() & kIntNarrowOwnPath) &&
                                      s_.traceback != TracebackMode::Scores;
             for (size_t i = 0; i < N; ++i) {
                 if (narrow_eligible_(i, KN, rows)) nkeys.push_back({len_b(i), len_a(i), i});
