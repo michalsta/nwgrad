@@ -19,9 +19,10 @@
 // from A REVERSED (job.ar[x] = a[m - 1 - x]) and B forward, both contiguous.
 //
 // Substitution scores: job.sub == 1 compares the two code vectors and blends the match /
-// mismatch score (a matrix with one diagonal and one off-diagonal value); otherwise the
-// slot run's scores are looked up into a row first, scalar (the anti-diagonal walks A
-// and B at once, so no profile row is contiguous along it).
+// mismatch score (a matrix with one diagonal and one off-diagonal value); 2 (few letters
+// in A) blends, per letter of A, that letter's profile row along B (contiguous in j);
+// 0 looks the slot run's scores up into a row first, scalar (the anti-diagonal walks A
+// and B at once, so no single profile row is contiguous along it).
 //
 // Score only keeps D = max(M, X, Y) and X, Y of two anti-diagonals: the D/X form of
 // score_kernel_impl.inl (both opens >= 0, the caller's precondition: an open from the
@@ -47,7 +48,7 @@
 #  error "band_kernel_impl.inl must be included inside a level namespace by a level TU"
 #endif
 
-template <class T, bool Linear, bool Codes, bool MatchSub, bool Sat>
+template <class T, bool Linear, bool Codes, int Sub, bool Sat>
 static void band_antidiag(BandJob<T>& job) {
     using V = stdx::native_simd<T>;
     constexpr int W = static_cast<int>(V::size());
@@ -80,6 +81,12 @@ static void band_antidiag(BandJob<T>& job) {
     const unsigned char* bb = job.b;
     const T* blk = job.blk;
     const std::size_t nalpha = static_cast<std::size_t>(job.nalpha);
+    // Sub 2: one profile row per letter of A (job.prof, row k for code job.prof_code[k]).
+    [[maybe_unused]] const T* prof = job.prof;
+    [[maybe_unused]] const std::size_t pstride = job.prof_stride;
+    [[maybe_unused]] const int nprof = job.nprof;
+    [[maybe_unused]] V vcode[8];
+    if constexpr (Sub == 2) for (int k = 0; k < 8; ++k) vcode[k] = V(static_cast<T>(job.prof_code[k]));
     const auto ld = [](const T* p) { V v; v.copy_from(p, stdx::element_aligned); return v; };
     const auto st = [](T* p, const V& v) { v.copy_to(p, stdx::element_aligned); };
     const auto ldc = [](const unsigned char* p) { V v; v.copy_from(p, stdx::element_aligned); return v; };
@@ -119,15 +126,20 @@ static void band_antidiag(BandJob<T>& job) {
         const unsigned char* arow = ar + (m - i0);           // code of a_i at arow[e]
         const unsigned char* brow = bb + (j0 - 1);           // code of b_j at brow[e]
         unsigned char* crow = Codes ? job.codes + static_cast<std::size_t>(t) * job.cstride : nullptr;
-        if constexpr (!MatchSub) {
+        if constexpr (Sub == 0) {
             for (int e = el; e <= eh; ++e)
                 sbuf[e] = blk[static_cast<std::size_t>(arow[e]) * nalpha + brow[e]];
         }
         for (int e = el; e <= eh; e += W) {
             V s;
-            if constexpr (MatchSub) {
+            if constexpr (Sub == 1) {
                 s = vmis;
                 stdx::where(ldc(arow + e) == ldc(brow + e), s) = vmatch;
+            } else if constexpr (Sub == 2) {
+                const V av = ldc(arow + e);
+                s = ld(prof + (j0 - 1) + e);
+                for (int k = 1; k < nprof; ++k)
+                    stdx::where(av == vcode[k], s) = ld(prof + static_cast<std::size_t>(k) * pstride + (j0 - 1) + e);
             } else {
                 s = ld(sbuf + e);
             }
@@ -210,16 +222,17 @@ static void band_antidiag(BandJob<T>& job) {
     }
 }
 
+template <class T, bool Sat, bool Linear, bool Codes>
+[[gnu::always_inline]] static inline void band_dispatch_sub(BandJob<T>& job) {
+    if (job.sub == 1)      band_antidiag<T, Linear, Codes, 1, Sat>(job);
+    else if (job.sub == 2) band_antidiag<T, Linear, Codes, 2, Sat>(job);
+    else                   band_antidiag<T, Linear, Codes, 0, Sat>(job);
+}
 template <class T, bool Sat>
 [[gnu::always_inline]] static inline void band_dispatch(BandJob<T>& job) {
     const bool codes = job.codes != nullptr;
-    if (job.linear) {
-        if (codes) { if (job.sub == 1) band_antidiag<T, true, true, true, Sat>(job);  else band_antidiag<T, true, true, false, Sat>(job); }
-        else       { if (job.sub == 1) band_antidiag<T, true, false, true, Sat>(job); else band_antidiag<T, true, false, false, Sat>(job); }
-    } else {
-        if (codes) { if (job.sub == 1) band_antidiag<T, false, true, true, Sat>(job);  else band_antidiag<T, false, true, false, Sat>(job); }
-        else       { if (job.sub == 1) band_antidiag<T, false, false, true, Sat>(job); else band_antidiag<T, false, false, false, Sat>(job); }
-    }
+    if (job.linear) { if (codes) band_dispatch_sub<T, Sat, true, true>(job);  else band_dispatch_sub<T, Sat, true, false>(job); }
+    else            { if (codes) band_dispatch_sub<T, Sat, false, true>(job); else band_dispatch_sub<T, Sat, false, false>(job); }
 }
 // The registered entry (TypedKernels<T>::band).  Preconditions (the caller's): m, n >= 1,
 // lo <= min(0, n - m) - 1, hi >= max(0, n - m) + 1, every gap parameter >= 0 (linear:

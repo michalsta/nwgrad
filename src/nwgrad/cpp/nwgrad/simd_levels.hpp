@@ -324,8 +324,12 @@ struct BandJob {
     int linear;                             // 1: linear gaps (go_a = go_b = 0)
     int lo, hi;                             // the band's diagonals
     int sat = 0;                            // int16: the saturating regime (the caller proves the result)
-    int sub;                                // 1: match / mismatch, 0: blk
+    int sub;                                // 1: match / mismatch, 2: profile rows, 0: blk
     T s_match, s_mis;
+    const T* prof = nullptr;                // sub 2: nprof rows of prof_stride, row k = s(prof_code[k], b_j) at [j - 1]
+    std::size_t prof_stride = 0;
+    int nprof = 0;
+    unsigned char prof_code[8] = {};
     std::vector<T>* scratch;
     unsigned char* codes; std::size_t cstride;
     T score;                                // out
@@ -344,6 +348,7 @@ struct BandReq {
     double go_a, ge_a, go_b, ge_b;
     int linear, backend, mode;              // mode: band_mode()
     int sat = 0;                            // an int16 problem in the saturating regime (Aligner::sat_)
+    int workers = 1;                        // the call's concurrent workers (nw_concurrent_workers)
     std::vector<unsigned char>* hops = nullptr;
 };
 using band_try_fn = int (*)(BandReq&, double& score);
@@ -935,8 +940,25 @@ inline constexpr int kBandModeDefault = 0;      // untimed on AArch64
 #else
 inline constexpr int kBandModeDefault = 1;
 #endif
-inline constexpr int kBandMinLenDefault = 400;
+inline constexpr int kBandMinLenDefault = 300;
 inline constexpr int kBandMaxPctDefault = 50;
+// ... and, when the scores are looked up one by one (many letters, a general matrix:
+// BandJob::sub 0), this share of it (nighthaven AVX2: the looked-up band cell runs 3-5x
+// slower than the compared one).
+inline constexpr int kBandLookupPctOfMax = 40;
+// ... and for affine integer problems under kBandAffineIntLong residues this share: there
+// the full fill runs in int16 lanes itself (the half-width narrowing) and the affine band
+// cell costs about its cell (nighthaven AVX2, DNA int32 affine score, band / full: L300
+// at 34 % of the table 1.22, L500 at 37 % 1.06, L1000 at 40-43 % 0.73-0.80; at 20-22 %
+// 0.83 / 0.65 / 0.57).
+inline constexpr int kBandAffineIntPctOfMax = 60;
+inline constexpr int kBandAffineIntLong = 1000;
+// A floating-type path on the band keeps one code byte per band cell; with several
+// workers those tables leave the shared cache and the fill becomes bandwidth-bound
+// (nighthaven, 6 threads, DNA L10000 float32 path, band / full: linear 1.14, affine 1.18,
+// at 14 and 30 MB a worker; 1 thread 0.42 / 0.62).  Declined past this many bytes over
+// all workers.  The integer types kept winning there (int16 lanes: affine 0.70).
+inline constexpr std::size_t kBandFloatCodeBytes = std::size_t(32) << 20;
 inline int band_mode() noexcept {
     const int64_t o = band_gates()[0].load(std::memory_order_relaxed);
     if (o >= 0) return o >= 2 ? 2 : static_cast<int>(o);

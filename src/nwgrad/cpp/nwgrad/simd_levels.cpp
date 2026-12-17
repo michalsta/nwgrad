@@ -316,7 +316,7 @@ int band_run(BandReq& q, double& score) {
     auto frac = [&](int w) {
         return (2.0 * w + std::abs(D) + 1) * 0.5 * (static_cast<double>(m) + n) / full_cells;
     };
-    const double max_frac = mode == 2 ? 1e300 : band_max_pct() / 100.0;
+    double max_frac = mode == 2 ? 1e300 : band_max_pct() / 100.0;
     // The probe's half-width: wide enough to follow the drift of scattered indels
     // (a random walk: ~sqrt(L)), narrow enough to cost a few percent of the table.
     const int wcap = std::max(m, n) + 1;
@@ -429,10 +429,17 @@ int band_run(BandReq& q, double& score) {
 
     struct Ends { unsigned char* codes; std::size_t cstride; int lo; int end_state; };
     Ends ends{nullptr, 0, 0, 0};
-    const bool sub1 = two_valued && have_match && have_mis;
+    // How the kernel gets its substitution scores: compared codes (a match / mismatch
+    // matrix on these letters), a profile row per letter of A (up to 8), or looked up.
+    unsigned char la[8]; int nla = 0, nla_all = 0;
+    for (std::size_t c = 0; c < N; ++c) if (ca[c]) { if (nla < 8) la[nla++] = static_cast<unsigned char>(c); ++nla_all; }
+    const int subk = (two_valued && have_match && have_mis) ? 1 : (nla_all <= 8 ? 2 : 0);
+    if (subk == 0 && mode != 2) max_frac *= kBandLookupPctOfMax / 100.0;
+    if (std::is_integral_v<T> && !q.linear && mn < kBandAffineIntLong && mode != 2)
+        max_frac *= kBandAffineIntPctOfMax / 100.0;
     // One fill of band ww with kernel type K (K = T, or int16_t saturating); the score as a double.
     auto fill_k = [&]<class K>(int ww, bool codes, bool sat) -> double {
-        static thread_local std::vector<K> rows, kblk;
+        static thread_local std::vector<K> rows, kblk, kprof;
         const K* bk;
         if constexpr (std::is_same_v<K, T>) bk = blk;
         else {
@@ -449,8 +456,19 @@ int band_run(BandReq& q, double& score) {
         job.go_b = static_cast<K>(gob); job.ge_b = static_cast<K>(geb);
         job.linear = q.linear ? 1 : 0;
         job.sat = sat ? 1 : 0;
-        job.sub = sub1 ? 1 : 0;
+        job.sub = subk;
         job.s_match = static_cast<K>(s_match); job.s_mis = static_cast<K>(s_mis);
+        if (subk == 2) {   // a profile row per letter of A
+            const std::size_t ps = static_cast<std::size_t>(n) + kPad;
+            kprof.assign(ps * static_cast<std::size_t>(nla), K(0));
+            for (int k = 0; k < nla; ++k) {
+                const K* row = bk + static_cast<std::size_t>(la[k]) * N;
+                K* pr = kprof.data() + ps * static_cast<std::size_t>(k);
+                for (int j = 0; j < n; ++j) pr[j] = row[q.b[j]];
+                job.prof_code[k] = la[k];
+            }
+            job.prof = kprof.data(); job.prof_stride = ps; job.nprof = nla;
+        }
         job.scratch = &rows;
         const int wr = std::max(1, std::min(ww, wcap));
         job.lo = std::min(0, D) - wr; job.hi = std::max(0, D) + wr;
@@ -458,6 +476,8 @@ int band_run(BandReq& q, double& score) {
             const std::size_t wd = static_cast<std::size_t>((job.hi - job.lo) / 2 + 1);
             job.cstride = wd + kPad;
             const std::size_t need = (static_cast<std::size_t>(m) + n + 1) * job.cstride + kPad;
+            if (std::is_floating_point_v<T> && mode != 2 &&
+                need * static_cast<std::size_t>(std::max(1, q.workers)) > kBandFloatCodeBytes) return -1e300;
             if (sc.codes.size() < need) sc.codes.resize(need);
             job.codes = sc.codes.data();
         } else {

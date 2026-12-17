@@ -1351,6 +1351,7 @@ struct Aligner {
         q.linear = GM == GapModel::Linear; q.backend = backend; q.mode = mode;
         q.hops = hops;
         if constexpr (nw_is_int<T>) q.sat = sat_ ? 1 : 0;
+        q.workers = nw_concurrent_workers;
         return f(q, out) == 1;
     }
     bool band_score_(int backend, double& out) {
