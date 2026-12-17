@@ -271,7 +271,7 @@ def test_long_linear_rows_come_first_for_every_type():
     m = np.where(np.eye(4, dtype=bool), 1.0, -1.0)
     p = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet=DNA), 2.0, 1.0, 2.0, 1.0)
     rng = np.random.default_rng(9)
-    a, b = _long_pair(rng, 1500)
+    a, b = _long_pair(rng, 2500 if nwgrad.simd_isa() == "avx512" else 1500)   # 64 segments of 32 lanes
     for fn in ("sw_score", "nw_score", "glocal_score"):
         want = getattr(nwgrad, fn + "_double")(a, b, p)
         for ty, runs in (("_int16", 1), ("_int32", 1), ("_int64", 1)):

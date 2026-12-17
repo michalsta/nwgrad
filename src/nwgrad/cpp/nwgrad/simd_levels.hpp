@@ -1247,11 +1247,18 @@ inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20
                                                  {       3800,     1700,       2500,     3072,      12288,       2800,       1900, kGateNoCap,       3800,       1700,       3800,       3800 },
                                                  3072, 8192, 20000,
                                                  { 1000, 2000, 0, 5000 }, { 0, 0, 0, 0 }, 16384, 200000 };
+// int64 small_glob at AVX-512 (solace, 2026-12-17, DNA +2/-4 4/2, 90 % identity, score only,
+// 1 / 8 threads, the band off; own fill / shared 8-lane int64 fill): L1000 1.02-1.04 affine,
+// 0.67-0.68 linear; L1400 1.09-1.14 / 0.77-1.04; L1800 1.6-1.95 / 1.6-1.9; L2200-5000
+// 1.85-2.6 / 2.7-5.5 (the int16 proving tier, which a shared int64 group never reaches).
+// Uncapped before, so 8 x L5000 ran at 3400 Mcell/s where AVX2 ran 19000-50000.  2.5 M
+// cells sits between L1400 and L1800.  With the band on, Global's own fill already wins
+// from L700 (1.8-4.8x) on these pairs, but not on dissimilar ones: left alone.
 inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33000,     3072,      18432,   30000000,   40000000, kGateNoCap,     520000,      31000,     520000,     520000 },
                                                  {     160000,    14700,      33000,     3072,      18432,   16000000,   31000000, kGateNoCap,     160000,      23000,     160000,     160000 },
                                                  {       1700,     1700,       4000,     1024,       1024, kGateNoCap, kGateNoCap, kGateNoCap,       1700,       1700,       1700,       1700 },
                                                  {       2600,     3800,       4000,     1024,       1024, kGateNoCap, kGateNoCap, kGateNoCap,       2600,       3800,       2600,       2600 },
-                                                 {       1700,     3800,       6600,     1500,       2048,       4700, kGateNoCap, kGateNoCap,       1700,       3800,       1700,       1700 },
+                                                 {       1700,     3800,       6600,     1500,       2048,       4700,    2500000, kGateNoCap,       1700,       3800,       1700,       1700 },   // int64 (small_glob: 2026-12-17, below)
                                                  3072, 8192, 20000,
                                                  { 7000, 10000, 1000, 7000 }, { 5000, 5000, 0, 0 }, 16384, 40000000 };
 inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8000,     5120,      12288,       2800,     250000, kGateNoCap,      14700,      10300,      10300,      14700 },
