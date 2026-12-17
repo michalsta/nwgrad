@@ -29,9 +29,9 @@ SCORE_FN = {("linear", "global"): "nw_score", ("linear", "local"): "sw_score",
             ("linear", "glocal"): "glocal_score", ("affine", "global"): "nw_score_affine",
             ("affine", "local"): "sw_score_affine", ("affine", "glocal"): "glocal_score_affine"}
 SIMD = nwgrad.get_isa_level() != "scalar_fallback"
-# The default: gate 1 at SSE2 / SSE4 / AVX2, 0 at AVX-512 and on AArch64 (simd_levels.hpp).
+# The default: gate 1 at every x86 level, 0 on AArch64 (simd_levels.hpp).
 DEFAULT_ON = (platform.machine().lower() not in ("aarch64", "arm64")
-              and nwgrad.get_isa_level() in ("sse2", "sse4", "avx2"))
+              and nwgrad.get_isa_level() in ("sse2", "sse4", "avx2", "avx512"))
 
 
 @pytest.fixture(autouse=True)

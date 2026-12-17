@@ -891,8 +891,10 @@ inline Score8Pred& score8_pred() noexcept { static thread_local Score8Pred p{}; 
 // the kernel).  Exact at every value (a run that may have saturated is re-run wider), so
 // it moves speed only.  NWGRAD_INT_NARROW=0 turns it off with the other narrowing.  Its
 // own override (not a GateTable slot: see Gate::SoftGuideDefer).
-// The default (neither set): 1 at SSE2 / SSE4 / AVX2, where it was timed (AGENTS.md);
-// 0 at AVX-512 and on AArch64, untimed (the int8 tier lost on the M1).
+// The default (neither set): 1 at every x86 level, where it was timed (AGENTS.md; AVX-512:
+// solace, 2026-12-17, 1.5-3.0x on the long rows, nothing below 0.97); 0 on AArch64 (spot,
+// M1, 2026-12-17: 1.34x on DNA L10000 affine, 0.71-0.87 on protein L3000 affine and the
+// L1000 linear rows, so no blanket default there).
 inline std::atomic<int64_t>& score_int16p_gate() noexcept {
     static std::atomic<int64_t> v{kGateUnset};
     return v;
@@ -901,7 +903,7 @@ inline int score_int16p_default(int level) noexcept {
 #if defined(__aarch64__) || defined(_M_ARM64)
     (void)level; return 0;
 #else
-    return level == static_cast<int>(SimdLevel::Avx512) ? 0 : 1;
+    (void)level; return 1;
 #endif
 }
 inline int score_int16p_mode(int level) noexcept {

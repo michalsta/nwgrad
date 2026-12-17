@@ -3428,11 +3428,16 @@ runs; the score is the int32 / int64 integer bit for bit.
   lengths, stays inside int16 (x 0.97).  Local with G < 32767 cannot overflow and always
   runs.  An all-failing workload pays one wasted run a thread.
 - **Gate** `score_int16` / `NWGRAD_INT16P` (its own override, `score_int16p_gate()`, not a
-  GateTable slot: see Gate::SoftGuideDefer): 0 off; 1 as above -- the default at SSE2 /
-  SSE4 / AVX2; 2 every eligible problem, any length, before the narrowing, no predictor
-  (the tests).  **0 at AVX-512 and on AArch64: untimed** (solace was down; spot went down
-  before its package ran -- the cross-built `i16bd` is in cudak's farm; the int8 tier lost
-  on the M1, so no default was guessed).  `NWGRAD_INT_NARROW=0` turns it off with the
+  GateTable slot: see Gate::SoftGuideDefer): 0 off; 1 as above -- the default at every
+  x86 level; 2 every eligible problem, any length, before the narrowing, no predictor
+  (the tests).  **AVX-512: 1 since 2026-12-17** (solace, merge c889797, Mcell/s off -> on, one
+  thread: DNA L10000 affine Global 5053 -> 8779, linear Global 7595 -> 22594, Local affine
+  5013 -> 8243; protein L3000 affine 5691 -> 9426 / 5727 -> 8479, linear 12777 -> 17311;
+  8 threads protein L3000 Local 31744 -> 46933; L100-L1000 0.97-1.01; fuzz_int16p 60 000
+  problems at sse2..avx512, 0 mismatches).  **0 on AArch64, measured** (spot, M1, same
+  day: DNA L10000 affine Global 1472 -> 1972, protein L3000 affine 2438 -> 1939 / 2207 ->
+  1913, DNA L1000 linear 4856 -> 4248, Local linear 4352 -> 3107: a narrow long-affine-DNA
+  rule is the only thing to gain there).  `NWGRAD_INT_NARROW=0` turns it off with the
   other narrowing.  Counters: `_score16_stats` (as `_score8_stats`).
 - **Batches**: long score-only pairs run their own `compute_score`, so they take the tier;
   the inter-pair score kernels and every path / gradient fill are untouched.

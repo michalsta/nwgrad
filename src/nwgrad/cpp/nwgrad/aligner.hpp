@@ -2531,7 +2531,8 @@ private:
     // only up to hb_cutoff rows and 2^18 cells (the range measured ends at L400).  Not for a
     // tracked pair, the row-wise fill, the other semi-global ends (unmeasured), nor the
     // narrowed run of an int32 / int64 pair (narrow_viterbi_ adopts codes, not T-typed
-    // tables: auto_scores_ok_).  AVX-512 and SSE2: unmeasured; NEON: above.  Pointers stays.
+    // tables: auto_scores_ok_).  AVX-512 (solace, 2026-12-17, protein L100-L300 and DNA L100,
+    // 1 and 8 threads): 1.01-1.28x, never below.  SSE2: unmeasured, Pointers stays.
     bool auto_scores_ok_ = true;
     static constexpr std::size_t kAutoScoresCells = std::size_t(1) << 18;
     bool auto_scores_() const noexcept {
@@ -2546,7 +2547,8 @@ private:
 #if defined(__aarch64__) || defined(_M_ARM64)
             (void)be; return false;   // (measured faster on the M1 by override, the build untimed there)
 #else
-            return be == static_cast<int>(SimdLevel::Avx2) || be == static_cast<int>(SimdLevel::Sse4);
+            return be == static_cast<int>(SimdLevel::Avx2) || be == static_cast<int>(SimdLevel::Sse4) ||
+                   be == static_cast<int>(SimdLevel::Avx512);
 #endif
         } else {
             return false;

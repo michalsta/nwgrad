@@ -65,8 +65,8 @@ L10000), DNA 2 / -4 at L10000. Long linear-gap rows (from 64 segments) take the 
 first, at every integer type, where its one-row kernel outruns the narrowed one. A thread
 that just failed a proof holds the tier off until a problem's score says it would hold again.
 Switches, process-wide: `NWGRAD_INT16P` or `_tuning.set_gate("score_int16", v)`: 0 off, 1
-as described (the default at SSE2 / SSE4 / AVX2; 0 at AVX-512 and on AArch64, where it has
-not been timed), 2 every eligible problem at any length (the tests);
+as described (the default on x86; 0 on AArch64, where it gained on one long cell and lost
+on the others), 2 every eligible problem at any length (the tests);
 `NWGRAD_INT_NARROW=0` turns it off with the other narrowing. Results never change.
 
 ## Traceback modes

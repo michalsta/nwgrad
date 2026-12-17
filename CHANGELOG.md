@@ -96,8 +96,8 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   at 10000) now runs in 16-bit lanes where the result can be proven exact afterwards,
   and reruns wider otherwise; long linear-gap rows take the same kernel at every integer
   type. Scores never change. Measured on AVX2: 2.3-2.8x on those problems (protein
-  L3000, DNA L10000), 1.2-1.9x on linear gaps at L1000. On by default at SSE / AVX2,
-  off at AVX-512 and on ARM64 (not yet timed there); gate `score_int16`.
+  L3000, DNA L10000), 1.2-1.9x on linear gaps at L1000; on AVX-512 1.5-3.0x on the long
+  problems. On by default on x86, off on ARM64 (mixed there); gate `score_int16`.
 - **Glocal mode** (`mode="glocal"`): global in A, local in B ("A within B"), e.g. a
   miRNA inside a target site, or a read inside a reference. It works with every
   scalar type, both gap models and the soft path, and comes with `glocal_score`,
