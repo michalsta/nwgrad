@@ -204,7 +204,11 @@ int score16_try_impl(const Score8Req& q, int& score) {
     if (mode == 1) {   // gate 1: what runs where (q.real: before the a-priori narrowing)
         const int segs = (q.n + W - 1) / W;
         if (q.real) {
-            if (q.linear ? segs < kScoreInt16pLinearFirstSegs : (q.tbytes != 8 || segs < kScoreInt16pMinSegs)) return 0;
+            // (int64 ahead of the narrowing: from twice the segments at 32 lanes -- AVX-512,
+            // solace, 2026-12-17, protein L1000 affine int64, 32 segments: 0.83-0.84 of the
+            // narrowed int16 run it displaced, Global and Local, 1 and 8 threads; L3000 1.65.)
+            const int first64 = W >= 32 ? 2 * kScoreInt16pMinSegs : kScoreInt16pMinSegs;
+            if (q.linear ? segs < kScoreInt16pLinearFirstSegs : (q.tbytes != 8 || segs < first64)) return 0;
         } else if (segs < kScoreInt16pMinSegs) return 0;
     }
     const score16_fn fn = level_kernels(q.backend).score_i16p;
