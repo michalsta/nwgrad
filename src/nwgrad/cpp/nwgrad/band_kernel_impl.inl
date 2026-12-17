@@ -102,6 +102,10 @@ static void band_antidiag(BandJob<T>& job) {
     std::vector<T>& sc = *job.scratch;
     if (sc.size() < need) sc.resize(need);
     std::fill(sc.begin(), sc.begin() + static_cast<std::ptrdiff_t>(rowsz * 3 * kTables), NINF);
+    // The looked-up scores start at zero: the vector loop reads up to W - 1 slots past a
+    // run, and the scratch is reused -- a stale sentinel there (an earlier problem's table
+    // row) added to a sentinel overflowed int16 in those never-read lanes (UBSan).
+    std::fill(sc.begin() + static_cast<std::ptrdiff_t>(rowsz * 3 * kTables), sc.begin() + static_cast<std::ptrdiff_t>(need), T(0));
     T* base = sc.data() + PADL;
     // g[q][tb]: generation q (0 = t being written, 1 = t-1, 2 = t-2) of table tb
     // (affine score only: D, X, Y; affine codes: M, X, Y; linear: H).
