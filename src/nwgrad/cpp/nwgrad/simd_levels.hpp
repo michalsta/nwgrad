@@ -1263,10 +1263,13 @@ inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20
 // gain the one cap for both gap models leaves between L700 and L2000.  An int16 batch
 // itself reads 1.00 from L700.  4 M cells (L2000).  Uncapped before.  With the band on,
 // Global's own fill wins from L500-700 (1.2-5.5x): the plan does not know the band (TODO).
+// int32's caps are the same and are the ones that bind: a pair an int16 group refuses goes
+// back to its batch's own plan, where an int64 batch's narrow groups are int32's and an
+// int32 batch's groups are its own -- with int16 capped alone the sweep did not move.
 inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33000,     3072,      18432,   30000000,   40000000, kGateNoCap,     520000,      31000,     520000,     520000 },
                                                  {     160000,    14700,      33000,     3072,      18432,   16000000,   31000000, kGateNoCap,     160000,      23000,     160000,     160000 },
                                                  {       1700,     1700,       4000,     1024,       1024,    4000000,    4000000, kGateNoCap,       1700,       1700,       1700,       1700 },   // int16 (small_*: 2026-12-17, above)
-                                                 {       2600,     3800,       4000,     1024,       1024, kGateNoCap, kGateNoCap, kGateNoCap,       2600,       3800,       2600,       2600 },
+                                                 {       2600,     3800,       4000,     1024,       1024,    4000000,    4000000, kGateNoCap,       2600,       3800,       2600,       2600 },   // int32 (small_*: as int16's)
                                                  {       1700,     3800,       6600,     1500,       2048,       4700,    2500000, kGateNoCap,       1700,       3800,       1700,       1700 },   // int64 (small_glob: 2026-12-17, below)
                                                  3072, 8192, 20000,
                                                  { 7000, 10000, 1000, 7000 }, { 5000, 5000, 0, 0 }, 16384, 40000000 };
