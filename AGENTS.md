@@ -3062,7 +3062,10 @@ threads (spot 1 / 8), scores checked equal across arms.
    a group past `inter_score_ok`'s cap as a group ("its pairs run their own fills"), so the
    call's tasks were W pairs each: 33 protein L3000 pairs, int32 Local, 6 threads = 5
    tasks, 3.3x of one thread (Global, never grouped, 5.1x).  Now such a group's pairs go to
-   `other`, one task each (the plan cut takes the gate at every tile size).  nighthaven, 6
+   `other`, one task each (the plan cut takes the gate at every tile size): from 2^18 cells
+   a pair always, and below that (#70) where the group is more than half a thread's share of
+   the batch's cells, every pair is past the cap alone and none could take the int8 tier
+   (`inter_plan_cut`'s comment), never at one thread.  nighthaven, 6
    threads, protein L3000 int32 Local score: 12300 -> 18200 Mcell/s (`fill="striped"`
    19000; parasail striped 17700).  Left: `int8_own_` and `run8_`'s cap are still decided
    in the worker, so a group they send to own fills is one task (22 x 1000 linear Local,
