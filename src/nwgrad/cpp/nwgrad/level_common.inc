@@ -72,8 +72,15 @@ namespace NWGRAD_LVL_NAME {
 #if defined(NWGRAD_LEVEL_INTER_TU)
 #include "inter8_kernel_impl.inl" // inter-pair score only in saturating int8 lanes (the inter unit only)
 #endif
-#if !defined(NWGRAD_LEVEL_INTER_TU) && !defined(NWGRAD_LEVEL_SOFT_TU)
+#if !defined(NWGRAD_LEVEL_INTER_TU) && !defined(NWGRAD_LEVEL_SOFT_TU) && !defined(NWGRAD_LEVEL_BAND_TU)
 #include "score8_kernel_impl.inl" // score only in saturating int8 lanes (the typed unit only)
+#include "score16_kernel_impl.inl" // score only in proving int16 lanes (the typed unit only)
+#endif
+#if defined(NWGRAD_LEVEL_BAND_TU)
+// The adaptive band's anti-diagonal kernels (level_<name>_band.cpp defines
+// NWGRAD_LEVEL_BAND_TU): a unit of their own, as the inter-pair and semi-global kernels,
+// so that they enter no other kernel's inlining decisions.
+#include "band_kernel_impl.inl"
 #endif
 // The inter-pair hard kernels likewise (level_<name>_inter.cpp defines NWGRAD_LEVEL_INTER_TU):
 // with the lookup form a template parameter (inter_kernel_impl.inl, Lv) their instances
@@ -191,6 +198,10 @@ struct NwgradLevelRegistrar {
 #  if NWGRAD_LVL_PART_HAS(5)
         register_level_inter8(NWGRAD_LVL_ENUM, &NWGRAD_LVL_NAME::inter8_score_entry, NWGRAD_LVL_NAME::I8W);
 #  endif
+#elif defined(NWGRAD_LEVEL_BAND_TU)
+        register_level_band(NWGRAD_LVL_ENUM, &NWGRAD_LVL_NAME::band_entry<double>, &NWGRAD_LVL_NAME::band_entry<float>,
+                            &NWGRAD_LVL_NAME::band_entry<int16_t>, &NWGRAD_LVL_NAME::band_entry<int32_t>,
+                            &NWGRAD_LVL_NAME::band_entry<int64_t>);
 #elif defined(NWGRAD_LEVEL_SOFT_TU)
         register_level_soft(NWGRAD_LVL_ENUM,
                             &NWGRAD_LVL_NAME::inter_soft_entry,     // inter-pair soft pass, double
@@ -217,6 +228,7 @@ struct NwgradLevelRegistrar {
 #  endif
 #  if NWGRAD_LVL_PART_HAS(5)
         register_level_common(NWGRAD_LVL_ENUM, NWGRAD_LVL_NAME::ROW_BLOCK, &NWGRAD_LVL_NAME::score8_entry);
+        register_level_score16(NWGRAD_LVL_ENUM, &NWGRAD_LVL_NAME::score16_entry);
 #  endif
 #endif
     }

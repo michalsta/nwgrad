@@ -127,6 +127,16 @@ def _corpus(seed, n, la=(0, 7), lb=(0, 9)):
 
 # ── The reference itself, against an independent statement of the semantics ──
 
+def _bio_gap(al, seq, where, open_, extend):
+    """Set a PairwiseAligner gap score under either naming: Biopython 1.86 renamed
+    target_<where>_open_gap_score to open_<where>_insertion_score (query: deletion), and 1.89
+    dropped the old names."""
+    kind = "insertion" if seq == "target" else "deletion"
+    for what, v in (("open", open_), ("extend", extend)):
+        name = f"{what}_{where}_{kind}_score"
+        setattr(al, name if hasattr(al, name) else f"{seq}_{where}_{what}_gap_score", v)
+
+
 @pytest.mark.filterwarnings("ignore:The attribute")
 def test_reference_matches_biopython(gmatrix):
     Align = pytest.importorskip("Bio.Align")
@@ -141,16 +151,12 @@ def test_reference_matches_biopython(gmatrix):
             al = Align.PairwiseAligner()
             al.mode = "global"
             al.substitution_matrix = Align.substitution_matrices.Array(alphabet=ALPHABET, dims=2, data=M)
-            # target = A, query = B.  A gap in A (consumes B) is a target gap: gap_a costs.
-            al.target_internal_open_gap_score = -(oa + ea); al.target_internal_extend_gap_score = -ea
-            al.query_internal_open_gap_score = -(ob + eb); al.query_internal_extend_gap_score = -eb
-            # B's free prefix / suffix: end gaps in the target (A); A's: in the query (B)
-            for side, free in (("target_left", bb), ("target_right", be)):
-                setattr(al, side + "_open_gap_score", 0.0 if free else -(oa + ea))
-                setattr(al, side + "_extend_gap_score", 0.0 if free else -ea)
-            for side, free in (("query_left", ab), ("query_right", ae)):
-                setattr(al, side + "_open_gap_score", 0.0 if free else -(ob + eb))
-                setattr(al, side + "_extend_gap_score", 0.0 if free else -eb)
+            # target = A, query = B.  A gap in A (consumes B) is a target gap (an insertion): gap_a
+            # costs.  B's free prefix / suffix: end gaps in the target (A); A's: in the query (B).
+            for where, free in (("internal", False), ("left", bb), ("right", be)):
+                _bio_gap(al, "target", where, 0.0 if free else -(oa + ea), 0.0 if free else -ea)
+            for where, free in (("internal", False), ("left", ab), ("right", ae)):
+                _bio_gap(al, "query", where, 0.0 if free else -(ob + eb), 0.0 if free else -eb)
             ref = sg_reference(a, b, M, oa, ea, ob, eb, flags)[0]
             assert al.score(a, b) == pytest.approx(ref), (a, b, flags)
 

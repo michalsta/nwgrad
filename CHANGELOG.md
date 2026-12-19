@@ -91,6 +91,19 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   the result can be proven exact, and rerun wider otherwise, so scores never change.
   This is on by default for Local mode on x86 and off on ARM64. The batch inter-pair
   kernel has an int8 tier for alphabets of up to 8 letters and pairs up to 127 long.
+- **int16 score-only lanes for long integer problems.** A long int32 / int64 score-only
+  problem that is past int16's up-front bound (BLOSUM62 from about 2300 residues, DNA
+  at 10000) now runs in 16-bit lanes where the result can be proven exact afterwards,
+  and reruns wider otherwise; long linear-gap rows take the same kernel at every integer
+  type. Scores never change. Measured on AVX2: 2.3-2.8x on those problems (protein
+  L3000, DNA L10000), 1.2-1.9x on linear gaps at L1000; on AVX-512 1.5-3.0x on the long
+  problems. On by default on x86, off on ARM64 (mixed there); gate `score_int16`.
+- **Adaptive band for Global alignment**: a Global problem with non-negative gap
+  parameters and at least 300 residues a side is first filled on a diagonal band whose
+  width is then proved sufficient; scores, paths and gradients are those of the full
+  fill, bit for bit, and a problem the band cannot prove runs as before. Related DNA:
+  2-9x on long pairs (L10000 affine score-only 6x on AVX2, 9x on NEON). Gates
+  `band_global` / `NWGRAD_BAND` (0 off), `band_min_len`, `band_max_pct`.
 - **Glocal mode** (`mode="glocal"`): global in A, local in B ("A within B"), e.g. a
   miRNA inside a target site, or a read inside a reference. It works with every
   scalar type, both gap models and the soft path, and comes with `glocal_score`,

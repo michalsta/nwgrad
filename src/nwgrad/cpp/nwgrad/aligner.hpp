@@ -1143,6 +1143,10 @@ struct Aligner {
     [[gnu::always_inline]] double compute_score_impl_(DpBuffer& buf) {
         {
             const int backend = (backend_ == kBackendAuto) ? global_default_backend() : backend_;
+            if constexpr (AM == AlignMode::Global && !SGR) {   // the adaptive band (band_score_)
+                double rb;
+                if (backend != kBackendScalar && band_score_(backend, rb)) return rb;
+            }
             [[maybe_unused]] bool note8 = false;   // the int8 tier's predictor wants this score
             if constexpr (nw_is_int<T> && !SGR) {   // the int8 tier knows glocal's ends only
                 if (backend != kBackendScalar && !tr_ && int_narrow_env()) {
@@ -1153,9 +1157,31 @@ struct Aligner {
                 }
             }
             if (backend != kBackendScalar) {
-                if constexpr (!SGR && (std::is_same_v<T, std::int32_t> || std::is_same_v<T, std::int64_t>)) {
+                [[maybe_unused]] bool note16 = false;   // the int16 proving tier's predictor wants this score
+                if constexpr (!SGR && nw_is_int<T>) {
                     double r;
-                    if (!tr_ && int_narrow_env() && narrow_score_(backend, r)) return score8_noted_(note8, r);
+                    if (!tr_ && int_narrow_env()) {
+                        // The proving int16 lanes (score_i16p_) stand on both sides of the
+                        // a-priori narrowing: BEFORE it for what they run faster than the
+                        // narrowed kernel would (long linear rows of every type; int64,
+                        // whose narrowing is to int32 lanes; gate 2, the tests), AFTER it
+                        // for what it refused (int32 / int64 past int16's a-priori bound).
+                        // Gate 1 looks only at rows of kScoreInt16pMinCols columns or more.
+                        const int mode16 = score_int16p_mode(backend);
+                        int e = 0;
+                        if (mode16 == 2 || (mode16 == 1 && n_ >= kScoreInt16pMinCols)) {
+                            e = score_i16p_(backend, mode16, true, r);
+                            if (e > 0) return score8_noted_(note8, r);
+                        }
+                        if constexpr (!std::is_same_v<T, std::int16_t>) {
+                            if (narrow_score_(backend, r)) return score16_noted_(e < 0, score8_noted_(note8, r));
+                            if (e == 0 && mode16 == 1 && n_ >= kScoreInt16pMinCols) {
+                                e = score_i16p_(backend, mode16, false, r);
+                                if (e > 0) return score8_noted_(note8, r);
+                            }
+                        }
+                        note16 = e < 0;
+                    }
                 }
                 typename TypedKernels<T>::score_fn fn;   // SGR: the sg unit's
                 if constexpr (SGR) fn = level_kernels(backend).template sg_of<T>().score_sg;
@@ -1181,7 +1207,7 @@ struct Aligner {
                     job.buf = &buf;
                     if (tr_) fill_track_job_(job.tr, true, static_cast<size_t>(n_) + 16, lin);
                     fn(job);
-                    return score8_noted_(note8, static_cast<double>(job.score));
+                    return score16_noted_(note16, score8_noted_(note8, static_cast<double>(job.score)));
                 }
             }
             if constexpr (GM == GapModel::Linear) return score8_noted_(note8, score_linear_scalar<SGR>(buf));
@@ -1321,6 +1347,102 @@ struct Aligner {
         }
     }
 
+    // ── Score-only in proving int16 lanes (score16_kernel_impl.inl) ──────────────
+    // The int32 / int64 problems the a-priori narrowing refuses for int16 (narrow_score_:
+    // the D/X kernel's ramps and the worst-case path) run a saturating int16 kernel that
+    // proves its result or reports overflow; then the wide kernel runs and its score
+    // feeds the tier's predictor (score16_noted_).  One out-of-line call (score16_try in
+    // simd_levels.cpp), as score_i8_.  `first`: called before the a-priori narrowing
+    // (compute_score_impl_ orders the two; score16_try decides what runs there at gate 1:
+    // long linear rows of any integer type, int64).
+    // 1: the score in `out`; 0: not run; -1: held off or overflowed (note the wide score).
+    static double score16_noted_(bool note, double r) {
+        if constexpr (nw_is_int<T>) {
+            if (note) [[unlikely]] score16_note(kScore8Key, AM == AlignMode::Local, r);
+        }
+        return r;
+    }
+    [[gnu::noinline]] int score_i16p_(int backend, int mode, bool first, double& out) {
+        if constexpr (nw_is_int<T>) {
+            const auto f = level_kernels(backend).score16_try;
+            if (!f || !ib_.prepared()) return 0;
+            Score8Req q;
+            q.a = a_idx_.data(); q.m = m_;
+            q.b = b_idx_.data(); q.n = n_;
+            q.blk = blkT_; q.tbytes = static_cast<int>(sizeof(T)); q.nalpha = nalpha_;
+            q.go_a = params_->gap_open_a; q.ge_a = params_->gap_extend_a;
+            q.go_b = params_->gap_open_b; q.ge_b = params_->gap_extend_b;
+            q.smax_pos = static_cast<long long>(ib_.smax_pos);
+            q.smax_neg = static_cast<long long>(ib_.smax_neg);
+            q.backend = backend; q.mode = mode; q.am = static_cast<int>(AM);
+            q.linear = GM == GapModel::Linear; q.key = kScore8Key;
+            q.real = first ? 1 : 0;   // (the int8 tier's group size: here "before the a-priori narrowing")
+            int sc;
+            const int e = f(q, sc);
+            out = static_cast<double>(sc);
+            return e;
+        } else {
+            (void)backend; (void)mode; (void)first; (void)out;
+            return 0;
+        }
+    }
+
+    // ── The adaptive band (Global, Full; band_try in simd_levels.cpp) ────────────
+    // A Global problem with non-negative gap parameters, filled on a diagonal band whose
+    // width the tier then proves sufficient (the bound and the argument are at band_try;
+    // an integer problem runs in saturating int16 lanes where the score proves that too):
+    // the score is the full fill's, bit for bit; the path (band_viterbi_) is the
+    // Pointers class's, ties included.  On a decline nothing has changed and the caller
+    // runs its own fill.  Not run: tracked problems (per-row gaps), the scalar backend, and -- for paths -- a splitting Hirschberg mode (a
+    // different tie-break, and at float32 `hirschberg_pmax` a different score), Scores
+    // and rowwise tables (kept for reading).  One out-of-line call, as score_i8_.
+    static constexpr int kBandTkind = std::is_same_v<T, double> ? 0 : std::is_same_v<T, float> ? 1
+                                    : std::is_same_v<T, std::int16_t> ? 2 : std::is_same_v<T, std::int32_t> ? 3 : 4;
+    bool band_call_(int backend, double& out, std::vector<unsigned char>* hops) {
+        const int mode = band_mode();
+        if (mode == 0 || tr_ || m_ < 1 || n_ < 1) return false;
+        if (mode == 1 && std::min(m_, n_) < band_min_len()) return false;
+        const auto f = level_kernels(backend).band_try;
+        if (!f) return false;
+        BandReq q;
+        q.a = a_idx_.data(); q.m = m_;
+        q.b = b_idx_.data(); q.n = n_;
+        q.blk = blkT_; q.tkind = kBandTkind; q.nalpha = nalpha_;
+        q.go_a = params_->gap_open_a; q.ge_a = params_->gap_extend_a;
+        q.go_b = params_->gap_open_b; q.ge_b = params_->gap_extend_b;
+        q.linear = GM == GapModel::Linear; q.backend = backend; q.mode = mode;
+        q.hops = hops;
+        if constexpr (nw_is_int<T>) q.sat = sat_ ? 1 : 0;
+        q.workers = nw_concurrent_workers;
+        return f(q, out) == 1;
+    }
+    bool band_score_(int backend, double& out) {
+        if constexpr (AM == AlignMode::Global && AB == AlignBand::Full) return band_call_(backend, out, nullptr);
+        else { (void)backend; (void)out; return false; }
+    }
+    bool band_viterbi_() {
+        if constexpr (AM == AlignMode::Global && AB == AlignBand::Full) {
+            if (band_mode() == 0 || rowwise_full_) return false;
+            if (!tb_auto_ && tb_ == TracebackMode::Scores) return false;
+            const int backend = (backend_ == kBackendAuto) ? global_default_backend() : backend_;
+            if (backend == kBackendScalar) return false;
+            if (path_class_() != 0) return false;
+            double sc;
+            if (!band_call_(backend, sc, &hops_)) return false;
+            viterbi_score_ = static_cast<T>(sc);
+            best_i_ = m_; best_j_ = n_;
+            best_tbl_ = hops_.empty() ? TBTable::M
+                      : (hops_.back() == 1 ? TBTable::X : (hops_.back() == 2 ? TBTable::Y : TBTable::M));
+            tables_striped_ = false; pointers_ = false; dense_ = false; inter_w_ = 0;
+            hirschberg_ = true; grid_ = true;
+            grid_end_ = n_; grid_end_i_ = -1; grid_empty_ = false;
+            hb_start_i_ = 0; hb_start_j_ = 0;
+            return true;
+        } else {
+            return false;
+        }
+    }
+
     // ── The Viterbi fill at half the lane width (int32 -> int16, int64 -> int32) ──────
     // The path-producing counterpart of narrow_score_: an untracked Full integer problem
     // whose params fit the narrower type N and which passes N's own bound (the quarter
@@ -1391,6 +1513,7 @@ struct Aligner {
             na.dense_mode_ = dense_mode_;
             na.rowwise_full_ = false;
             na.tb_ = tb_; na.tb_auto_ = tb_auto_;
+            na.auto_scores_ok_ = false;   // codes to adopt, not int16 tables
             na.set_problem(a_idx_, b_idx_, *params_, 0, {}, {}, {}, sc.blk.data(), nullptr, &nb);
             // Where this type's `auto` takes Grid, the narrow run takes Grid too (an explicit
             // request), whatever its own `auto` would: int16 Local `auto` keeps Pointers
@@ -2456,6 +2579,43 @@ private:
         }
     }
 
+    // int16 `auto`, affine Full, a pair that does not split and would run the Pointers fill:
+    // the Scores fill instead (the striped score tables, read by the same walk -- the same
+    // score, path, ties and gradient: test_auto_scores.py), on AVX2, AVX-512, SSE4 and NEON.  The int16 Pointers kernel is the slow one of the two at every length measured
+    // (2026-12-16, own fills, path and hard gradient alike, pairs of +-10 % lengths, Scores /
+    // Pointers speed): nighthaven AVX2 protein Global 1.3-1.8x at L60-L400 (1 thread: L80
+    // 1.39, L130 1.61, L200 1.81, L300 1.55, L400 1.29; 6 threads: L100 1.49, L200 1.77, L400
+    // 1.34), Local 1.2-1.6x, DNA 1.3-1.9x; wloczykij sse4 (Piledriver) protein 1.38-1.49 at
+    // L160-L400, 1.40 at L100, DNA 1.3-1.45.  (spot, M1 NEON, 1 and 8 threads, traceback=
+    // "scores" against `auto`: 1.26-1.6; the build with it on, gatesad, 2026-12-17: protein L300
+    // paths 1.33-1.50x of 0.8.0 at 1 and 8 threads, L100 and the controls 1.00.)  Six bytes a cell where the codes took one, so
+    // only up to hb_cutoff rows and 2^18 cells (the range measured ends at L400).  Not for a
+    // tracked pair, the row-wise fill, the other semi-global ends (unmeasured), nor the
+    // narrowed run of an int32 / int64 pair (narrow_viterbi_ adopts codes, not T-typed
+    // tables: auto_scores_ok_).  AVX-512 (solace, 2026-12-17, protein L100-L300 and DNA L100,
+    // 1 and 8 threads): 1.01-1.28x, never below.  SSE2: unmeasured, Pointers stays.
+    bool auto_scores_ok_ = true;
+    static constexpr std::size_t kAutoScoresCells = std::size_t(1) << 18;
+    bool auto_scores_() const noexcept {
+        if constexpr (std::is_same_v<T, std::int16_t> && GM == GapModel::Affine && AB == AlignBand::Full) {
+            if (!tb_auto_ || !auto_scores_ok_ || tr_ || rowwise_full_ || m_ > hb_cutoff_) return false;
+            if constexpr (AM == AlignMode::Glocal) if (!sg_is_glocal_()) return false;
+            if ((static_cast<std::size_t>(m_) + 1) * (static_cast<std::size_t>(n_) + 1) > kAutoScoresCells) return false;
+            const TracebackMode rt = run_tb_();
+            if (!(is_hirschberg(rt) || rt == TracebackMode::Pointers)) return false;
+            if (hb_splits(rt, kAutoPointerCells, hb_cutoff_, m_, n_)) return false;
+            const int be = (backend_ == kBackendAuto) ? global_default_backend() : backend_;
+#if defined(__aarch64__) || defined(_M_ARM64)
+            return be != kBackendScalar;
+#else
+            return be == static_cast<int>(SimdLevel::Avx2) || be == static_cast<int>(SimdLevel::Sse4) ||
+                   be == static_cast<int>(SimdLevel::Avx512);
+#endif
+        } else {
+            return false;
+        }
+    }
+
     void ensure_viterbi_ptruf(DpBuffer& buf) const {
         if constexpr (GM == GapModel::Linear) {
             // The pointer / Hirschberg / Grid fills keep no H (they allocate their own).
@@ -2470,7 +2630,7 @@ private:
             // inside the recursion, and the whole point is that no O(m*n) table exists.
             if constexpr (AB == AlignBand::Full)
                 if ((tb_ == TracebackMode::Pointers || is_hirschberg(tb_) || tb_ == TracebackMode::Grid) &&
-                    !uses_rowwise_full()) return;
+                    !uses_rowwise_full() && !auto_scores_()) return;
             for (auto* v : {&buf.VM, &buf.VX, &buf.VY}) if (v->size() < sz_) v->resize(sz_);
         }
     }
@@ -3274,6 +3434,8 @@ private:
     // always_inline: resolved before the IPA inliner, so run_viterbi is main's one body.
     template <bool SGR>
     [[gnu::always_inline]] void run_viterbi_impl_(DpBuffer& buf) {
+        if constexpr (!SGR && AM == AlignMode::Global)
+            if (band_viterbi_()) return;        // a Global problem a proved diagonal band holds
         if constexpr (!SGR)
             if (narrow_viterbi_(buf)) return;   // an integer problem the narrower type holds
         // `auto` resolved to Grid where Grid does not apply: this run takes the previous
@@ -3384,7 +3546,8 @@ private:
         // Pointers is Full-affine only; banded/linear always keep score tables.
         // (a Hirschberg mode reaches here only for a short pair — see above)
         const bool use_ptr = (tb_ == TracebackMode::Pointers || is_hirschberg(tb_) ||
-                              tb_ == TracebackMode::Grid) && (AB == AlignBand::Full);
+                              tb_ == TracebackMode::Grid) && (AB == AlignBand::Full) &&
+                             !(!SGR && auto_scores_());   // int16 `auto`: the Scores fill
         if (backend == kBackendScalar) {
             if (use_ptr) viterbi_affine_ptr<SGR>(buf); else viterbi_affine<SGR>(buf);
             return;

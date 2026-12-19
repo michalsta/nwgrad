@@ -233,6 +233,21 @@ and int64 kernels are slower than SSE4's (the shared fills win further there); a
 the sweep only has square protein pairs and 22 x L DNA pairs, so a short-A shape
 (`la` under the lane count) is not separated from the alphabet effect.
 
+## The int16 proving tier: what is left (branch `proto/int16-proof`, 2026-12-16; AGENTS.md)
+
+- **AVX-512 and NEON are untimed, so the tier defaults to off there** (`score_int16p_default`).
+  Measure tier on / off (`_tuning.set_gate("score_int16", 0 / 1 / 2)`, one binary) on solace
+  and on spot (package `i16bd` in cudak's xarm farm is the scan kernel without the
+  linear-first routing; rebuild from the branch head) -- protein L3000, DNA L10000, linear
+  L1000, the short controls -- and set the default and the segment thresholds per level.
+- The thresholds (32 segments; 64 for linear-first) come from nighthaven (AVX2); sse4
+  already gains at half of them (wloczykij).  A per-level table would take L150-L300 there.
+- The per-residue gain bound in the a-priori `nw_int_bound_check` (the D/X int16 kernel for
+  protein to ~L3800, ~10 % over the scan), the scan kernel for the int8 tier's Global, and
+  int16 lanes for these problems' paths: untried.
+- The December rebench's other long cells are unaffected: protein L10000 Global (G past
+  32766) and anything scoring past 32767 run int32.
+
 ## Gate follow-ups from the 2026-11-04 rebench (AGENTS.md, "Two holes in the gates")
 
 - nighthaven (AVX2): DNA float32 linear Global L1000 loses 1.30x with full shared groups,
@@ -263,6 +278,32 @@ the sweep only has square protein pairs and 22 x L DNA pairs, so a short-A shape
   protein and DNA alike where the one-thread SSE budget is 12 MiB (protein L300 path int32
   0.77x of October). Which hardware the SSE table should follow is a decision to make
   before changing it (Westmere / Sandy Bridge unmeasured; cudak has no bench setup).
+
+## Gate follow-ups from the 2026-12-16 round (AGENTS.md, "The gates after 0.8.0")
+
+- **A narrowed Scores walk.** int16 `auto` runs the Scores fill (1.3-1.9x the Pointers one
+  at L60-L400), but an int32 / int64 pair narrowed onto int16 keeps Pointers, because the
+  wide aligner adopts codes.  Letting the narrow aligner walk its own tables (path, guide,
+  gradient counts are type-free) would give int32 batches the same gain.
+- **AVX-512 is unmeasured for all of it** (solace down): its int16 small-alphabet caps are
+  already off, its budgets (1024 / 1024) and `auto_scores_` are not touched.  SSE2 likewise.
+- **NEON: shipped 2026-12-17.**  The build with the int16 score caps (Local 17000 / Global
+  affine 100000 / Global linear 17000), the one-thread budget (3072 KiB) and the Scores fill
+  on (`gatesad`, f4e3859) was timed on spot against 0.8.0: DNA L100 int16 score 1.22-1.72x,
+  protein L300 int16 paths 1.33-1.50x, nothing else moved (simd_levels.hpp's NEON note).
+- DNA L1000 linear int16 score-only passes sit in one of two states on nighthaven (2.08 /
+  2.7 ms a pass of 3 * 10^7 cells) that swap between builds of this branch and main:
+  placement of the engine code against the score kernel, unresolved.
+- `int8_own_` / `run8_` decide in the worker: a group they send to own fills is one task of
+  W (or 32) pairs; 22 x 1000 linear Local loses 2.3x to the shared kernel at 1 thread.
+- int64 pairs that fit int16: NI is int32, whose groups win only to L130 on AVX2 (own fill,
+  chained to int16, 1.06-1.37x faster from L160 on DNA); no int16 groups for int64.
+- The DNA one-thread floor (`group_small_kb_1`, 16 MiB) was measured against the Pointers
+  own fill: against the Scores one, int16 Global loses 1.1-1.3x at L160-L300 on AVX2 (Local
+  still wins to L300).  The budget has no mode.
+- SSE with several threads (group_kb 1024) not re-measured: wloczykij at 8 threads was too
+  noisy (another user's jobs) to read.
+- fleetbench's warm-up (one pass) sits inside the CPU's ramp for passes of a few ms.
 
 ## Per-pair gradients stored contiguously (weighted_grad, grads)
 
@@ -423,3 +464,34 @@ Open before it can go in:
 - The +6 % user instructions on small calls: measure wall clock on nighthaven,
   solace and spot (pool vs `NWGRAD_THREAD_POOL=0` vs main) before deciding.
 - Windows: no fork handler; the path is untested at runtime there.
+
+## The adaptive band: what is left (branch `proto/adaptive-band`, 2026-12-17; AGENTS "The adaptive band")
+
+- **Levels timed after the branch (the merge, 2026-12-17).** AVX-512 (solace): fuzz_band
+  2000 batches at sse2..avx512, 0 differences; the fleet's lost cells and all 790 cells in
+  `rebench1215/solace-*abd.jsonl`.  NEON (spot under macOS, Homebrew gcc 16): band 0
+  against 1 on every Global fleet cell, DNA 1.8-9.6x at one thread, protein 1.00; on by
+  default since (`kBandModeDefault`).  Left: the 8-thread protein cells read 0.92-1.01
+  with a game running beside them -- re-read on a quiet spot, and under Fedora (the
+  wheel's gcc 14).
+- **Batches route float32 score-only pairs to the inter-pair score kernel first** (no cap
+  for float32 on AVX2), so Global L500-L1000 affine float32 pairs never reach the tier,
+  where L3000 gained 4.6-18x.  The planner would have to hold band candidates out of the
+  shared groups, and it cannot know which pairs are related: a probe per pair, or the
+  predictor's verdict per batch.
+- **Paths under a splitting Hirschberg** (`auto` affine Global past the pointer budget,
+  float32's `hirschberg_pmax`) keep their fill: another tie-break, and at float32 another
+  score.  A band Hirschberg, or `auto` preferring the band's Pointers-class path, is a
+  decision about results, not speed.
+- **The code table is a byte a band cell**: with 6 workers at L10000 the floating-type
+  paths went bandwidth-bound (declined past 32 MiB over the workers, 128 MiB for a lone one; one host).  Two bits
+  a cell (linear) or the dense fields would move that.
+- **Looked-up scores** (more than 8 letters in A, a general matrix: protein) run 3-5x
+  slower a band cell than compared codes; capped at 20 % of the table.  A gather on AVX2 /
+  AVX-512, or a profile blend past 8 letters, is unmeasured.
+- **The bound is the simple one** (per-residue best scores, one excursion): the fixtures'
+  16 % divergence needs 25-40 % of the table.  A bound from the band's own edge values
+  cannot beat it at an early exit; a seed heuristic could.
+- Local, glocal and the semi-global ends have no band.  The caps (`band_max_pct` and its
+  two factors, `band_min_len` 300) come from nighthaven alone (wloczykij only confirmed them).
+

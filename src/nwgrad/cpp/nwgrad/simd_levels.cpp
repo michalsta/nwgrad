@@ -190,6 +190,96 @@ bool score8_own_impl(const Score8Req& q) {
     return goa >= 0 && gob >= 0 && q.ge_a >= 0 && q.ge_b >= 0 &&
            goa + q.ge_a <= 127 && gob + q.ge_b <= 127;
 }
+
+// ── The int16 proving tier's gates and run (Aligner::score_i16p_) ─────────────────
+// The int8 tier's request (Score8Req; mode = score_int16p_mode).  The gain bound G: a
+// path's diagonal moves take distinct residues of A and distinct residues of B, so they
+// gain at most min(sum_i rmax(a_i), sum_j cmax(b_j)), rmax / cmax the largest
+// non-negative score in a residue's row / column of the block -- for related proteins
+// about half of min(m, n) * smax_pos, which is what brings BLOSUM62 at L3000 under 32766.
+int score16_try_impl(const Score8Req& q, int& score) {
+    const int mode = q.mode;
+    if (q.m < 1 || q.n < 1) return 0;
+    const int W = score_int16_lanes(q.backend);
+    if (mode == 1) {   // gate 1: what runs where (q.real: before the a-priori narrowing)
+        const int segs = (q.n + W - 1) / W;
+        if (q.real) {
+            // (int64 ahead of the narrowing: from twice the segments at 32 lanes -- AVX-512,
+            // solace, 2026-12-17, protein L1000 affine int64, 32 segments: 0.83-0.84 of the
+            // narrowed int16 run it displaced, Global and Local, 1 and 8 threads; L3000 1.65.)
+            const int first64 = W >= 32 ? 2 * kScoreInt16pMinSegs : kScoreInt16pMinSegs;
+            if (q.linear ? segs < kScoreInt16pLinearFirstSegs : (q.tbytes != 8 || segs < first64)) return 0;
+        } else if (segs < kScoreInt16pMinSegs) return 0;
+    }
+    const score16_fn fn = level_kernels(q.backend).score_i16p;
+    if (!fn || q.smax_pos < 0 || q.nalpha > 256) return 0;
+    if (q.smax_pos > 32767 || q.smax_neg > 32767) return 0;
+    const long long goa = q.linear ? 0 : static_cast<long long>(q.go_a);
+    const long long gob = q.linear ? 0 : static_cast<long long>(q.go_b);
+    const long long gea = static_cast<long long>(q.ge_a);
+    const long long geb = static_cast<long long>(q.ge_b);
+    if (goa < 0 || gob < 0 || gea < 0 || geb < 0 || goa + gea > 32767 || gob + geb > 32767) return 0;
+    // Per-thread scratch: the int16 block (cast per problem), the kernel's rows.
+    struct Scratch { std::vector<int16_t> blk, rows; };
+    static thread_local Scratch sc;
+    const int na = q.nalpha;
+    const std::size_t nn = static_cast<std::size_t>(na) * na;
+    sc.blk.resize(nn);
+    if (q.tbytes == 2) { const auto* s = static_cast<const int16_t*>(q.blk);
+                         for (std::size_t k = 0; k < nn; ++k) sc.blk[k] = s[k]; }
+    else if (q.tbytes == 4) { const auto* s = static_cast<const int32_t*>(q.blk);
+                         for (std::size_t k = 0; k < nn; ++k) sc.blk[k] = static_cast<int16_t>(s[k]); }
+    else if (q.tbytes == 8) { const auto* s = static_cast<const int64_t*>(q.blk);
+                         for (std::size_t k = 0; k < nn; ++k) sc.blk[k] = static_cast<int16_t>(s[k]); }
+    else return 0;
+    long long rmax[256], cmax[256];
+    for (int c = 0; c < na; ++c) rmax[c] = cmax[c] = 0;
+    for (int c = 0; c < na; ++c)
+        for (int d = 0; d < na; ++d) {
+            const long long v = sc.blk[static_cast<std::size_t>(c) * na + d];
+            if (v > rmax[c]) rmax[c] = v;
+            if (v > cmax[d]) cmax[d] = v;
+        }
+    long long ga = 0, gb = 0;
+    for (int i = 0; i < q.m; ++i) ga += rmax[q.a[i]];
+    for (int j = 0; j < q.n; ++j) gb += cmax[q.b[j]];
+    const long long gain = std::min(ga, gb);
+    const bool local = q.am == kScore8Local;
+    if (!local && gain > 32766) return 0;
+    Score16Pred& pr = score16_pred();
+    if (mode == 1) {
+        // Local with G < 32767 cannot overflow at all; else the last problem's rate decides.
+        const double r = pr.rate[q.key];
+        const bool hold = local ? (gain >= 32767 && r * static_cast<double>(gain) >= 32767.0 * 0.97)
+                                : r * (static_cast<double>(q.m) + q.n) >= 32768.0 * 0.97;
+        pr.g = static_cast<float>(gain); pr.len = static_cast<float>(q.m) + static_cast<float>(q.n);
+        if (hold) return -1;
+    }
+    Score16Job job{};
+    job.a = q.a; job.m = q.m;
+    job.b = q.b; job.n = q.n;
+    job.blk = sc.blk.data(); job.nalpha = na;
+    job.go_a = static_cast<int16_t>(goa); job.ge_a = static_cast<int16_t>(gea);
+    job.go_b = static_cast<int16_t>(gob); job.ge_b = static_cast<int16_t>(geb);
+    job.local = q.am;
+    job.linear = q.linear ? 1 : 0;
+    job.gain = static_cast<int>(std::min<long long>(gain, 32766));
+    {   // NWGRAD_INT16P_LAZYF=1: lazy-F for affine too (the A/B switch; the tests run both)
+        static const int64_t lazy = env_nonneg_int("NWGRAD_INT16P_LAZYF");
+        job.variant = lazy == 1 ? 1 : 0;
+    }
+    job.scratch = &sc.rows;
+    fn(job);
+    Score8Stats& st = score16_stats();
+    if (st.on.load(std::memory_order_relaxed)) {
+        st.runs.fetch_add(1, std::memory_order_relaxed);
+        if (job.overflow) st.overflows.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (job.overflow) return mode == 2 ? 0 : -1;
+    if (mode == 1) score16_note(q.key, local, static_cast<double>(job.score));
+    score = job.score;
+    return 1;
+}
 }   // namespace
 
 void register_level_common(SimdLevel l, int row_block, score8_fn score_i8) {
@@ -199,6 +289,11 @@ void register_level_common(SimdLevel l, int row_block, score8_fn score_i8) {
     k.score8_own = &score8_own_impl;
     k.level     = static_cast<int>(l);
     k.row_block = row_block;
+}
+void register_level_score16(SimdLevel l, score16_fn score_i16p) {
+    LevelKernels& k = level_table()[(int)l];
+    k.score_i16p  = score_i16p;
+    k.score16_try = &score16_try_impl;
 }
 void register_level_inter8(SimdLevel l, void (*inter_score_i8)(InterJobT<int8_t>&), int inter_w8) {
     LevelKernels& k = level_table()[(int)l];
@@ -216,4 +311,392 @@ void register_level_soft(SimdLevel l, inter_soft_fn inter_soft,
     k.inter_soft_f       = inter_soft_f;
     k.soft_pair_linear_f = soft_pair_linear_f;
     k.soft_pair_affine_f = soft_pair_affine_f;
+}
+
+// ── The adaptive band: an exact Global fill on a proved diagonal band ─────────────
+//
+// Out of line, here, as the int8 tier's gates (the engine units' inline budget).  The
+// kernel (band_kernel_impl.inl) fills the diagonals k = j - i in
+//     [min(0, D) - w, max(0, D) + w],   D = n - m,
+// and this proves the half-width w sufficient.
+//
+// THE BOUND.  A Global path from (0, 0) to (m, n) starts on diagonal 0 and ends on D.
+// Let it make q diagonal moves, h horizontal ones (gaps in A, the Y state: go_a, ge_a)
+// and v vertical ones (gaps in B, the X state: go_b, ge_b); h = n - q, v = m - q.  If it
+// visits a diagonal outside the band it reaches max(0, D) + w + 1 or min(0, D) - w - 1;
+// either way (h - v = D) it has
+//     h >= max(0, D) + w + 1,   v >= max(0, -D) + w + 1,   so  q <= K(w) = min(m, n) - w - 1,
+// and at least one run of each kind.  With every gap parameter >= 0 its gaps cost at
+// least  go_a + ge_a (n - q) + go_b + ge_b (m - q)  (one open per kind is the least a
+// path with gaps of that kind pays; the extends are exact).  Its q diagonal moves pair q
+// distinct residues of A with q distinct residues of B, so they gain at most
+// TopA(q), the sum of the q largest ra_i, ra_i = max over the letters c present in B of
+// s(a_i, c), and likewise at most TopB(q).  Hence a path that leaves the band and makes q
+// diagonal moves scores at most
+//     g(q) = min(TopA(q), TopB(q)) - go_a - go_b - ge_a (n - q) - ge_b (m - q),
+// and ANY path that leaves the band at most  U(w) = max over 0 <= q <= K(w) of g(q),
+// which does not grow with w.  (K(w) < 0: no path leaves the band.)
+//
+// THE PROOF OF A WIDTH.  A band fill's score is the best of the paths inside its band:
+// a lower bound s on the optimum, whatever its width.  Take
+//     w1 = the least w with U(w) + E < s.
+// Every path outside band w1 then scores below s, hence below the optimum, so the fill
+// of band w1 (or any wider) holds every optimal path: its score is the optimum, and --
+// the inequality being strict -- every cell and state on an optimal path holds the full
+// fill's value, every other in-band value is no greater than the full fill's.  A walk
+// that picks predecessors by the full walk's comparisons in the full walk's order
+// therefore picks the full walk's: the Pointers-class path, ties included.
+// So: one narrow fill for s (the probe), one fill at w1 (none if the probe was already
+// that wide), never a third to "check".  A poor s only makes w1 wider, never wrong.
+//
+// E, FLOATING TYPES.  The fill evaluates a path by rounded additions in the path's own
+// order, and rounding is monotone, so a fill's score is the largest of its paths'
+// evaluated scores.  An evaluated score differs from the real sum by at most the
+// accumulated rounding, E0 = (2 (m + n) + 6) u Vmax (two rounded operations a move, a
+// border's closed form, each off by at most u = eps / 2 of a magnitude <= Vmax =
+// (m + n + 2) * the largest |parameter|).  g is summed in double from the T-typed
+// parameters, off by no more than as much again for T = double.  E = (4 (m + n) + 16)
+// eps Vmax covers both with a factor to spare.  When every parameter is an integer and
+// Vmax is below the type's exact-integer range (2^24, 2^53) nothing rounds and E = 0;
+// likewise for the integer types (declined past 2^52, where double would round).
+//
+// INT16 LANES.  An integer problem first runs the same fills in SATURATING int16 lanes
+// (twice int32's lanes, four times int64's) when Gpos, the most any path can gain (the
+// positive parts of the per-letter bests, summed, the smaller of A's and B's), is at most
+// 32766 and every parameter fits int16.  The int8 tier's argument (score8_kernel_impl.inl)
+// at int16: every operation is monotone and clamps only at the bottom (nothing reaches
+// the top: no value exceeds Gpos), so a stored value S and the exact V satisfy
+// V <= S <= max(V, -32768 + Gpos).  A score S > Gpos - 32768 is therefore exact -- and a
+// valid lower bound for the width above.  For a path the walk's comparisons must come out
+// as the exact fill's: every cell and state on an optimal path holds V >= s - Gpos, so
+// with s - Gpos > Gpos - 32768 those are exact and exceed every clamped value, and an
+// off-path candidate (S <= max(V, -32768 + Gpos)) still loses or ties exactly as V does.
+// A score that fails its test re-runs in T's own lanes (an int16 problem in the
+// saturating regime has none: declined).
+namespace {
+
+// The predictor: per problem type (scalar type, gap model), process-wide -- a batch call's
+// workers are fresh threads, so per-thread state forgot every call's lesson (nighthaven,
+// protein L1000 Global, 6 threads: every call re-probed, 0.96 of the tier-off speed).
+// After a decline the next 1, 3, 7, ... 255 problems of the type skip the tier; a proof
+// clears it.  While the last verdict is a decline only ONE worker at a time may try
+// (`busy`): with the skip run out, every worker saw 0 at once and all of them probed
+// (nighthaven, protein L1000 Global score, a probe there costing half a pair: tries 3.5 %
+// of the pairs at 1 thread, 12 % at 6; 0.974 and 0.93 of the tier-off speed).  The
+// counters race benignly: they only decide whether a problem tries.
+struct BandPred { std::atomic<unsigned char> fails[10], skip[10], busy[10]; };
+inline BandPred& band_pred() noexcept { static BandPred p{}; return p; }
+
+template <class T> constexpr int band_tkind() {
+    return std::is_same_v<T, double> ? 0 : std::is_same_v<T, float> ? 1 : std::is_same_v<T, int16_t> ? 2
+         : std::is_same_v<T, int32_t> ? 3 : 4;
+}
+
+template <class T>
+struct BandScratch {
+    std::vector<unsigned char> ar, b, codes;
+    std::vector<T> rows;
+    std::vector<double> g;
+};
+
+template <class T>
+int band_run(BandReq& q, double& score) {
+    const int m = q.m, n = q.n, mode = q.mode;
+    if (m < 1 || n < 1) return 0;
+    const int mn = std::min(m, n);
+    const band_fn_t<T> fn = level_kernels(q.backend).template band_of<T>();
+    if (!fn) return 0;
+    const double goa = q.linear ? 0.0 : q.go_a, gob = q.linear ? 0.0 : q.go_b;
+    const double gea = q.ge_a, geb = q.ge_b;
+    if (!(goa >= 0 && gob >= 0 && gea >= 0 && geb >= 0)) return 0;
+    const T tgoa = static_cast<T>(goa), tgob = static_cast<T>(gob), tgea = static_cast<T>(gea), tgeb = static_cast<T>(geb);
+    const int key = band_tkind<T>() * 2 + (q.linear ? 1 : 0);
+    BandPred& pr = band_pred();
+    struct Busy {   // the one try allowed while the type's last verdict is a decline
+        std::atomic<unsigned char>* b = nullptr;
+        ~Busy() { if (b) b->store(0, std::memory_order_relaxed); }
+    } busy;
+    if (mode == 1) {
+        const unsigned char sk = pr.skip[key].load(std::memory_order_relaxed);
+        if (sk > 0) { pr.skip[key].store(static_cast<unsigned char>(sk - 1), std::memory_order_relaxed); return 0; }
+        if (pr.fails[key].load(std::memory_order_relaxed) > 0) {
+            if (pr.busy[key].exchange(1, std::memory_order_relaxed)) return 0;
+            busy.b = &pr.busy[key];
+        }
+    }
+    const int D = n - m;
+    const double full_cells = static_cast<double>(m) * n;
+    // The cells of band w against the table's: the band holds about (hi - lo + 1) / 2
+    // slots on each of m + n anti-diagonals.
+    auto frac = [&](int w) {
+        return (2.0 * w + std::abs(D) + 1) * 0.5 * (static_cast<double>(m) + n) / full_cells;
+    };
+    double max_frac = mode == 2 ? 1e300 : band_max_pct() / 100.0;
+    // The probe's half-width: wide enough to follow the drift of scattered indels
+    // (a random walk: ~sqrt(L)), narrow enough to cost a few percent of the table.
+    const int wcap = std::max(m, n) + 1;
+    int w = std::min(wcap, std::max(8, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(mn))))));
+    BandStats& st = band_stats();
+    const bool counting = st.on.load(std::memory_order_relaxed);
+    auto decline = [&]() {
+        if (mode == 1) {
+            unsigned char f = pr.fails[key].load(std::memory_order_relaxed);
+            if (f < 8) ++f;
+            pr.fails[key].store(f, std::memory_order_relaxed);
+            pr.skip[key].store(static_cast<unsigned char>((1u << f) - 1), std::memory_order_relaxed);   // 1, 3, ... 255
+        }
+        if (counting) st.declined.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    };
+    if (counting) {
+        st.tries.fetch_add(1, std::memory_order_relaxed);
+        st.full_cells.fetch_add(static_cast<long long>(full_cells), std::memory_order_relaxed);
+    }
+
+
+    static thread_local BandScratch<T> sc;
+    const T* blk = static_cast<const T*>(q.blk);
+    const std::size_t N = static_cast<std::size_t>(q.nalpha);
+    // Letter counts; the codes, A reversed, both padded by a vector (64 lanes at most).
+    constexpr std::size_t kPad = 64;
+    long long ca[256] = {}, cb[256] = {};
+    sc.ar.assign(static_cast<std::size_t>(m) + kPad, 0);
+    sc.b.assign(static_cast<std::size_t>(n) + kPad, 0);
+    for (int i = 0; i < m; ++i) { const unsigned char c = q.a[i]; ++ca[c]; sc.ar[static_cast<std::size_t>(m - 1 - i)] = c; }
+    for (int j = 0; j < n; ++j) { const unsigned char c = q.b[j]; ++cb[c]; sc.b[static_cast<std::size_t>(j)] = c; }
+    // The parameters' facts: per-letter best partners, the largest magnitude, whether
+    // everything is an integer, whether the matrix is match / mismatch on these letters.
+    double ra[256], rb[256];
+    double amax = std::max(goa + gea, gob + geb);
+    bool integral = goa == std::floor(goa) && gob == std::floor(gob) && gea == std::floor(gea) && geb == std::floor(geb);
+    bool have_match = false, have_mis = false, two_valued = true;
+    T s_match = T(0), s_mis = T(0);
+    for (std::size_t c = 0; c < N; ++c) { ra[c] = -1e300; rb[c] = -1e300; }
+    for (std::size_t c = 0; c < N; ++c) {
+        if (!ca[c]) continue;
+        for (std::size_t d = 0; d < N; ++d) {
+            if (!cb[d]) continue;
+            const T tv = blk[c * N + d];
+            const double v = static_cast<double>(tv);
+            if (!(std::abs(v) <= 1e300)) return decline();   // inf or NaN: no bound
+            ra[c] = std::max(ra[c], v);
+            rb[d] = std::max(rb[d], v);
+            amax = std::max(amax, std::abs(v));
+            integral = integral && v == std::floor(v);
+            if (c == d) { if (!have_match) { have_match = true; s_match = tv; } else if (tv != s_match) two_valued = false; }
+            else        { if (!have_mis)   { have_mis = true;   s_mis = tv; }   else if (tv != s_mis)   two_valued = false; }
+        }
+    }
+    if (!(amax <= 1e300)) return decline();
+    const double L = static_cast<double>(m) + n;
+    const double vmax = (L + 2) * amax;
+    double E = 0.0;
+    if constexpr (std::is_floating_point_v<T>) {
+        const double exact = std::is_same_v<T, float> ? 16777216.0 : 9007199254740992.0;
+        if (!(integral && vmax < exact))
+            E = (4 * L + 16) * static_cast<double>(std::numeric_limits<T>::epsilon()) * vmax;
+    } else {
+        if (!(vmax < 4503599627370496.0)) return decline();
+    }
+    // g(q), q = 0 .. mn: letters by falling best partner, taken count by count.
+    sc.g.resize(static_cast<std::size_t>(mn) + 1);
+    {
+        const double c0 = -goa - gob - gea * n - geb * m, slope = gea + geb;
+        auto tops = [&](const long long* cnt, const double* r, bool first) {
+            int order[256]; int k = 0;
+            for (std::size_t c = 0; c < N; ++c) if (cnt[c]) order[k++] = static_cast<int>(c);
+            std::sort(order, order + k, [&](int x, int y) { return r[x] > r[y]; });
+            double top = 0.0; int qq = 0;
+            if (first) sc.g[0] = c0;
+            for (int o = 0; o < k && qq < mn; ++o)
+                for (long long r2 = 0; r2 < cnt[order[o]] && qq < mn; ++r2) {
+                    top += r[order[o]]; ++qq;
+                    const double v = top + c0 + slope * qq;
+                    if (first) sc.g[static_cast<std::size_t>(qq)] = v;
+                    else sc.g[static_cast<std::size_t>(qq)] = std::min(sc.g[static_cast<std::size_t>(qq)], v);
+                }
+        };
+        tops(ca, ra, true);
+        tops(cb, rb, false);
+    }
+    // The least w with U(w) + E < s: U(w) is the running maximum of g over q <= mn - w - 1,
+    // so w1 = mn - (the first q with g(q) + E >= s), 0 when there is none below mn.
+    auto width_for = [&](double s) {
+        int qf = mn;
+        for (int qq = 0; qq < mn; ++qq)
+            if (!(sc.g[static_cast<std::size_t>(qq)] + E < s)) { qf = qq; break; }
+        return mn - qf;
+    };
+
+    // Integers: saturating int16 lanes where the score proves the run (see above the
+    // namespace: "INT16 LANES").  Gpos: the most any path gains.
+    bool sat16 = false;
+    double gpos = 0.0;
+    if constexpr (std::is_integral_v<T>) {
+        double ga = 0.0, gb = 0.0;
+        for (std::size_t c = 0; c < N; ++c) {
+            if (ca[c]) ga += static_cast<double>(ca[c]) * std::max(ra[c], 0.0);
+            if (cb[c]) gb += static_cast<double>(cb[c]) * std::max(rb[c], 0.0);
+        }
+        gpos = std::min(ga, gb);
+        sat16 = gpos <= 32766.0 && amax <= 32767.0 && level_kernels(q.backend).band_i16 != nullptr &&
+                (sizeof(T) > 2 || q.sat);
+    }
+    if (std::is_same_v<T, int16_t> && q.sat && !sat16) return decline();   // the plain kernel cannot run it
+
+    struct Ends { unsigned char* codes; std::size_t cstride; int lo; int end_state; };
+    Ends ends{nullptr, 0, 0, 0};
+    // How the kernel gets its substitution scores: compared codes (a match / mismatch
+    // matrix on these letters), a profile row per letter of A (up to 8), or looked up.
+    unsigned char la[8]; int nla = 0, nla_all = 0;
+    for (std::size_t c = 0; c < N; ++c) if (ca[c]) { if (nla < 8) la[nla++] = static_cast<unsigned char>(c); ++nla_all; }
+    const int subk = (two_valued && have_match && have_mis) ? 1 : (nla_all <= 8 ? 2 : 0);
+    if (subk == 0 && mode != 2) max_frac *= kBandLookupPctOfMax / 100.0;
+    if (std::is_integral_v<T> && !q.linear && mn < kBandAffineIntLong && mode != 2)
+        max_frac *= kBandAffineIntPctOfMax / 100.0;
+    // The probe must be cheap against what it can save: at most half the budget, a quarter
+    // when its scores are looked up (that band cell runs 3-5x slower).
+    if (frac(w) > (subk == 0 ? 0.25 : 0.5) * max_frac) return decline();
+    // One fill of band ww with kernel type K (K = T, or int16_t saturating); the score as a double.
+    auto fill_k = [&]<class K>(int ww, bool codes, bool sat) -> double {
+        static thread_local std::vector<K> rows, kblk, kprof;
+        const K* bk;
+        if constexpr (std::is_same_v<K, T>) bk = blk;
+        else {
+            kblk.resize(N * N);
+            for (std::size_t k = 0; k < N * N; ++k)
+                kblk[k] = static_cast<K>(std::clamp<double>(static_cast<double>(blk[k]), -32767.0, 32767.0));
+            bk = kblk.data();
+        }
+        BandJob<K> job{};
+        job.ar = sc.ar.data(); job.m = m;
+        job.b = sc.b.data(); job.n = n;
+        job.blk = bk; job.nalpha = q.nalpha;
+        job.go_a = static_cast<K>(goa); job.ge_a = static_cast<K>(gea);
+        job.go_b = static_cast<K>(gob); job.ge_b = static_cast<K>(geb);
+        job.linear = q.linear ? 1 : 0;
+        job.sat = sat ? 1 : 0;
+        job.sub = subk;
+        job.s_match = static_cast<K>(s_match); job.s_mis = static_cast<K>(s_mis);
+        if (subk == 2) {   // a profile row per letter of A
+            const std::size_t ps = static_cast<std::size_t>(n) + kPad;
+            kprof.assign(ps * static_cast<std::size_t>(nla), K(0));
+            for (int k = 0; k < nla; ++k) {
+                const K* row = bk + static_cast<std::size_t>(la[k]) * N;
+                K* pr = kprof.data() + ps * static_cast<std::size_t>(k);
+                for (int j = 0; j < n; ++j) pr[j] = row[q.b[j]];
+                job.prof_code[k] = la[k];
+            }
+            job.prof = kprof.data(); job.prof_stride = ps; job.nprof = nla;
+        }
+        job.scratch = &rows;
+        const int wr = std::max(1, std::min(ww, wcap));
+        job.lo = std::min(0, D) - wr; job.hi = std::max(0, D) + wr;
+        if (codes) {
+            const std::size_t wd = static_cast<std::size_t>((job.hi - job.lo) / 2 + 1);
+            job.cstride = wd + kPad;
+            const std::size_t need = (static_cast<std::size_t>(m) + n + 1) * job.cstride + kPad;
+            if (std::is_floating_point_v<T> && mode != 2 &&
+                need * static_cast<std::size_t>(std::max(1, q.workers)) > kBandFloatCodeBytes * (q.workers > 1 ? 1 : 4)) return -1e300;
+            if (sc.codes.size() < need) sc.codes.resize(need);
+            job.codes = sc.codes.data();
+        } else {
+            job.codes = nullptr; job.cstride = 0;
+        }
+        level_kernels(q.backend).template band_of<K>()(job);
+        if (counting) {
+            st.fills.fetch_add(1, std::memory_order_relaxed);
+            st.band_cells.fetch_add(static_cast<long long>(frac(wr) * full_cells), std::memory_order_relaxed);
+        }
+        ends = Ends{job.codes, job.cstride, job.lo, job.end_state};
+        return static_cast<double>(job.score);
+    };
+    // A fill whose result is exact: int16 lanes when the score clears the test, else T's own.
+    auto fill = [&](int ww, bool codes) -> double {
+        if constexpr (std::is_integral_v<T>) {
+            if (sat16) {
+                const double s16 = fill_k.template operator()<int16_t>(ww, codes, true);
+                if (s16 > (codes ? 2.0 : 1.0) * gpos - 32768.0) return s16;
+                if (std::is_same_v<T, int16_t>) return -1e300;   // (a saturating-regime int16 problem: no plain run)
+                sat16 = false;                                  // this problem's scores sit too low: T's lanes from here on
+            }
+        }
+        return fill_k.template operator()<T>(ww, codes, false);
+    };
+    (void)tgoa; (void)tgob; (void)tgea; (void)tgeb; (void)fn;
+
+    const bool want_path = q.hops != nullptr;
+    double spent = 0.0, sfin = 0.0;
+    int w_final = -1;
+    for (;;) {
+        const double s = fill(w, false);
+        if (s == -1e300) return decline();
+        spent += frac(w);
+        sfin = s;
+        const int w1 = width_for(s);
+        if (w1 <= w) { w_final = w1; if (want_path) sfin = fill(w1, true); break; }
+        if (w1 >= wcap && mode != 2) return decline();
+        if (spent + frac(w1) <= max_frac) { w_final = w1; sfin = fill(w1, want_path); break; }
+        // The lower bound may be the probe's fault (a band too narrow for the true path):
+        // one wider probe, if it is still cheap; otherwise the full fill.
+        if (4 * w < w1 && spent + frac(4 * w) <= 0.25 * max_frac) { w *= 4; continue; }
+        return decline();
+    }
+    if (sfin == -1e300) return decline();
+    if (counting) {
+        st.proved.fetch_add(1, std::memory_order_relaxed);
+        st.last_w.store(w_final, std::memory_order_relaxed);
+    }
+    if (mode == 1) pr.fails[key].store(0, std::memory_order_relaxed);
+    score = sfin;
+    if (want_path) {
+        // The walk of walk_affine / the linear code walk over the band's bytes.
+        std::vector<unsigned char>& hops = *q.hops;
+        hops.clear();
+        hops.reserve(static_cast<std::size_t>(m) + n);
+        const int lo = ends.lo;
+        int i = m, j = n, stt = ends.end_state;
+        while (i > 0 || j > 0) {
+            if (i == 0) { hops.insert(hops.end(), static_cast<std::size_t>(j), 2); break; }
+            if (j == 0) { hops.insert(hops.end(), static_cast<std::size_t>(i), 1); break; }
+            const int t = i + j, p = (t - lo) & 1;
+            const unsigned char c = ends.codes[static_cast<std::size_t>(t) * ends.cstride +
+                                              static_cast<std::size_t>((j - i - lo - p) / 2)];
+            if (q.linear) {
+                hops.push_back(c);
+                if (c == 0) { --i; --j; } else if (c == 1) --i; else --j;
+            } else {
+                hops.push_back(static_cast<unsigned char>(stt));
+                if (stt == 0)      { stt = c & 3; --i; --j; }
+                else if (stt == 1) { stt = (c >> 2) & 3; --i; }
+                else               { stt = c >> 4; --j; }
+            }
+        }
+        std::reverse(hops.begin(), hops.end());
+    }
+    return 1;
+}
+
+int band_try_impl(BandReq& q, double& score) {
+    switch (q.tkind) {
+    case 0: return band_run<double>(q, score);
+    case 1: return band_run<float>(q, score);
+    case 2: return band_run<int16_t>(q, score);
+    case 3: return band_run<int32_t>(q, score);
+    default: return band_run<int64_t>(q, score);
+    }
+}
+}   // namespace
+
+void band_pred_reset() noexcept {
+    BandPred& p = band_pred();
+    for (auto& x : p.fails) x.store(0, std::memory_order_relaxed);
+    for (auto& x : p.skip) x.store(0, std::memory_order_relaxed);
+    for (auto& x : p.busy) x.store(0, std::memory_order_relaxed);
+}
+void register_level_band(SimdLevel l, band_fn_t<double> d, band_fn_t<float> f, band_fn_t<int16_t> i16,
+                         band_fn_t<int32_t> i32, band_fn_t<int64_t> i64) {
+    LevelKernels& k = level_table()[(int)l];
+    k.band_d = d; k.band_f = f; k.band_i16 = i16; k.band_i32 = i32; k.band_i64 = i64;
+    k.band_try = &band_try_impl;
 }
