@@ -171,7 +171,8 @@ def test_old_and_new_grouping_identical(t, grad, mode, gm, level):
 def test_score_only_plan_keeps_the_gated_groups(t, mode, level):
     """Score only: a group past inter_score_ok's cell cap runs its pairs' own fills.  The
     regrouping must not move pairs from there to the shared kernel: every old group past
-    the cap is kept as it was, and the rest are regrouped among themselves."""
+    the cap is kept as it was (pairs under 2^18 cells: longer ones become tasks of their
+    own, the next test), and the rest are regrouped among themselves."""
     from nwgrad.matrices import BLOSUM62
     rng = np.random.default_rng(7)
     aa = list("ACDEFGHIKLMNPQRSTVWY")
@@ -211,3 +212,30 @@ def test_score_only_plan_keeps_the_gated_groups(t, mode, level):
             b.score_and_grad(keep_paths=False)
             out.append(np.asarray(b.scores()).tobytes())
     assert out[0] == out[1]
+
+
+
+@pytest.mark.parametrize("level", LEVELS)
+def test_score_only_plan_long_gated_pairs_are_own_tasks(level):
+    """Score only, pairs of 2^18 cells and more: a group past the cell cap leaves the plan's
+    groups -- its pairs are own-fill tasks, one each (a batch of few long pairs scales with
+    the threads that way) -- and the scores are the ungated plan's."""
+    rng = np.random.default_rng(11)
+    n = 24
+    A = ["".join(rng.choice(list("ACGT"), int(k))) for k in rng.integers(560, 640, n)]
+    B = ["".join(rng.choice(list("ACGT"), int(k))) for k in rng.integers(560, 640, n)]
+    m = np.where(np.eye(4, dtype=bool), 2.0, -3.0)
+    p = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet="ACGT"), 5.0, 2.0, 5.0, 2.0)
+    b = CLS["int16"](A, B, p, mode="local", grad_mode="none", n_threads=1, kernel=level)
+    with _tuning.override(inter_group_tiles=1, inter_score_small_cells=None, inter_score_gather_cells=None):
+        old = b._inter_groups(score_only=True)
+        b.score_and_grad(keep_paths=False)
+        ref = np.asarray(b.scores()).tobytes()
+    if not old:
+        pytest.skip("no shared groups at this level")
+    with _tuning.override(inter_group_tiles=1, inter_score_small_cells=1, inter_score_gather_cells=1):
+        assert b._inter_groups(score_only=True) == []
+        elig, other, ngroups = b._inter_plan(score_only=True)
+        assert elig == 0 and other == n and ngroups == 0
+        b.score_and_grad(keep_paths=False)
+        assert np.asarray(b.scores()).tobytes() == ref

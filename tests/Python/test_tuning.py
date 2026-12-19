@@ -25,10 +25,11 @@ OWN = dict(inter_group_bytes=0, inter_soft_bytes=0, inter_score_gather_cells=0,
            soft_f32_min_cells=0,   # (float32 at any size, as with the gate off: one precision)
            inter_min_fill=100,
            soft_ckpt_rows=0, soft_ckpt_min_bytes=0,   # (soft only: the hard results below ignore them)
-           soft_double_ftz=0, soft_guide_defer=0, score_int8=0, inter_score_small_cells=0,
+           soft_double_ftz=0, soft_guide_defer=0, score_int8=0, score_int16=0, inter_score_small_cells=0,
            inter_score_int8=0, score_int8_min_segs=0,
            inter_profile_bytes=0,   # (the protein lookup's form: gathered, not the profile)
-           inter_group_tiles=1)
+           inter_group_tiles=1,
+           band_global=0, band_min_len=0, band_max_pct=0)   # (the adaptive band: never)
 # Every gate off: the shared fill wherever it can run, the striped linear kernel always.
 OFF = {g: None for g in OWN}
 
@@ -123,7 +124,10 @@ def test_kept_paths_keep_the_byte_budget():
     A, B = _pairs(64, 400, 401, seed=3)
     b = nwgrad.SeqPairBatch(A, B, _params(), n_threads=2, grad_mode="none")
     assert b._inter_plan()[:2] == [0, len(A)]
-    elig, other, _ = b._inter_plan(score_only=True)
+    # (score only: no byte budget -- with the score kernel's own cell cap lifted, whose
+    # groups past it are own-fill pairs in the plan, every pair shares)
+    with _tuning.override(inter_score_gather_cells=None):
+        elig, other, _ = b._inter_plan(score_only=True)
     assert elig > 0 and elig + other == len(A)
     ref = nwgrad.SeqPairBatch(A, B, _params(), n_threads=2, grad_mode="none")
     ref.fill = "striped"
