@@ -1,0 +1,290 @@
+// ── The diagonal band, filled along anti-diagonals (Global, Full; the adaptive band) ──
+//
+// #include'd once per ISA level inside the level namespace (level_common.inc, the band
+// unit: level_<name>_band.cpp).  The Global recurrence restricted to the diagonals
+// k = j - i in [lo, hi] (lo <= min(0, n - m), hi >= max(0, n - m)); every cell outside
+// reads as the sentinel.  The caller (band_try / band_path in simd_levels.cpp) proves
+// that no path leaving the band reaches the score found, so the score -- and, in the
+// code variant, every direction byte the walk reads -- is the full fill's.
+//
+// Layout.  Anti-diagonal t = i + j holds the cells k = lo + 2e + p, p = (t - lo) & 1,
+// in slot e.  A cell's three predecessors sit one or two anti-diagonals back, at fixed
+// offsets:
+//     (i-1, j-1)  anti-diagonal t-2, slot e
+//     (i,   j-1)  anti-diagonal t-1, slot e - 1 + p      (the horizontal move, Y)
+//     (i-1, j  )  anti-diagonal t-1, slot e + p          (the vertical move, X)
+// so no cell depends on another of its own vector: no lazy-F, no prefix scan, no carry,
+// and the operations per cell are the scalar fill's, in its order -- bit-identical for
+// every T, floating included.  Along a slot run i falls and j rises, so the codes come
+// from A REVERSED (job.ar[x] = a[m - 1 - x]) and B forward, both contiguous.
+//
+// Substitution scores: job.sub == 1 compares the two code vectors and blends the match /
+// mismatch score (a matrix with one diagonal and one off-diagonal value); 2 (few letters
+// in A) blends, per letter of A, that letter's profile row along B (contiguous in j);
+// 0 looks the slot run's scores up into a row first, scalar (the anti-diagonal walks A
+// and B at once, so no single profile row is contiguous along it).
+//
+// Score only keeps D = max(M, X, Y) and X, Y of two anti-diagonals: the D/X form of
+// score_kernel_impl.inl (both opens >= 0, the caller's precondition: an open from the
+// state's own table is dominated by its extension, so opening from D gives the value of
+// opening from max(M, Y) / max(M, X), bit for bit).  The code variant keeps M, X, Y apart
+// and records Pointers' byte, M | X << 2 | Y << 4, from the same comparison chain
+// (pick_code_mx, as kernels_pointers_impl.inl): Aligner::viterbi_affine_ptr is the
+// reference.  Linear: one table; the code is viterbi_linear_ptr's (0 diagonal, 1 up,
+// 2 left; diagonal before up before left on ties).
+//
+// Slots outside the table (i or j out of range) and outside the band hold the sentinel
+// where a later cell reads them: the two slots on either side of each anti-diagonal's
+// run are rewritten after it (a run moves by at most one slot a step, and a read reaches
+// one slot past a run, two anti-diagonals later at most).  The vector loop overruns its
+// run's top by up to W - 1 slots; those are never read before they are rewritten.
+// Integers: every value an overrun slot can take is formed from sentinels and earlier
+// values by the recurrence's own steps, so the quarter rule (scalar_traits.hpp) covers it
+// as it covers the full fill's unreachable cells.  Sat (int16): every add and subtract
+// clamps at the bottom and the sentinel is lowest(); the caller proves the result from
+// the score (band_try: the int8 tier's argument at int16).
+
+#ifndef NWGRAD_LEVEL_NS
+#  error "band_kernel_impl.inl must be included inside a level namespace by a level TU"
+#endif
+
+// where(a == b, dst) = val and where(a < b, dst) = val.  Under clang at AVX-512 the
+// std::simd mask of a 64-bit lane does not compile (kernels_impl.inl, "AVX-512/clang
+// std::simd mask workaround"): those go through its avx512d_* substitutes.
+template <class V>
+static inline void band_set_eq(V& dst, const V& a, const V& b, const V& val) {
+#if defined(__clang__) && defined(__AVX512F__) && !defined(NWGRAD_STD_SIMD_AVX512_MASK_OK)
+    if constexpr (sizeof(typename V::value_type) == 8) dst = avx512d_blend(avx512d_eq(a, b), dst, val);
+    else stdx::where(a == b, dst) = val;
+#else
+    stdx::where(a == b, dst) = val;
+#endif
+}
+template <class V>
+static inline void band_set_lt(V& dst, const V& a, const V& b, const V& val) {
+#if defined(__clang__) && defined(__AVX512F__) && !defined(NWGRAD_STD_SIMD_AVX512_MASK_OK)
+    if constexpr (sizeof(typename V::value_type) == 8) dst = avx512d_blend(avx512d_gt(b, a), dst, val);
+    else stdx::where(a < b, dst) = val;
+#else
+    stdx::where(a < b, dst) = val;
+#endif
+}
+
+// pick_code_mx (kernels_pointers_impl.inl), with the same substitute.
+template <class V>
+[[gnu::always_inline]] static inline V band_pick(const V& mx, const V& m, const V& x, const V& y,
+                                                 const V& vzero, const V& vone, const V& vtwo) {
+#if defined(__clang__) && defined(__AVX512F__) && !defined(NWGRAD_STD_SIMD_AVX512_MASK_OK)
+    if constexpr (sizeof(typename V::value_type) == 8) {
+        V k = avx512d_blend(avx512d_ge(x, y), vtwo, vone);
+        return avx512d_blend(avx512d_eq(mx, m), k, vzero);
+    } else {
+        return pick_code_mx(mx, m, x, y, vzero, vone, vtwo);
+    }
+#else
+    return pick_code_mx(mx, m, x, y, vzero, vone, vtwo);
+#endif
+}
+
+template <class T, bool Linear, bool Codes, int Sub, bool Sat>
+static void band_antidiag(BandJob<T>& job) {
+    using V = stdx::native_simd<T>;
+    constexpr int W = static_cast<int>(V::size());
+    constexpr T NINF = nw_ninf_s<T, Sat>;
+    constexpr int PADL = 2;
+    const int m = job.m, n = job.n, lo = job.lo, hi = job.hi;
+    const int Wd = (hi - lo) / 2 + 1;
+    const std::size_t rowsz = static_cast<std::size_t>(PADL + Wd + W + 2);
+    // Rows: three generations of each kept table (the oldest is the one being written),
+    // then the looked-up scores.
+    constexpr int kTables = Linear ? 1 : 3;
+    const std::size_t need = rowsz * (3 * kTables + 1) + 2 * W;
+    std::vector<T>& sc = *job.scratch;
+    if (sc.size() < need) sc.resize(need);
+    std::fill(sc.begin(), sc.begin() + static_cast<std::ptrdiff_t>(rowsz * 3 * kTables), NINF);
+    // The looked-up scores start at zero: the vector loop reads up to W - 1 slots past a
+    // run, and the scratch is reused -- a stale sentinel there (an earlier problem's table
+    // row) added to a sentinel overflowed int16 in those never-read lanes (UBSan).
+    std::fill(sc.begin() + static_cast<std::ptrdiff_t>(rowsz * 3 * kTables), sc.begin() + static_cast<std::ptrdiff_t>(need), T(0));
+    T* base = sc.data() + PADL;
+    // g[q][tb]: generation q (0 = t being written, 1 = t-1, 2 = t-2) of table tb
+    // (affine score only: D, X, Y; affine codes: M, X, Y; linear: H).
+    T* g[3][3];
+    for (int q = 0; q < 3; ++q)
+        for (int tb = 0; tb < kTables; ++tb)
+            g[q][tb] = base + rowsz * static_cast<std::size_t>(q * kTables + tb);
+    T* sbuf = base + rowsz * static_cast<std::size_t>(3 * kTables);
+
+    const T go_a = job.go_a, ge_a = job.ge_a, go_b = job.go_b, ge_b = job.ge_b;
+    const V vgoA(go_a), vgeA(ge_a), vgoB(go_b), vgeB(ge_b);
+    const V vmatch(job.s_match), vmis(job.s_mis);
+    [[maybe_unused]] const V vzero(T(0)), vone(T(1)), vtwo(T(2)), v4(T(4)), v8(T(8)), v16(T(16)), v32(T(32));
+    const unsigned char* ar = job.ar;
+    const unsigned char* bb = job.b;
+    const T* blk = job.blk;
+    const std::size_t nalpha = static_cast<std::size_t>(job.nalpha);
+    // Sub 2: one profile row per letter of A (job.prof, row k for code job.prof_code[k]).
+    [[maybe_unused]] const T* prof = job.prof;
+    [[maybe_unused]] const std::size_t pstride = job.prof_stride;
+    [[maybe_unused]] const int nprof = job.nprof;
+    [[maybe_unused]] V vcode[8];
+    if constexpr (Sub == 2) for (int k = 0; k < 8; ++k) vcode[k] = V(static_cast<T>(job.prof_code[k]));
+    const auto ld = [](const T* p) { V v; v.copy_from(p, stdx::element_aligned); return v; };
+    const auto st = [](T* p, const V& v) { v.copy_to(p, stdx::element_aligned); };
+    const auto ldc = [](const unsigned char* p) { V v; v.copy_from(p, stdx::element_aligned); return v; };
+
+    // A border cell's value, as the scalar fills form it; the saturating regime clamps it
+    // at the bottom, as every other value.
+    const auto border = [](T go, T ge, int t) -> T {
+        if constexpr (Sat) {
+            const long long v = -(static_cast<long long>(go) + static_cast<long long>(t) * ge);
+            return static_cast<T>(std::max<long long>(v, std::numeric_limits<T>::lowest()));
+        } else {
+            return static_cast<T>(-(go + static_cast<T>(t) * ge));
+        }
+    };
+    // Anti-diagonal 0: the cell (0, 0), into generation 1 (the first step writes 0, reads 1 and 2).
+    {
+        const int p = (0 - lo) & 1;
+        const int e = (0 - lo - p) / 2;
+        g[1][0][e] = T(0);   // D, M or H; X and Y stay the sentinel
+        if constexpr (Codes) job.codes[static_cast<std::size_t>(e)] = 3;
+    }
+
+    for (int t = 1; t <= m + n; ++t) {
+        const int p = (t - lo) & 1;
+        const int kmin = std::max({lo, -t, t - 2 * m});
+        const int kmax = std::min({hi, t, 2 * n - t});
+        const int e_lo = (kmin - lo - p + 1) >> 1;
+        const int e_hi = (kmax - lo - p) >> 1;
+        const int i0 = (t - lo - p) / 2;        // i = i0 - e
+        const int j0 = (t + lo + p) >> 1;       // j = j0 + e
+        int el = e_lo, eh = e_hi;
+        const bool top = e_hi >= e_lo && i0 - e_hi == 0;    // the cell (0, t)
+        const bool left = e_hi >= e_lo && j0 + e_lo == 0;   // the cell (t, 0)
+        if (top) --eh;
+        if (left) ++el;
+        const int hoff = p - 1, voff = p;
+        const unsigned char* arow = ar + (m - i0);           // code of a_i at arow[e]
+        const unsigned char* brow = bb + (j0 - 1);           // code of b_j at brow[e]
+        unsigned char* crow = Codes ? job.codes + static_cast<std::size_t>(t) * job.cstride : nullptr;
+        if constexpr (Sub == 0) {
+            for (int e = el; e <= eh; ++e)
+                sbuf[e] = blk[static_cast<std::size_t>(arow[e]) * nalpha + brow[e]];
+        }
+        for (int e = el; e <= eh; e += W) {
+            V s;
+            if constexpr (Sub == 1) {
+                s = vmis;
+                band_set_eq(s, ldc(arow + e), ldc(brow + e), vmatch);
+            } else if constexpr (Sub == 2) {
+                const V av = ldc(arow + e);
+                s = ld(prof + (j0 - 1) + e);
+                for (int k = 1; k < nprof; ++k)
+                    band_set_eq(s, av, vcode[k], ld(prof + static_cast<std::size_t>(k) * pstride + (j0 - 1) + e));
+            } else {
+                s = ld(sbuf + e);
+            }
+            if constexpr (Linear) {
+                const V d0 = vadd<Sat>(ld(g[2][0] + e), s);
+                const V u = vsub<Sat>(ld(g[1][0] + e + voff), vgeB);
+                const V l = vsub<Sat>(ld(g[1][0] + e + hoff), vgeA);
+                const V tu = stdx::max(d0, u);
+                st(g[0][0] + e, stdx::max(tu, l));
+                if constexpr (Codes) {
+                    V c = vzero;
+                    band_set_lt(c, d0, u, vone);
+                    band_set_lt(c, tu, l, vtwo);
+                    store_codes<T, W>(c, crow + e);
+                }
+            } else if constexpr (!Codes) {
+                const V mv = vadd<Sat>(ld(g[2][0] + e), s);
+                const V x = stdx::max(vsub<Sat>(vsub<Sat>(ld(g[1][0] + e + voff), vgoB), vgeB), vsub<Sat>(ld(g[1][1] + e + voff), vgeB));
+                const V y = stdx::max(vsub<Sat>(vsub<Sat>(ld(g[1][0] + e + hoff), vgoA), vgeA), vsub<Sat>(ld(g[1][2] + e + hoff), vgeA));
+                st(g[0][1] + e, x);
+                st(g[0][2] + e, y);
+                st(g[0][0] + e, stdx::max(stdx::max(mv, x), y));
+            } else {
+                const V dM = ld(g[2][0] + e), dX = ld(g[2][1] + e), dY = ld(g[2][2] + e);
+                const V dmx = stdx::max(stdx::max(dM, dX), dY);
+                const V mv = vadd<Sat>(dmx, s);
+                const V km = band_pick(dmx, dM, dX, dY, vzero, vone, vtwo);
+                const V ux = vsub<Sat>(vsub<Sat>(ld(g[1][0] + e + voff), vgoB), vgeB);
+                const V vx = vsub<Sat>(ld(g[1][1] + e + voff), vgeB);
+                const V wx = vsub<Sat>(vsub<Sat>(ld(g[1][2] + e + voff), vgoB), vgeB);
+                const V x = stdx::max(stdx::max(ux, vx), wx);
+                const V kx = band_pick(x, ux, vx, wx, vzero, v4, v8);
+                const V uy = vsub<Sat>(vsub<Sat>(ld(g[1][0] + e + hoff), vgoA), vgeA);
+                const V vy = vsub<Sat>(vsub<Sat>(ld(g[1][1] + e + hoff), vgoA), vgeA);
+                const V wy = vsub<Sat>(ld(g[1][2] + e + hoff), vgeA);
+                const V y = stdx::max(stdx::max(uy, vy), wy);
+                const V ky = band_pick(y, uy, vy, wy, vzero, v16, v32);
+                st(g[0][0] + e, mv);
+                st(g[0][1] + e, x);
+                st(g[0][2] + e, y);
+                store_codes<T, W>(km + kx + ky, crow + e);
+            }
+        }
+        // The border cells, as the scalar fills write them.
+        if (top) {
+            const T yb = border(go_a, ge_a, t);
+            if constexpr (Linear) g[0][0][e_hi] = yb;
+            else if constexpr (!Codes) { g[0][0][e_hi] = yb; g[0][1][e_hi] = NINF; g[0][2][e_hi] = yb; }
+            else { g[0][0][e_hi] = NINF; g[0][1][e_hi] = NINF; g[0][2][e_hi] = yb; }
+        }
+        if (left) {
+            const T xb = border(go_b, ge_b, t);
+            if constexpr (Linear) g[0][0][e_lo] = xb;
+            else if constexpr (!Codes) { g[0][0][e_lo] = xb; g[0][1][e_lo] = xb; g[0][2][e_lo] = NINF; }
+            else { g[0][0][e_lo] = NINF; g[0][1][e_lo] = xb; g[0][2][e_lo] = NINF; }
+        }
+        for (int tb = 0; tb < kTables; ++tb) {
+            T* r = g[0][tb];
+            r[e_lo - 2] = NINF; r[e_lo - 1] = NINF;
+            r[e_hi + 1] = NINF; r[e_hi + 2] = NINF;
+        }
+        for (int tb = 0; tb < kTables; ++tb) {
+            T* r = g[2][tb]; g[2][tb] = g[1][tb]; g[1][tb] = g[0][tb]; g[0][tb] = r;
+        }
+    }
+
+    // The cell (m, n), in generation 1 now.
+    const int t = m + n, p = (t - lo) & 1;
+    const int e = ((n - m) - lo - p) / 2;
+    if constexpr (Linear) {
+        job.score = g[1][0][e];
+        job.end_state = 0;
+    } else if constexpr (!Codes) {
+        job.score = g[1][0][e];
+        job.end_state = 0;
+    } else {
+        const T vm = g[1][0][e], vx = g[1][1][e], vy = g[1][2][e];
+        job.score = std::max({vm, vx, vy});
+        job.end_state = (vm >= vx && vm >= vy) ? 0 : (vx >= vy ? 1 : 2);
+    }
+}
+
+template <class T, bool Sat, bool Linear, bool Codes>
+[[gnu::always_inline]] static inline void band_dispatch_sub(BandJob<T>& job) {
+    if (job.sub == 1)      band_antidiag<T, Linear, Codes, 1, Sat>(job);
+    else if (job.sub == 2) band_antidiag<T, Linear, Codes, 2, Sat>(job);
+    else                   band_antidiag<T, Linear, Codes, 0, Sat>(job);
+}
+template <class T, bool Sat>
+[[gnu::always_inline]] static inline void band_dispatch(BandJob<T>& job) {
+    const bool codes = job.codes != nullptr;
+    if (job.linear) { if (codes) band_dispatch_sub<T, Sat, true, true>(job);  else band_dispatch_sub<T, Sat, true, false>(job); }
+    else            { if (codes) band_dispatch_sub<T, Sat, false, true>(job); else band_dispatch_sub<T, Sat, false, false>(job); }
+}
+// The registered entry (TypedKernels<T>::band).  Preconditions (the caller's): m, n >= 1,
+// lo <= min(0, n - m) - 1, hi >= max(0, n - m) + 1, every gap parameter >= 0 (linear:
+// go = 0), finite parameters; job.sat (int16 only) selects the saturating regime, whose
+// result the caller must prove by the score it returns (band_try), else the plain integer
+// regime under the quarter rule; job.ar and job.b readable for native_simd<T>::size()
+// bytes past their ends; job.codes (code variant) holds (m + n + 1) rows of job.cstride
+// >= (hi - lo) / 2 + 1 + size() bytes.
+template <class T>
+static void band_entry(BandJob<T>& job) {
+    if constexpr (nw_sat<T>) { if (job.sat) { band_dispatch<T, true>(job); return; } }
+    band_dispatch<T, false>(job);
+}

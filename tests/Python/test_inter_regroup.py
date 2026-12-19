@@ -171,7 +171,8 @@ def test_old_and_new_grouping_identical(t, grad, mode, gm, level):
 def test_score_only_plan_keeps_the_gated_groups(t, mode, level):
     """Score only: a group past inter_score_ok's cell cap runs its pairs' own fills.  The
     regrouping must not move pairs from there to the shared kernel: every old group past
-    the cap is kept as it was, and the rest are regrouped among themselves."""
+    the cap is kept as it was (pairs under 2^18 cells: longer ones become tasks of their
+    own, the next test), and the rest are regrouped among themselves."""
     from nwgrad.matrices import BLOSUM62
     rng = np.random.default_rng(7)
     aa = list("ACDEFGHIKLMNPQRSTVWY")
@@ -218,8 +219,9 @@ def test_score_only_plan_keeps_the_gated_groups(t, mode, level):
 @pytest.mark.parametrize("t", ["float32", "double", "int16", "int32"])
 def test_score_only_long_groups_cut_short_kept(t, mode, level):
     """Score only, a cell cap that refuses every pair alone: a refused group of more than half
-    a thread's share of the batch's cells is cut into groups of one pair (one task each: a
-    few long pairs used to run one after another in their group's task), and the many short
+    a thread's share of the batch's cells is cut -- its pairs leave the plan's groups for their
+    own fills, one task each (a few long pairs used to run one after another in their
+    group's task) -- and the many short
     pairs' groups stay whole (one task per short pair cost 4-5 % on NEON, where the caps
     refuse short pairs too).  One thread: nothing is cut.  Scores are the striped fill's.
     An integer group with a pair the int8 tier may take (both lengths <= 127) stays whole."""
@@ -256,8 +258,35 @@ def test_score_only_long_groups_cut_short_kept(t, mode, level):
     # past the type's bound, in no group at all)
     long_ = {i for g in whole for i in g if i < nl}
     assert long_ or small
-    assert all([i] in groups for i in long_)                   # cut: one task each
+    grouped = {i for g in groups for i in g}
+    assert not (long_ & grouped)                               # cut: own fills, one task each
+    assert long_ <= {i for g in groups1 for i in g}            # one thread: still grouped
     short = [g for g in groups if any(i >= nl for i in g)]
     assert short or small
     assert all(len(g) > 1 for g in short)                      # kept whole
     assert all(len(g) > 1 for g in groups1)                    # one thread: no cut
+
+@pytest.mark.parametrize("level", LEVELS)
+def test_score_only_plan_long_gated_pairs_are_own_tasks(level):
+    """Score only, pairs of 2^18 cells and more: a group past the cell cap leaves the plan's
+    groups -- its pairs are own-fill tasks, one each (a batch of few long pairs scales with
+    the threads that way) -- and the scores are the ungated plan's."""
+    rng = np.random.default_rng(11)
+    n = 24
+    A = ["".join(rng.choice(list("ACGT"), int(k))) for k in rng.integers(560, 640, n)]
+    B = ["".join(rng.choice(list("ACGT"), int(k))) for k in rng.integers(560, 640, n)]
+    m = np.where(np.eye(4, dtype=bool), 2.0, -3.0)
+    p = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet="ACGT"), 5.0, 2.0, 5.0, 2.0)
+    b = CLS["int16"](A, B, p, mode="local", grad_mode="none", n_threads=1, kernel=level)
+    with _tuning.override(inter_group_tiles=1, inter_score_small_cells=None, inter_score_gather_cells=None):
+        old = b._inter_groups(score_only=True)
+        b.score_and_grad(keep_paths=False)
+        ref = np.asarray(b.scores()).tobytes()
+    if not old:
+        pytest.skip("no shared groups at this level")
+    with _tuning.override(inter_group_tiles=1, inter_score_small_cells=1, inter_score_gather_cells=1):
+        assert b._inter_groups(score_only=True) == []
+        elig, other, ngroups = b._inter_plan(score_only=True)
+        assert elig == 0 and other == n and ngroups == 0
+        b.score_and_grad(keep_paths=False)
+        assert np.asarray(b.scores()).tobytes() == ref

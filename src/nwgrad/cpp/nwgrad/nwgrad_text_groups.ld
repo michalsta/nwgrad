@@ -139,6 +139,11 @@ SECTIONS
     . = ALIGN(4096); *level_neon_soft.cpp.o(.text._Z*)
     . = ALIGN(4096); *batch_soft_defer.cpp.o(.text._Z*)
     . = ALIGN(4096); *kbest.cpp.o(.text._Z*)
+    . = ALIGN(4096); *level_avx2_band.cpp.o(.text._Z*)
+    . = ALIGN(4096); *level_avx512_band.cpp.o(.text._Z*)
+    . = ALIGN(4096); *level_sse4_band.cpp.o(.text._Z*)
+    . = ALIGN(4096); *level_baseline_band.cpp.o(.text._Z*)
+    . = ALIGN(4096); *level_neon_band.cpp.o(.text._Z*)
     . = ALIGN(4096);
   }
 }

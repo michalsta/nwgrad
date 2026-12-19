@@ -170,12 +170,13 @@ struct InterScoreGate {
 // nighthaven +1.5-3.6 % time).  With one copy here, run_narrow_group_ for int32 linear
 // Local is instruction-identical to main's again.  `left` takes the pairs the pass
 // leaves to their own fills (or, for the narrow pass, to T's plan).
-// A group past the cap whose every pair is past it alone too is cut into groups of one
-// pair: score_only_ ran such a group's own fills one after another in its one task, so a
-// few long pairs kept a few threads busy (nighthaven AVX2, protein L2000 float32 Global,
-// 24 pairs at 12 threads: 3 groups, 3 busy cores, 1.62x 0.7.0's time; 8 pairs at 4
-// threads 1.92x).  Each pair now is its own task, on the same own fill (bit-identical
-// scores).  A group with a pair under the cap stays whole (alone it would share the
+// A group past the cap whose every pair is past it alone too is cut: its pairs go to
+// `gated`, the pass's own fills, each a task of its own.  score_only_ ran such a group's
+// own fills one after another in its one task, so a few long pairs kept a few threads
+// busy (nighthaven AVX2, protein L2000 float32 Global, 24 pairs at 12 threads: 3 groups,
+// 3 busy cores, 1.62x 0.7.0's time; 8 pairs at 4 threads 1.92x; 33 protein L3000 pairs
+// int32 Local at 6 threads: 5 tasks, 3.3x of one thread's speed where a task a pair
+// reaches 5.1x, 2026-12-16).  The fill is the same own fill (bit-identical scores).  A group with a pair under the cap stays whole (alone it would share the
 // kernel), and so does an integer group with a pair the int8 tier may take: ensure_plan8_
 // moves whole groups, so a split would change its routes.
 // Only a group of more than half a thread's share of the batch's cells is cut
@@ -187,13 +188,16 @@ struct InterScoreGate {
 // refuse short pairs too: double score_affine 0) one task per pair on many short pairs
 // (spot, Fedora, 2026-12-03, 8 threads: miRNA 22x50 double Local 1.05x main's time, 400
 // protein pairs of 300-1000 float32 Global 1.04-1.05x; 1 thread 1.006-1.01x).
+// and wloczykij at 32 threads (272 727 miRNA pairs float64: 0.62-0.77 of 0.8.0,
+// 2026-12-17).  Pairs of 2^18 cells and more are cut whatever the share (below).
 [[gnu::noinline]] inline void inter_plan_cut(std::vector<InterKey>& keys, size_t W, const InterScoreGate& gate,
                                              std::vector<size_t>& elig, std::vector<std::pair<size_t, size_t>>& groups,
-                                             std::vector<size_t>& left) {
+                                             std::vector<size_t>& left, std::vector<size_t>& gated) {
     auto la = [](const InterKey& k) { return k.len_a; };
     auto lb = [](const InterKey& k) { return k.len_b; };
-    auto solo = [&](const std::vector<InterKey>& v, size_t g, size_t e) {
-        if (!gate.ok || e - g < 2) return false;
+    // Whether a refused group is cut into one task a pair (the rule above).
+    auto cut = [&](const std::vector<InterKey>& v, size_t g, size_t e) {
+        if (e - g < 2) return false;
         size_t cells = 0;
         for (size_t k = g; k < e; ++k) cells += (v[k].len_a + 1) * (v[k].len_b + 1);
         if (cells <= gate.cut_cells) return false;
@@ -202,29 +206,41 @@ struct InterScoreGate {
                 gate.ok(gate.nalpha, static_cast<int>(v[k].len_a), static_cast<int>(v[k].len_b), gate.affine,
                         gate.local, gate.single, gate.level))
                 return false;
-        for (size_t k = g; k < e; ++k) {
-            groups.emplace_back(elig.size(), elig.size() + 1);
-            elig.push_back(v[k].i);
-        }
         return true;
     };
     const size_t tile = inter_group_tiles(keys.size(), W);
     elig.reserve(elig.size() + keys.size());
-    if (gate.ok && tile > 1) {
+    if (gate.ok) {
+        // The OLD groups (tile = 1) against the score gate.  One that fails it runs its
+        // pairs' own fills: as the group it was (one task, as before), or -- where the rule
+        // above cuts it, and for every long pair -- pair by pair through `gated`, each pair a
+        // task of its own.  The
+        // ones that pass are regrouped in tiles, or (tile = 1) are the groups as they stand.
         std::vector<InterKey> old = keys, keep;
         keep.reserve(keys.size());
         inter_cut_groups(old, W, 1, la, lb, [&](size_t g, size_t e, bool filled) {
+            if (!filled) { for (size_t k = g; k < e; ++k) left.push_back(old[k].i); return; }
             size_t M = 0, n = 0;
             for (size_t k = g; k < e; ++k) { M = std::max(M, old[k].len_a); n = std::max(n, old[k].len_b); }
-            if (filled && gate.ok(gate.nalpha, static_cast<int>(M), static_cast<int>(n), gate.affine, gate.local,
-                                  gate.single, gate.level)) {
-                keep.insert(keep.end(), old.begin() + g, old.begin() + e);
+            if (!gate.ok(gate.nalpha, static_cast<int>(M), static_cast<int>(n), gate.affine, gate.local,
+                         gate.single, gate.level)) {
+                // ... or, whatever its share, from 2^18 cells a pair: there a task a pair is the
+                // faster schedule even with many groups (nighthaven AVX2, 300 pairs of L1000 at
+                // 6 threads, score only, 9 reps twice, groups kept / a task a pair: 0.86-0.93,
+                // DNA and protein, Local and Global, int32 and float32; 2026-12-19).
+                if (M * n >= (size_t(1) << 18) || cut(old, g, e)) {
+                    for (size_t k = g; k < e; ++k) gated.push_back(old[k].i);
+                    return;
+                }
+                groups.emplace_back(elig.size(), elig.size() + (e - g));
+                for (size_t k = g; k < e; ++k) elig.push_back(old[k].i);
                 return;
             }
-            if (filled && solo(old, g, e)) return;
-            if (filled) groups.emplace_back(elig.size(), elig.size() + (e - g));
-            for (size_t k = g; k < e; ++k) (filled ? elig : left).push_back(old[k].i);
+            if (tile > 1) { keep.insert(keep.end(), old.begin() + g, old.begin() + e); return; }
+            groups.emplace_back(elig.size(), elig.size() + (e - g));
+            for (size_t k = g; k < e; ++k) elig.push_back(old[k].i);
         });
+        if (tile <= 1) return;
         keys.swap(keep);   // still in (len B, len A, index) order
     }
     // Groups: tiles of up to `tile` groups (inter_cut_groups; inter_group_tiles,
@@ -232,7 +248,6 @@ struct InterScoreGate {
     // len B outgrows the group's shortest); a group of mostly padding lanes runs its
     // pairs' own fills (inter_group_filled) -- `left` takes them.
     inter_cut_groups(keys, W, tile, la, lb, [&](size_t g, size_t e, bool filled) {
-        if (filled && solo(keys, g, e)) return;
         if (filled) groups.emplace_back(elig.size(), elig.size() + (e - g));
         for (size_t k = g; k < e; ++k) (filled ? elig : left).push_back(keys[k].i);
     });
@@ -1120,7 +1135,7 @@ private:
             keys.reserve(elig.size());
             for (size_t i : elig) keys.push_back({problems[i].seq_b.size(), problems[i].seq_a.size(), i});
             elig.clear();
-            inter_plan_cut(keys, static_cast<size_t>(W), InterScoreGate{}, elig, groups, other);
+            inter_plan_cut(keys, static_cast<size_t>(W), InterScoreGate{}, elig, groups, other, other);
         }
         // Tracked lanes (per-lane rows into the kernels): params with sets, or any track.
         const bool trk = params.num_sets() > 1 || st.any();
@@ -2547,7 +2562,7 @@ public:
     // {pairs in shared groups, pairs on their own fill, groups}.  For nwgrad._tuning
     // sweeps, to see where the gates routed the pairs.  (The score-only gather gate,
     // inter_score_ok, acts per group inside the call and is not reflected here, beyond the
-    // refused groups inter_plan_cut cuts into groups of one pair.)
+    // refused groups inter_plan_cut sends to their pairs' own fills.)
     std::array<size_t, 3> inter_plan_counts(bool score_only = false) {
         const bool rows = score_only && grad_mode_ == GradMode::None;
         const InterPlan& P = ensure_plan_(rows, narrow_inter_on_());
@@ -2621,11 +2636,24 @@ private:
         if (GM == GapModel::Linear && AM != AlignMode::Local && KN.inter_w < 4) return -1;   // linear_fill_ok_ at NI
         return backend;
     }
+    // NI holds pair i under the quarter rule (a narrow group's first condition).
+    bool narrow_holds_(size_t i) const {
+        const size_t la = len_a(i), lb = len_b(i);
+        return la != 0 && lb != 0 &&
+               nw_int_bound_check<NI, AM == AlignMode::Local, false>(params_->nib, static_cast<int>(la), static_cast<int>(lb)) == 0;
+    }
+    // The pair's own fill would narrow (Aligner::narrow_viterbi_'s bound: NI's plain or
+    // saturating regime, wider than the quarter rule -- protein L300 at BLOSUM62 11/1 passes
+    // this and not that, and went on to int32 groups of 4 lanes at 0.62 of its own fill's
+    // speed on wloczykij).
+    bool own_narrow_holds_(size_t i) const {
+        const size_t la = len_a(i), lb = len_b(i);
+        return la != 0 && lb != 0 &&
+               nw_int_bound_check<NI, AM == AlignMode::Local, false>(params_->nib, static_cast<int>(la), static_cast<int>(lb)) >= 0;
+    }
     bool narrow_eligible_(size_t i, const LevelKernels& K, bool rows) const {
         const size_t la = len_a(i), lb = len_b(i);
-        if (la == 0 || lb == 0) return false;
-        if (nw_int_bound_check<NI, AM == AlignMode::Local, false>(params_->nib, static_cast<int>(la), static_cast<int>(lb)) != 0)
-            return false;
+        if (!narrow_holds_(i)) return false;
         const int Wn = K.template of<NI>().inter_w;
         if (!rows &&
             !inter_pair_fits<NI>(la, lb, GM == GapModel::Affine, false, Wn, K.d.inter_w, s_.n_threads == 1,
@@ -2685,8 +2713,26 @@ private:
         if (P.nbackend >= 0) {
             const LevelKernels& KN = level_kernels(P.nbackend);
             std::vector<size_t> rest;
+            // A table fill's pair that NI can hold but NI's gates keep out of a narrow group
+            // (the byte budget, the linear cap, an under-filled group) runs its OWN fill,
+            // which narrows by itself (Aligner::narrow_viterbi_): it must not fall back to
+            // T's plan, whose budget -- wider, measured before the fills narrowed -- put it
+            // on a shared fill of half the lanes.  Hard affine, protein, default / better
+            // arm before (2026-12-16): nighthaven AVX2 1 thread int64 L160-300 2.4-3.6x
+            // (int64 groups under 12 MiB where the own fill runs at int16), int32 L80-140
+            // 1.36-1.51; wloczykij sse4 int32 L160-300 1.6-1.85.  Not for a score-only
+            // plan (its gates are per group, unmeasured this way), nor where the own fill
+            // does not narrow (NWGRAD_INT_NARROW_PATHS=inter, an explicit Scores table).
+            // Affine only: with linear gaps T's shared fill is the faster one where the two
+            // differ (wloczykij sse4, 2026-12-17, protein int32 path / hard, this rule on /
+            // 0.8.0: L100 0.76-0.83, L300 0.84-0.89, 1 to 32 threads; AVX2, AVX-512 and NEON
+            // 0.95-1.07, nothing to keep).
+            const bool own_narrows = !rows && GM == GapModel::Affine &&
+                                     (int_narrow_paths() & kIntNarrowOwnPath) &&
+                                     s_.traceback != TracebackMode::Scores;
             for (size_t i = 0; i < N; ++i) {
                 if (narrow_eligible_(i, KN, rows)) nkeys.push_back({len_b(i), len_a(i), i});
+                else if (own_narrows && own_narrow_holds_(i)) P.other.push_back(i);
                 else rest.push_back(i);
             }
             std::sort(nkeys.begin(), nkeys.end(), by_len);
@@ -2694,14 +2740,14 @@ private:
                            InterScoreGate{(rows && KN.template of<NI>().inter_score) ? &inter_score_ok<NI> : nullptr,
                                           static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
                                           s_.n_threads == 1, P.nbackend, true, cut},
-                           P.nelig, P.ngroups, rest);
+                           P.nelig, P.ngroups, own_narrows ? P.other : rest, P.other);
             back = std::move(rest);
         } else {
             back.resize(N);
             std::iota(back.begin(), back.end(), size_t{0});
         }
         if (P.backend < 0) {
-            P.other = std::move(back);
+            P.other.insert(P.other.end(), back.begin(), back.end());
             std::sort(P.other.begin(), P.other.end());
             dst = std::move(P);
             return dst;
@@ -2717,7 +2763,7 @@ private:
                        InterScoreGate{(rows && has_inter_score_(K) && linear_fill_ok_(K)) ? &inter_score_ok<T> : nullptr,
                                       static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
                                       s_.n_threads == 1, P.backend, nw_is_int<T>, cut},
-                       P.elig, P.groups, P.other);
+                       P.elig, P.groups, P.other, P.other);
         dst = std::move(P);
         return dst;
     }

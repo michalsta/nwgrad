@@ -308,6 +308,77 @@ struct Score8Req {
 using score8_try_fn = int (*)(const Score8Req&, int& score);
 using score8_own_fn = bool (*)(const Score8Req&);
 
+// ── Score only at int16 with a proof (score16_kernel_impl.inl) ────────────────
+// The int8 tier's kernel and proof at int16 lanes, for the int32 / int64 problems that
+// int16's a-priori bound refuses (Aligner::score_i16p_; "The int16 proving tier" in
+// AGENTS.md).  Gap parameters >= 0, go + ge <= 32767 per side, every substitution within
+// [-32767, 32767]; Global / Glocal `gain` = an upper bound on what a path's diagonals
+// gain, <= 32766.  `overflow` set = the result may have saturated: re-run wider.
+struct Score16Job {
+    const unsigned char* a; int m;
+    const unsigned char* b; int n;
+    const int16_t* blk; int nalpha;
+    int16_t go_a, ge_a, go_b, ge_b;
+    int local;                              // 0 = Global, 1 = Local, 2 = Glocal
+    int linear;                             // 1: linear gaps (go_a = go_b = 0)
+    int gain;                               // Global / Glocal: the gain bound G
+    int variant;                            // 1: lazy-F for affine too (the tests; else the scan)
+    std::vector<int16_t>* scratch;
+    int score;                              // out
+    int overflow;                           // out: 1 = re-run wider
+};
+using score16_fn = void (*)(Score16Job&);
+// Its out-of-line entry (simd_levels.cpp; the request is the int8 tier's, mode =
+// score_int16p_mode): 1 = the proven score in `score`; 0 = not run (off, not eligible,
+// or gate 2's overflow); -1 = gate 1, held off by the predictor or overflowed -- the
+// caller hands the wide kernel's score to score16_note().
+using score16_try_fn = int (*)(const Score8Req&, int& score);
+
+// ── The adaptive band (band_kernel_impl.inl; band_try in simd_levels.cpp) ─────────
+// Global, Full: the recurrence on the diagonals j - i in [lo, hi] only, filled along
+// anti-diagonals.  `ar` is A's codes REVERSED (ar[x] = a[m - 1 - x]); `ar` and `b` must be
+// readable for a vector past their ends.  sub 1: a match / mismatch matrix (s_match on
+// equal codes, s_mis otherwise); 0: looked up in blk.  codes null: score only; else
+// Pointers' direction bytes, row t = i + j at codes + t * cstride, slot
+// (j - i - lo - ((t - lo) & 1)) / 2 (affine M | X << 2 | Y << 4; linear 0 / 1 / 2).
+template <class T>
+struct BandJob {
+    const unsigned char* ar; int m;
+    const unsigned char* b; int n;
+    const T* blk; int nalpha;
+    T go_a, ge_a, go_b, ge_b;
+    int linear;                             // 1: linear gaps (go_a = go_b = 0)
+    int lo, hi;                             // the band's diagonals
+    int sat = 0;                            // int16: the saturating regime (the caller proves the result)
+    int sub;                                // 1: match / mismatch, 2: profile rows, 0: blk
+    T s_match, s_mis;
+    const T* prof = nullptr;                // sub 2: nprof rows of prof_stride, row k = s(prof_code[k], b_j) at [j - 1]
+    std::size_t prof_stride = 0;
+    int nprof = 0;
+    unsigned char prof_code[8] = {};
+    std::vector<T>* scratch;
+    unsigned char* codes; std::size_t cstride;
+    T score;                                // out
+    int end_state;                          // out (codes, affine): the state at (m, n), 0 M / 1 X / 2 Y
+};
+template <class T> using band_fn_t = void (*)(BandJob<T>&);
+// The tier's out-of-line entry (simd_levels.cpp), as Score8Req: the problem as the
+// Aligner holds it.  Returns 1 with the exact score (and, when `hops` is set, the
+// Pointers-class path start to end: 0 diagonal, 1 a gap in B, 2 a gap in A); 0: not run or
+// declined (nothing changed but the predictor).
+struct BandReq {
+    const unsigned char* a; int m;
+    const unsigned char* b; int n;
+    const void* blk; int tkind;             // the block's type: 0 double, 1 float, 2 int16, 3 int32, 4 int64
+    int nalpha;
+    double go_a, ge_a, go_b, ge_b;
+    int linear, backend, mode;              // mode: band_mode()
+    int sat = 0;                            // an int16 problem in the saturating regime (Aligner::sat_)
+    int workers = 1;                        // the call's concurrent workers (nw_concurrent_workers)
+    std::vector<unsigned char>* hops = nullptr;
+};
+using band_try_fn = int (*)(BandReq&, double& score);
+
 // ── Grid forward pass (TracebackMode::Grid) ──────────────────────────────────
 //
 // The score kernel's D/X recurrence over the rectangle rows r0..r1 x columns c0..c1
@@ -717,7 +788,7 @@ enum class Gate : int {
     InterMinFill, SoftCkptRows, SoftCkptMinBytes, SoftDoubleFtz, ScoreInt8, InterScoreSmallCells, InterScoreInt8, ScoreInt8MinSegs, InterProfileBytes, InterGroupTiles, Count_,
     // Switches kept out of GateTable (their own override, soft_guide_defer_gate()): growing
     // the table moved its epoch and changed every gate reader's code in the engine units.
-    SoftGuideDefer = Count_, CountAll_
+    SoftGuideDefer = Count_, ScoreInt16, BandGlobal, BandMinLen, BandMaxPct, CountAll_
 };
 inline constexpr const char* kGateNames[] = {
     "inter_group_bytes", "inter_soft_bytes", "inter_score_gather_cells",
@@ -727,7 +798,7 @@ inline constexpr const char* kGateNames[] = {
     "inter_min_fill", "soft_ckpt_rows", "soft_ckpt_min_bytes",
     "soft_double_ftz", "score_int8", "inter_score_small_cells",
     "inter_score_int8", "score_int8_min_segs", "inter_profile_bytes", "inter_group_tiles",
-    "soft_guide_defer"};
+    "soft_guide_defer", "score_int16", "band_global", "band_min_len", "band_max_pct"};
 static_assert(sizeof(kGateNames) / sizeof(kGateNames[0]) == static_cast<size_t>(Gate::CountAll_));
 inline constexpr int64_t kGateUnset = -1;
 inline constexpr int64_t kGateOff = INT64_MAX;
@@ -857,6 +928,69 @@ inline constexpr int score8_key(int tbytes, bool linear, int align_mode) noexcep
 }
 struct Score8Pred { float last[18]; };
 inline Score8Pred& score8_pred() noexcept { static thread_local Score8Pred p{}; return p; }
+// The int16 proving tier (Aligner::score_i16p_, score16_kernel_impl.inl): score_int16 /
+// NWGRAD_INT16P.  0: never; 1: the int32 / int64 score-only problems int16's a-priori
+// bound refuses whose rows reach score_int16p_min_segs() int16 segments, held off by the
+// predictor after a problem that failed its proof; 2: every eligible problem, any row
+// length, no predictor, and BEFORE the a-priori narrowing (the tests: every length runs
+// the kernel).  Exact at every value (a run that may have saturated is re-run wider), so
+// it moves speed only.  NWGRAD_INT_NARROW=0 turns it off with the other narrowing.  Its
+// own override (not a GateTable slot: see Gate::SoftGuideDefer).
+// The default (neither set): 1 at every x86 level, where it was timed (AGENTS.md; AVX-512:
+// solace, 2026-12-17, 1.5-3.0x on the long rows, nothing below 0.97); 0 on AArch64 (spot,
+// M1, 2026-12-17: 1.34x on DNA L10000 affine, 0.71-0.87 on protein L3000 affine and the
+// L1000 linear rows, so no blanket default there).
+inline std::atomic<int64_t>& score_int16p_gate() noexcept {
+    static std::atomic<int64_t> v{kGateUnset};
+    return v;
+}
+inline int score_int16p_default(int level) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    (void)level; return 0;
+#else
+    (void)level; return 1;
+#endif
+}
+inline int score_int16p_mode(int level) noexcept {
+    const int64_t o = score_int16p_gate().load(std::memory_order_relaxed);
+    if (o >= 0) return o >= 2 ? 2 : static_cast<int>(o);
+    static const int64_t v = env_nonneg_int("NWGRAD_INT16P");
+    if (v >= 0) return v >= 2 ? 2 : static_cast<int>(v);
+    return score_int16p_default(level);
+}
+// Its minimum row, in int16 segments (ceil(n / lanes)), gate 1 only: lazy-F's carries
+// across the lane boundaries cost a short row more than the doubled width returns.
+inline constexpr int kScoreInt16pMinSegs = 32;
+// ... and the row from which its linear (lazy-F, one row) kernel runs BEFORE the a-priori
+// narrowing, for every integer type: from there it beats the narrowed int16 linear kernel.
+inline constexpr int kScoreInt16pLinearFirstSegs = 64;
+// The shortest row gate 1 looks at (kScoreInt16pMinSegs segments of 8 lanes): the caller's
+// inline test, so short pairs pay no call.
+inline constexpr int kScoreInt16pMinCols = 256;
+// The int16 kernels' lane count at a level (native_simd<int16_t>).
+inline int score_int16_lanes(int level) noexcept {
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
+    return level == static_cast<int>(SimdLevel::Avx512) ? 32 : level == static_cast<int>(SimdLevel::Avx2) ? 16 : 8;
+#else
+    (void)level; return 8;
+#endif
+}
+// Its counters (tests), as Score8Stats.
+inline Score8Stats& score16_stats() noexcept { static Score8Stats s; return s; }
+// Its predictor (score16_try), per thread and problem type (score8_key).  The proof can
+// only fail on what the data decide -- Local: the score reaches 32767; Global / Glocal:
+// the score falls to G - 32768 or below -- and the wide kernel's score says exactly
+// whether it would have: so each problem leaves its RATE (Local: score / G; Global: (G -
+// score) / (m + n)), and the next problem of the type runs the tier only when that rate,
+// at its own G and lengths, stays within the int16 range.  `g` / `len` hold the pending
+// problem's until the caller notes the wide score (score16_note).
+struct Score16Pred { float rate[18]; float g, len; };
+inline Score16Pred& score16_pred() noexcept { static thread_local Score16Pred p{}; return p; }
+inline void score16_note(int key, bool local, double wide) noexcept {
+    Score16Pred& p = score16_pred();
+    if (local) p.rate[key] = p.g > 0 ? static_cast<float>(wide / p.g) : 0.0f;
+    else       p.rate[key] = p.len > 0 ? static_cast<float>((p.g - wide) / p.len) : 0.0f;
+}
 // soft_guide "eager"'s guide Viterbi: soft_guide_defer / NWGRAD_SOFT_GUIDE_DEFER.
 // 1 (DEFAULT, 2026-11-13): adaptive -- defer it to first use, under the params the soft
 // call scored (BatchEngine::soft_pend_), unless the guides were read after each of the
@@ -876,6 +1010,72 @@ inline int soft_guide_defer() noexcept {
     static const int64_t v = env_nonneg_int("NWGRAD_SOFT_GUIDE_DEFER");
     return v < 0 ? 1 : (v >= 2 ? 2 : static_cast<int>(v));   // unset (-1): the default, adaptive
 }
+// The adaptive band (Aligner::band_score_ / band_viterbi_, band_try in simd_levels.cpp):
+// Global problems with non-negative gap parameters run on a diagonal band whose width is
+// then PROVED sufficient, or fall back to the full fill.  Exact at every setting, so
+// these move speed only.  Kept out of GateTable, as soft_guide_defer.
+//   band_global / NWGRAD_BAND: 0 never; 1 the default policy (long enough pairs, a
+//     predictor that holds the tier off after pairs it declined); 2 every Global problem
+//     the kernel can run, at any length, however wide the band comes out (the tests).
+//   band_min_len: min(m, n) from which mode 1 tries the band.
+//   band_max_pct: mode 1 declines when the band's cells would exceed this percentage of
+//     the table's.
+inline std::atomic<int64_t>* band_gates() noexcept {
+    static std::atomic<int64_t> v[3] = {{kGateUnset}, {kGateUnset}, {kGateUnset}};
+    return v;
+}
+// 1 at every level.  AArch64: spot (M1, macOS, Homebrew gcc 16, 2026-12-17), every Global
+// fleet cell, band 0 against 1, one thread: DNA L10000 5.5-9.6x (int64 linear score 26x),
+// L1000 1.8-3.8x, floating types 1.9-4.3x, protein and the cells under band_min_len 1.00;
+// 8 threads (a game running beside it): DNA L1000 1.85-3.7x, protein 0.92-1.01 over
+// repeats (the probing worker; to be re-read on a quiet machine).  fuzz_band 500 batches
+// at neon, 0 differences.
+inline constexpr int kBandModeDefault = 1;
+inline constexpr int kBandMinLenDefault = 300;
+inline constexpr int kBandMaxPctDefault = 50;
+// ... and, when the scores are looked up one by one (many letters, a general matrix:
+// BandJob::sub 0), this share of it (nighthaven AVX2: the looked-up band cell runs 3-5x
+// slower than the compared one).
+inline constexpr int kBandLookupPctOfMax = 40;
+// ... and for affine integer problems under kBandAffineIntLong residues this share: there
+// the full fill runs in int16 lanes itself (the half-width narrowing) and the affine band
+// cell costs about its cell (nighthaven AVX2, DNA int32 affine score, band / full: L300
+// at 34 % of the table 1.22, L500 at 37 % 1.06, L1000 at 40-43 % 0.73-0.80; at 20-22 %
+// 0.83 / 0.65 / 0.57).
+inline constexpr int kBandAffineIntPctOfMax = 60;
+inline constexpr int kBandAffineIntLong = 1000;
+// A floating-type path on the band keeps one code byte per band cell; with several
+// workers those tables leave the shared cache and the fill becomes bandwidth-bound
+// (nighthaven, 6 threads, DNA L10000 float32 path, band / full: linear 1.14, affine 1.18,
+// at 14 and 30 MB a worker; 1 thread 0.42 / 0.62).  Declined past this many bytes over
+// all workers (four times it for a lone worker: 30 MB at 1 thread is the 0.62 above).
+// The integer types kept winning there (int16 lanes: affine 0.70).
+inline constexpr std::size_t kBandFloatCodeBytes = std::size_t(32) << 20;
+inline int band_mode() noexcept {
+    const int64_t o = band_gates()[0].load(std::memory_order_relaxed);
+    if (o >= 0) return o >= 2 ? 2 : static_cast<int>(o);
+    static const int64_t v = env_nonneg_int("NWGRAD_BAND");
+    if (v >= 0) return v >= 2 ? 2 : static_cast<int>(v);
+    return kBandModeDefault;
+}
+inline int band_min_len() noexcept {
+    const int64_t o = band_gates()[1].load(std::memory_order_relaxed);
+    return o < 0 ? kBandMinLenDefault : (o > (1 << 30) ? (1 << 30) : static_cast<int>(o));
+}
+inline int band_max_pct() noexcept {
+    const int64_t o = band_gates()[2].load(std::memory_order_relaxed);
+    return o < 0 ? kBandMaxPctDefault : (o > 100 ? 100 : static_cast<int>(o));
+}
+// Counters of the tier (problems tried, proved, declined; band fills run and their cells),
+// for the tests and the sweeps; counted only while switched on.
+struct BandStats {
+    std::atomic<bool> on{false};
+    std::atomic<long long> tries{0}, proved{0}, declined{0}, fills{0}, band_cells{0}, full_cells{0}, last_w{0};
+};
+inline BandStats& band_stats() noexcept { static BandStats s; return s; }
+// Clears the tier's predictor (simd_levels.cpp; the extension's _band_stats(reset) and the
+// band gates' setter call it, so a test or a sweep starts from a clean slate).
+void band_pred_reset() noexcept;
 // The per-lane profile's byte cap (kInterProfileMaxBytes, InterJobT::prof_max) with its
 // override: kGateOff (None) = no cap, 0 = always the gather.
 inline int64_t inter_profile_max() noexcept {
@@ -999,6 +1199,7 @@ struct GateTypeCaps {
     uint32_t linear_small;                 // hard linear shared fill, alphabets <= 8: cells
     uint32_t score_affine_g, score_linear_g;   // as score_affine / score_linear, Global mode
     uint32_t score_affine_1, score_affine_g1;  // score_affine / score_affine_g when n_threads == 1
+    uint32_t score_small_global_lin = 0;       // score_small_global for LINEAR gaps (0: the same cap)
 };
 // A float32 batch's soft pass runs in float32 from these cells (M+1)(n+1) on; below, in
 // double (0 = always float32).  bench_soft_f32 on nighthaven, solace and the M1, 1 thread
@@ -1034,32 +1235,88 @@ inline constexpr uint32_t kGateNoCap = 0xFFFFFFFFu;
 //                                          score_aff  score_lin  lin_gather  group_kb  group_kb_1   small_loc  small_glob   lin_small  score_aff_g score_lin_g  score_aff_1 score_aff_g1
 inline constexpr GateLevelCaps kGateCapsSse    { {       6600,     1700,      20000,     3072,      12288,       1900,    1000000, kGateNoCap,       6600,       3800,       6600,       6600 },   // float32
                                                  {          0,        0,       8000,     3072,      12288,          0,       1200, kGateNoCap,          0,          0,       1700,       1700 },   // double
-                                                 {          0,     1700,       4000,     1024,       1024,       1900,       1900, kGateNoCap,          0,       1700,          0,          0 },   // int16
+                                                 {          0,     1700,       4000,     1024,       3072,       1900,       1900, kGateNoCap,          0,       1700,          0,          0 },   // int16 (group_kb_1: kGateCapsAvx2's note)
                                                  {          0,     3800, kGateNoCap,     3072,      12288,       1200,        800, kGateNoCap,          0,       1700,       1700,       1700 },   // int32 (its own linear fill is slow at W=4: shared to L400)
                                                  {          0,     1700,          0,     3072,      12288,          0,          0,          0,          0,       1700,       3800,       3800 },   // int64
                                                  3072, 8192, 33000,
                                                  { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0, 200000 };
 inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20000,     3072,      12288,       4700, kGateNoCap, kGateNoCap,      31000,      10300,      31000,      31000 },
                                                  {       6600,     1700,      20000,     3072,      12288,       1900, kGateNoCap, kGateNoCap,       6600,       6600,       6600,       6600 },
-                                                 {       1700,     1700,       4000,     1024,        450,       4700,       4700, kGateNoCap,       1700,       1700,       1700,       1700 },   // int16: main's small caps (see kGateCapsSse4)
+                                                 {       1700,     1700,       4000,     1280,       1536,      41000,     400000, kGateNoCap,       1700,       1700,       1700,       1700,    1600000 },   // int16 (2026-12-16, below)
                                                  {       1700,     3800,       4000,     2560,       2048,       1900,       1900, kGateNoCap,       1700,       3800,       1700,       1700 },
                                                  {       3800,     1700,       2500,     3072,      12288,       2800,       1900, kGateNoCap,       3800,       1700,       3800,       3800 },
                                                  3072, 8192, 20000,
                                                  { 1000, 2000, 0, 5000 }, { 0, 0, 0, 0 }, 16384, 200000 };
+// int64 small_glob at AVX-512 (solace, 2026-12-17, DNA +2/-4 4/2, 90 % identity, score only,
+// 1 / 8 threads, the band off; own fill / shared 8-lane int64 fill): L1000 1.02-1.04 affine,
+// 0.67-0.68 linear; L1400 1.09-1.14 / 0.77-1.04; L1800 1.6-1.95 / 1.6-1.9; L2200-5000
+// 1.85-2.6 / 2.7-5.5 (the int16 proving tier, which a shared int64 group never reaches).
+// Uncapped before, so 8 x L5000 ran at 3400 Mcell/s where AVX2 ran 19000-50000.  2.5 M
+// cells sits between L1400 and L1800.  With the band on, Global's own fill already wins
+// from L700 (1.8-4.8x) on these pairs, but not on dissimilar ones: left alone.
+// int16 small_loc / small_glob at AVX-512 (the same day and batches, full groups of 64+ pairs,
+// 1 / 8 threads): these gate the NARROW groups of an int32 / int64 batch too, which is where
+// its long DNA pairs went at 8 threads whatever int64's own cap said.  Own fill / shared, the
+// band off: linear gaps (Global, glocal, Local) 0.60-0.95 to L1800, 1.6-1.9 at L2600 and
+// L4000 (the int16 tier comes first from 64 segments, L2048); int64 Global affine 0.89-0.96
+// to L1800, 1.04-1.20 past; Local affine 1.02-1.42 from L500 (int32) / L700 (int64) -- a
+// gain the one cap for both gap models leaves between L700 and L2000.  An int16 batch
+// itself reads 1.00 from L700.  4 M cells (L2000).  Uncapped before.  With the band on,
+// Global's own fill wins from L500-700 (1.2-5.5x): the plan does not know the band (TODO).
+// int32's caps are the same and are the ones that bind: a pair an int16 group refuses goes
+// back to its batch's own plan, where an int64 batch's narrow groups are int32's and an
+// int32 batch's groups are its own -- with int16 capped alone the sweep did not move.
 inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33000,     3072,      18432,   30000000,   40000000, kGateNoCap,     520000,      31000,     520000,     520000 },
                                                  {     160000,    14700,      33000,     3072,      18432,   16000000,   31000000, kGateNoCap,     160000,      23000,     160000,     160000 },
-                                                 {       1700,     1700,       4000,     1024,       1024, kGateNoCap, kGateNoCap, kGateNoCap,       1700,       1700,       1700,       1700 },
-                                                 {       2600,     3800,       4000,     1024,       1024, kGateNoCap, kGateNoCap, kGateNoCap,       2600,       3800,       2600,       2600 },
-                                                 {       1700,     3800,       6600,     1500,       2048,       4700, kGateNoCap, kGateNoCap,       1700,       3800,       1700,       1700 },
+                                                 {       1700,     1700,       4000,     1024,       1024,    4000000,    4000000, kGateNoCap,       1700,       1700,       1700,       1700 },   // int16 (small_*: 2026-12-17, above)
+                                                 {       2600,     3800,       4000,     1024,       1024,    4000000,    4000000, kGateNoCap,       2600,       3800,       2600,       2600 },   // int32 (small_*: as int16's)
+                                                 {       1700,     3800,       6600,     1500,       2048,       4700,    2500000, kGateNoCap,       1700,       3800,       1700,       1700 },   // int64 (small_glob: 2026-12-17, below)
                                                  3072, 8192, 20000,
                                                  { 7000, 10000, 1000, 7000 }, { 5000, 5000, 0, 0 }, 16384, 40000000 };
+// int64 small_glob at NEON (spot M1 under macOS, 2026-12-17, the same DNA batches as AVX-512's
+// note above, 1 thread; own fill / shared 2-lane int64 fill): the band off 1.00 at L700-5000
+// (1.12 at L1000 affine); the band on 2.26 at L1000 affine, and at 2 threads 2 of 6 x L5000
+// pairs shared a group and so missed the band and the int16 tier.  Uncapped before; 450000
+// cells is just under the smallest size measured (L700), nothing below it measured.
 inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8000,     5120,      12288,       2800,     250000, kGateNoCap,      14700,      10300,      10300,      14700 },
                                                  {          0,        0,       3000,     3072,      12288,        800,       1900, kGateNoCap,          0,          0,          0,          0 },
-                                                 {       1700,     1700,       8000,     3072,       1400,       4700,       4700, kGateNoCap,       1700,       1700,       1700,       1700 },
+                                                 {       1700,     1700,       8000,     3072,       5120,      17000,     100000, kGateNoCap,       1700,       1700,       1700,       1700,      17000 },   // int16 (2026-12-17, below)
                                                  {       1700,     1700,       8000,     4608,       6144,       4700,       4700, kGateNoCap,       1700,       1700,       1700,       1700 },
-                                                 {      14700,        0,          0,     4608,      12288,       2800, kGateNoCap,          0,      63100,          0,      14700,      63100 },
+                                                 {      14700,        0,          0,     4608,      12288,       2800,     450000,          0,      63100,          0,      14700,      63100 },   // int64 (small_glob: 2026-12-17, below)
                                                  3072, 8192, 20000,
-                                                 { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0, 250000 };
+                                                 { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 16384, 250000 };
+// int16 on AVX2, and int16's one-thread budget at SSE, re-measured 2026-12-16 on the 0.8.0
+// kernels (nighthaven, 1 / 6 threads; wloczykij sse4; AGENTS.md "The gates after 0.8.0"):
+//   score_small_* (DNA, score only, pair-sized L x L of +-10 % lengths, mixed and 22 x L
+//     batches; own / shared time): Local shared wins to L160 (0.83-0.93), ties at L200,
+//     loses past (L300 1.07-1.18; 22 x 700 still 0.77) -> 41000; Global affine wins to L500
+//     (0.82-0.87), ties at L700 -> 400000; Global linear wins to L1000 (0.82-0.89) -> 1.6 M
+//     (score_small_global_lin).  The 4700 before stopped at 22 x 200 -- the widest pair of
+//     the sweep that set it -- and cost L100 2.1-4.4x, L300 Global 1.4-1.5x.  The mixed
+//     batch that lost under the first raise (miRNA + DNA L300-500, Local 1.15-1.24) is the
+//     Local cap's business: with 41000 it runs as before (mix shape, default / best 0.94-1.0).
+//   group_kb / group_kb_1 (hard and path fills; protein and DNA of +-10 % lengths, shared /
+//     own speed with the own fill now the Scores one, Aligner::auto_scores_): 6 threads the
+//     shared fill wins to L130 against the old own fill (1.2-2.0x) and collapses from L200
+//     (0.45, 0.1 at L300); against the Scores fill it wins at L100 for DNA and protein Local
+//     (own 0.61-0.98) and loses for protein Global (1.07-1.17), and at L130 protein loses
+//     outright (Global 1.24-1.41) where DNA ties (0.93-0.97) -> 1280 (the +-10 % L100 groups
+//     whole, L130 out; 1024 cut them in two); 1 thread the same picture -> 1536.  SSE one thread (wloczykij sse4, and nighthaven
+//     forced to sse4 against the old own fill 0.54-0.62 to L300): to L200-L250 -> 3072.
+// NEON (spot, M1, Fedora Asahi, 1 and 8 threads, the same sweeps on 0.8.0): the shared score
+//   kernel wins at L100 in every mode (0.55-0.92), at L160 only affine (0.80-0.93; linear
+//   loses 1.09-1.30), Global affine to L300-L500 (0.90-0.96) -> Local 17000, Global affine
+//   100000, Global linear 17000 (4700 cost L100 1.2-1.7x).  One thread the shared hard fill
+//   wins to L200 (1.8-1.9x the old own fill, 1.3x the Scores one) and at L300 loses to the
+//   Scores fill -> group_kb_1 3072 (1400).  The build with these on (gatesad, f4e3859) against
+//   0.8.0 on spot, 2026-12-17, best of 3 alternated: DNA L100 int16 score 1.22-1.72x (1 and
+//   8 threads), protein L300 int16 paths 1.33-1.50x, L100 paths, L1000 and mirna 1.00.
+//   One thread again the same day (gate_sweep_paths.py, pairs of +-10 % lengths, the budget
+//   lifted / 3072): protein affine 1.16-1.23 (int32 pairs int16 holds: 1.47-1.57) at L250,
+//   1.11 (1.22-1.25) at L300, 1.00 from L400 and at L160-L200 (0.97-1.01), 5120 KiB reading
+//   the same as no cap -> group_kb_1 5120; DNA affine 1.33-1.92 at L250, 1.5-2.3 at L300-L400,
+//   1.3-1.7 at L500, linear 1.06-1.13 at L400, 1.3-1.65 at L500-L700, <= 1.09 at L1000, 1.00
+//   from L1500, 16 MiB reading the same as no cap -> group_small_kb_1 16384 (it was 0).
 // The small-alphabet score caps of int16 per level (score_small_local / _global), measured
 // with the inter-pair int8 tier in (proto/int8-inter; the int8 groups of int16 AND int32
 // batches take int16's caps), DNA related pairs, cap lifted / default:
@@ -1167,6 +1424,7 @@ inline bool inter_score_ok(size_t nalpha, int M, int n, bool affine, bool local,
                                : (single ? c.score_affine_g1 : c.score_affine_g);
     const uint32_t small = local ? c.score_small_local
                          : (std::is_same_v<T, float> && !affine) ? gate_caps(level).f32_small_global_lin
+                         : (!affine && c.score_small_global_lin)  ? c.score_small_global_lin
                                                                  : c.score_small_global;
     // Up to 8 letters its own override (inter_score_small_cells): without one, a sweep
     // that set the gather cap off still sent DNA pairs past ~L43 to their own fill.
@@ -1352,6 +1610,8 @@ struct LevelKernels {
     int           inter_w8 = 0;
     score8_try_fn score8_try = nullptr;         // its gates and run (simd_levels.cpp), set with score_i8
     score8_own_fn score8_own = nullptr;         // BatchEngine::int8_own_'s test (simd_levels.cpp)
+    score16_fn     score_i16p = nullptr;        // score only in proving int16 lanes (score16_kernel_impl.inl)
+    score16_try_fn score16_try = nullptr;       // its gates and run (simd_levels.cpp), set with score_i16p
     inter_soft_fn inter_soft = nullptr;         // inter-pair soft pass, double (W = d.inter_w)
     soft_pair_fn  soft_pair_linear = nullptr;   // per-pair scaled forward-backward ↓
     soft_pair_fn  soft_pair_affine = nullptr;
@@ -1389,6 +1649,21 @@ struct LevelKernels {
     }
     template <class T> SgTypedKernels<T>& sg_of() {
         return const_cast<SgTypedKernels<T>&>(static_cast<const LevelKernels*>(this)->sg_of<T>());
+    }
+    // The adaptive band's kernels (band_kernel_impl.inl, the level's band unit) and the
+    // tier's entry (simd_levels.cpp).  After everything else, as the sg slots.
+    band_fn_t<double>  band_d = nullptr;
+    band_fn_t<float>   band_f = nullptr;
+    band_fn_t<int16_t> band_i16 = nullptr;
+    band_fn_t<int32_t> band_i32 = nullptr;
+    band_fn_t<int64_t> band_i64 = nullptr;
+    band_try_fn        band_try = nullptr;
+    template <class T> band_fn_t<T> band_of() const noexcept {
+        if constexpr (std::is_same_v<T, double>)        return band_d;
+        else if constexpr (std::is_same_v<T, float>)    return band_f;
+        else if constexpr (std::is_same_v<T, int16_t>)  return band_i16;
+        else if constexpr (std::is_same_v<T, int32_t>)  return band_i32;
+        else { static_assert(std::is_same_v<T, int64_t>, "unsupported scalar type"); return band_i64; }
     }
 };
 
@@ -1458,8 +1733,15 @@ template <class T>
 NWGRAD_BASELINE_ONLY
 void register_level_profile(SimdLevel l, typename TypedKernels<T>::profile_fn profile_build);
 
+// The adaptive band's kernels, from the level's band TU (level_<name>_band.cpp).
+NWGRAD_BASELINE_ONLY
+void register_level_band(SimdLevel l, band_fn_t<double> d, band_fn_t<float> f, band_fn_t<int16_t> i16,
+                         band_fn_t<int32_t> i32, band_fn_t<int64_t> i64);
 NWGRAD_BASELINE_ONLY
 void register_level_common(SimdLevel l, int row_block, score8_fn score_i8);
+// The int16 proving score kernel (score16_kernel_impl.inl), from the level's typed unit.
+NWGRAD_BASELINE_ONLY
+void register_level_score16(SimdLevel l, score16_fn score_i16p);
 // The inter-pair int8 score kernel, from the level's inter TU.
 NWGRAD_BASELINE_ONLY
 void register_level_inter8(SimdLevel l, void (*inter_score_i8)(InterJobT<int8_t>&), int inter_w8);

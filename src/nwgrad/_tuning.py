@@ -29,12 +29,21 @@ the double soft kernels, as float32 always does; 0 restores gradual underflow, t
 arithmetic of 0.7 and earlier), with ``NWGRAD_SOFT_DOUBLE_FTZ`` as its environment fallback.  And
 ``inter_group_tiles``, the inter-pair planner's tile size in groups (default: sqrt of the
 eligible pairs over W; 0 or 1: the old grouping by (len B, len A); ``None``: one tile per
-ragged len-B window), which moves only speed.  ``soft_guide_defer`` is a switch that
+ragged len-B window), which moves only speed.  ``score_int16`` is the proving int16
+score tier's mode (0 off, 1 long rows past int16's a-priori bound and long linear rows, 2
+every eligible problem; ``NWGRAD_INT16P`` is its environment fallback; results never
+change).  ``soft_guide_defer`` is a switch that
 never moves results: under ``soft_guide="eager"`` a soft ``score_and_grad()`` may leave each guide to be computed on first use, under a snapshot
 of the params it scored (the same guide, bit for bit).  1 (the default): adaptive, it
 defers unless at least half the batch's guides were read after each of its last two soft
 calls; 2: always defer; 0: never, the guide inside the call as before
-(``NWGRAD_SOFT_GUIDE_DEFER`` is its environment fallback).  A batch regroups its
+(``NWGRAD_SOFT_GUIDE_DEFER`` is its environment fallback).  The adaptive band's three
+never move results either: ``band_global`` (0: never; 1: Global pairs of at least
+``band_min_len`` residues try a diagonal band whose width is then proved sufficient, held
+off after pairs that declined; 2: every Global problem, at any length and band width --
+the tests' setting; ``NWGRAD_BAND`` is its environment fallback), ``band_min_len`` and
+``band_max_pct`` (the band's cells as a percentage of the table's above which mode 1
+declines).  A batch regroups its
 cached inter-pair plan on the next call after any change.  Not thread-safe to change
 while work is in flight.
 """
