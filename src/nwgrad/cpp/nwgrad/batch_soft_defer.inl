@@ -36,7 +36,8 @@
 // engine's members (and so every constructor the engine units compile) stay main's.  Keyed
 // by the engine's address and checked against its full-call count, so a stale entry (a
 // batch freed, another allocated at the same address; a hard full call in between) reads
-// as a fresh start.  The table only steers when to fill guides, never what they are, so
+// as a fresh start -- unless the two counts happen to agree, which soft_note_reads_ rules
+// out for the count a new batch starts at (0).  The table only steers when to fill guides, never what they are, so
 // losing an entry (the cap below) costs at most one step's choice.
 struct SoftReadState { size_t reads = 0; int streak = 0; size_t calls = 0; };
 inline std::mutex& soft_read_mutex() noexcept { static std::mutex m; return m; }
@@ -143,9 +144,14 @@ struct BatchEngine<T, GM, AM>::SoftCall {
     }
 };
 
-// Guide reads (guide_j: 1, banded_grad: the batch) since the last full soft call.
+// Guide reads (guide_j: 1, banded_grad: the batch) since the last full soft call.  None is
+// counted before the batch's first full call: there is no full soft call for it to follow,
+// and an entry left at call count 0 is the one a NEW batch at the same address takes for
+// its own (the table's stale check is the call count) -- per-pair calls and reads on a
+// batch later freed made the next batch there fill its guides one step early.
 template<class T, GapModel GM, AlignMode AM>
 void BatchEngine<T, GM, AM>::soft_note_reads_(size_t n) const {
+    if (full_calls_ == 0) return;
     std::lock_guard<std::mutex> g(soft_read_mutex());
     soft_read_entry(this, full_calls_).reads += n;
 }

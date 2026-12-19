@@ -486,3 +486,32 @@ def test_per_pair_reads_resolve_batch(fill, threads, cname):
         assert gd == ge
         for x, y in zip(oe, od):
             np.testing.assert_array_equal(x, y)
+
+
+def test_adaptive_state_is_not_inherited_from_a_freed_batch():
+    """Per-pair soft calls and guide reads on a batch that never ran a full call, then a
+    new batch (often at the freed one's address): its first two steps still defer.  The
+    adaptive rule's table is keyed by address and call count, and reads noted at count 0
+    used to be taken over by the next batch there (eager from its second step)."""
+    import gc
+    _tuning.reset_gates()
+    rng = np.random.default_rng(71)
+    P = dna_params(rng, "affine")
+    A, B = pairs(rng, "dna", 30)
+    for _ in range(10):
+        b0 = make(nwgrad.SeqPairBatchDouble, A, B, P, "affine", "local", "striped", threads=2)
+        for i in range(len(b0)):
+            if A[i] and B[i]:
+                b0[i].score_and_grad()
+                list(b0[i].guide_j)
+        del b0
+        gc.collect()
+        b = make(nwgrad.SeqPairBatchDouble, A, B, P, "affine", "local", "striped", threads=2)
+        pend = []
+        for _k in range(2):
+            b.score_and_grad()
+            pend.append(b._guides_pending())
+            b.banded_grad(3)
+        assert pend == [len(b), len(b)]
+        del b
+        gc.collect()
