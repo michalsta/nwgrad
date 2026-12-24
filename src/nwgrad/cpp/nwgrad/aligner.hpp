@@ -1518,7 +1518,7 @@ struct Aligner {
             na.tb_ = tb_; na.tb_auto_ = tb_auto_;
             // int16 `auto`'s Scores fill where int16's own `auto` takes it (auto_scores_): the
             // narrow aligner walks its tables into a held path below (narrow_scores_on()).
-            na.auto_scores_ok_ = sizeof(N) == 2 && narrow_scores_on();
+            na.auto_scores_ok_ = GM == GapModel::Affine && sizeof(N) == 2 && narrow_scores_on();
             na.set_problem(a_idx_, b_idx_, *params_, 0, {}, {}, {}, sc.blk.data(), nullptr, &nb);
             // Where this type's `auto` takes Grid, the narrow run takes Grid too (an explicit
             // request), whatever its own `auto` would: int16 Local `auto` keeps Pointers
@@ -1571,13 +1571,17 @@ struct Aligner {
             // Every Pointers-class fill above leaves codes or a held path, or (auto_scores_)
             // int16's striped Scores tables; anything else would not be adoptable (this
             // aligner then runs its own).
-            const bool scores = !na.pointers_ && !na.hirschberg_;
+            // (affine int16 only: elsewhere no Scores route, and the code stays out of those
+            // instantiations -- with it, linear int64 Local path L60-L200 ran 1.05-1.06x main
+            // on cudak, with the gate off too)
+            constexpr bool kScoresRoute = GM == GapModel::Affine && sizeof(N) == 2;
+            const bool scores = kScoresRoute && !na.pointers_ && !na.hirschberg_;
             if (scores && (!na.tables_striped_ || na.inter_w_ != 0)) return false;
             viterbi_score_ = static_cast<T>(na.viterbi_score_);
             best_i_ = na.best_i_; best_j_ = na.best_j_;
             best_tbl_ = static_cast<TBTable>(static_cast<int>(na.best_tbl_));   // (one enum per instantiation)
             inter_w_ = 0;
-            if (scores) {
+            if constexpr (kScoresRoute) if (scores) {
                 // The int16 Scores fill (auto_scores_; every other Pointers-class fill above
                 // leaves codes or a held path).  Its tables are int16, so the narrow aligner
                 // walks them here -- the walk every consumer would take, which picks Pointers'

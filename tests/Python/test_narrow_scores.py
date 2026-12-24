@@ -57,7 +57,7 @@ def _run(cls, A, B, P, fill, gm, **kw):
            "coords": [b[i].coordinates().tolist() for i in range(len(A))],
            "guides": [list(b[i].guide_j) for i in range(len(A))]}
     if gm == "hard":
-        out["grads"] = np.asarray(b.grads()).tolist()
+        out["grads"] = [np.asarray(x).tolist() for x in b.grads()]
         out["cg"] = b.compute_grad().to_dict()
     # the gradient pass alone (no stored paths): hard_fields / the guide from its own walk
     b2 = cls(A, B, P, grad_mode=gm, **kw)
@@ -65,7 +65,7 @@ def _run(cls, A, B, P, fill, gm, **kw):
     out["sum"] = b2.score_and_grad()
     out["guides2"] = [list(b2[i].guide_j) for i in range(len(A))]
     if gm == "hard":
-        out["grads2"] = np.asarray(b2.grads()).tolist()
+        out["grads2"] = [np.asarray(x).tolist() for x in b2.grads()]
     return out
 
 
@@ -132,7 +132,7 @@ def test_narrowed_scores_walk_edges(level):
                         b.score_and_grad(keep_paths=True)
                         outs.append((list(b.scores()), [b[i].aligned() for i in range(len(A))],
                                      [list(b[i].guide_j) for i in range(len(A))],
-                                     np.asarray(b.grads()).tolist()))
+                                     [np.asarray(x).tolist() for x in b.grads()]))
                 assert outs[0] == outs[1]
 
 
