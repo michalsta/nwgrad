@@ -3103,8 +3103,14 @@ the loaded host).  Without stored paths (`keep_paths=False`,
 the hard gradient alone; first build, 5 rounds, two arms), branch / main: int32 Global 0.78 / 0.68 /
 0.62 / 0.61 / 1.00 at L60 / L100 / L200 / L400 / L1000, Local 0.85 / 0.78 / 0.75 / 0.67 /
 1.00; int64 Global 0.79 / 0.70 / 0.65 / 0.63 / 1.00, Local 0.87 / 0.79 / 0.75 / 0.67 /
-1.00.  AVX2 / AVX-512 / NEON and
-the targets' sse4 (skynet / wloczykij): not yet timed.
+1.00.
+**AVX2** (nighthaven, 2026-12-24, quiet, release-wheel flags, `tools/bench_narrow_scores.py`,
+main 7e730dc / branch / branch with the gate off in alternating processes, 7 rounds, 1 thread,
+with stored paths), branch / main at L60 / L100 / L200 / L400 / L1000: int32 Global 0.83 /
+0.76 / 0.60 / 0.76 / 1.00, Local 0.98 / 0.87 / 0.71 / 0.71 / 1.00; int64 Global 0.84 / 0.77 /
+0.63 / 0.75 / 1.00, Local 0.99 / 0.88 / 0.71 / 0.71 / 1.00; linear int32 / int64 0.99-1.01;
+gate off 0.99-1.01 in every cell.  Without stored paths (5 rounds): 0.59-0.84 Global,
+0.71-0.97 Local.  AVX-512, NEON and the targets' sse4 (skynet / wloczykij): not yet timed.
 
 ### The gates after 0.8.0: stale int16 budgets, serial groups, the Scores fill (branch `perf/gates-catchup`, 2026-12-16)
 
