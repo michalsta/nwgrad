@@ -281,10 +281,13 @@ the sweep only has square protein pairs and 22 x L DNA pairs, so a short-A shape
 
 ## Gate follow-ups from the 2026-12-16 round (AGENTS.md, "The gates after 0.8.0")
 
-- **A narrowed Scores walk.** int16 `auto` runs the Scores fill (1.3-1.9x the Pointers one
-  at L60-L400), but an int32 / int64 pair narrowed onto int16 keeps Pointers, because the
-  wide aligner adopts codes.  Letting the narrow aligner walk its own tables (path, guide,
-  gradient counts are type-free) would give int32 batches the same gain.
+- **A narrowed Scores walk: done on branch `perf/narrow-scores-walk` (2026-12-24), cudak
+  sse4 only** (AGENTS.md "The narrowed Scores walk").  The narrow aligner runs int16
+  `auto`'s Scores fill and walks it into a held path (gate `narrow_scores`).  cudak, 1
+  thread, protein paths: int32 / int64 affine 0.60-0.80 of main at L60-L400 Global,
+  0.67-0.86 Local; L1000 and linear 1.00.  To do: time it on AVX2 (nighthaven), AVX-512
+  (solace) and NEON (spot), and on skynet / wloczykij sse4 (cudak is not a target); 6
+  threads too; the inter-pair NI groups' lanes (`Work::nfull`) are untouched.
 - **AVX-512 is unmeasured for all of it** (solace down): its int16 small-alphabet caps are
   already off, its budgets (1024 / 1024) and `auto_scores_` are not touched.  SSE2 likewise.
 - **NEON: shipped 2026-12-17.**  The build with the int16 score caps (Local 17000 / Global

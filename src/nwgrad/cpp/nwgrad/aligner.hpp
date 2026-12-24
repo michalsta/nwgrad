@@ -1573,7 +1573,7 @@ struct Aligner {
             // aligner then runs its own).
             // (affine int16 only: elsewhere no Scores route, and the code stays out of those
             // instantiations -- with it, linear int64 Local path L60-L200 ran 1.05-1.06x main
-            // on cudak, with the gate off too)
+            // on cudak, with the gate off too; without it 1.00)
             constexpr bool kScoresRoute = GM == GapModel::Affine && sizeof(N) == 2;
             const bool scores = kScoresRoute && !na.pointers_ && !na.hirschberg_;
             if (scores && (!na.tables_striped_ || na.inter_w_ != 0)) return false;
