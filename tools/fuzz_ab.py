@@ -2,6 +2,7 @@
 """A/B differential fuzz: the same random batches through two nwgrad builds.
 
     python tools/fuzz_ab.py --a /path/to/old/python --b /path/to/new/python 0 200
+    python tools/fuzz_ab.py --a PY --b PY --a-set NWGRAD_NARROW_SCORES=0 --int 0 200   # one build, A/B by env
 
 Each seed builds one homogeneous batch (one gap model / mode / grad mode — what 0.6
 requires; one params — what 0.8 requires), runs score_and_grad(), set_params() +
@@ -13,6 +14,10 @@ soft per-pair results must agree exactly.  Only the summed compute_grad() of sof
 may differ in the last bits (pre-0.6 merged per-thread sums in completion order).
 
     python tools/fuzz_ab.py --dump SEED OUT.pkl    # internal: one build, one seed
+
+--int: the integer batches instead (int16 / int32 / int64, integer params from ties to
+scales past int16's bound, global / local / glocal, hard / none): the narrowing paths
+(own fills at int16 / int32, the narrowed Scores walk, inter-pair groups at NI).
 """
 import argparse, pickle, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
@@ -34,6 +39,25 @@ def rparams(nwgrad, rng, alpha, gm):
     return nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet=alpha), go, ge, go * 1.3, ge * 0.8)
 
 
+def rparams_int(nwgrad, rng, alpha, gm):
+    n = len(alpha)
+    scale = int(rng.choice([1, 1, 1, 2, 5, 40, 400]))
+    kind = rng.integers(3)
+    if kind == 0:
+        m = np.full((n, n), -1); np.fill_diagonal(m, 2)
+    elif kind == 1:
+        m = rng.integers(-4, 6, (n, n))
+    else:
+        m = rng.integers(-4, 12, (n, n)); m = np.minimum(m, m.T)
+    m = m * scale
+    go = 0 if gm == "linear" else int(rng.choice([0, 1, 2, 4, 11])) * scale
+    ge = int(rng.choice([0, 1, 1, 2])) * scale
+    go2 = go if rng.random() < 0.5 else go + scale
+    ge2 = ge if rng.random() < 0.5 else ge + scale
+    return nwgrad.AlignParams(nwgrad.SubstMatrix(m.astype(float), alphabet=alpha),
+                              float(go), float(ge), float(go2), float(ge2))
+
+
 def rlen(rng):
     r = rng.random()
     if r < 0.05: return 0
@@ -43,16 +67,23 @@ def rlen(rng):
     return int(rng.integers(500, 700))
 
 
-def dump(seed, out):
+def dump(seed, out, ints=False):
     import warnings
     warnings.simplefilter("ignore")
     import nwgrad
     rng = np.random.default_rng(seed)
     alpha = str(rng.choice(["ACGT", nwgrad.PROTEIN.symbols, "ACGTN"]))
-    prec = str(rng.choice(["double", "float32"]))
-    tb = str(rng.choice(["auto", "pointers", "scores", "hirschberg"]))
-    gm = str(rng.choice(["affine", "linear"])); mode = str(rng.choice(["global", "local"]))
-    gd = str(rng.choice(["hard", "hard", "soft", "none"]))
+    if ints:
+        prec = str(rng.choice(["int16", "int32", "int32", "int64", "int64"]))
+        tb = str(rng.choice(["auto", "auto", "auto", "pointers", "scores", "hirschberg"]))
+        gm = str(rng.choice(["affine", "affine", "linear"]))
+        mode = str(rng.choice(["global", "local", "glocal"]))
+        gd = str(rng.choice(["hard", "hard", "none"]))
+    else:
+        prec = str(rng.choice(["double", "float32"]))
+        tb = str(rng.choice(["auto", "pointers", "scores", "hirschberg"]))
+        gm = str(rng.choice(["affine", "linear"])); mode = str(rng.choice(["global", "local"]))
+        gd = str(rng.choice(["hard", "hard", "soft", "none"]))
     fill = str(rng.choice(["interpair", "striped", "rowwise"]))
     soft_guide = str(rng.choice(["eager", "lazy", "posterior"]))
     threads = int(rng.integers(1, 5))
@@ -62,11 +93,15 @@ def dump(seed, out):
     A = ["".join(rng.choice(list(alpha), rlen(rng))) for _ in range(k)]
     B = ["".join(rng.choice(list(alpha), lb if rng.random() < 0.7 else rlen(rng)))
          for _ in range(k)]
-    p = rparams(nwgrad, rng, alpha, gm)
-    p2 = rparams(nwgrad, rng, alpha, gm)
+    rp = rparams_int if ints else rparams
+    p = rp(nwgrad, rng, alpha, gm)
+    p2 = rp(nwgrad, rng, alpha, gm)
     w = rng.normal(size=k)
 
-    cls = nwgrad.SeqPairBatchDouble if prec == "double" else nwgrad.SeqPairBatch
+    cls = {"double": nwgrad.SeqPairBatchDouble, "float32": nwgrad.SeqPairBatch,
+           "int16": getattr(nwgrad, "SeqPairBatchInt16", None),
+           "int32": getattr(nwgrad, "SeqPairBatchInt32", None),
+           "int64": getattr(nwgrad, "SeqPairBatchInt64", None)}[prec]
     new_api = not hasattr(nwgrad, "BatchAligner")
     ctor = "seqs_a" in (cls.__init__.__doc__ or "")   # pairs in the constructor (0.7+)
 
@@ -166,26 +201,31 @@ def main():
     ap.add_argument("lo", type=int, nargs="?"); ap.add_argument("hi", type=int, nargs="?")
     ap.add_argument("--a"); ap.add_argument("--b")
     ap.add_argument("--a-env", default=""); ap.add_argument("--b-env", default="")
+    # environment assignments for one side, "K=V,K2=V2" (e.g. --a-set NWGRAD_NARROW_SCORES=0)
+    ap.add_argument("--a-set", default=""); ap.add_argument("--b-set", default="")
     ap.add_argument("--dump", nargs=2)
     ap.add_argument("--jobs", type=int, default=8)
+    ap.add_argument("--int", action="store_true", help="integer batches (see the header)")
     a = ap.parse_args()
     if a.dump:
-        dump(int(a.dump[0]), a.dump[1]); return
+        dump(int(a.dump[0]), a.dump[1], a.int); return
     import os, tempfile
     tmp = tempfile.mkdtemp()
 
-    def run(py, env, seed, tag):
+    def run(py, env, seed, tag, sets=""):
         out = f"{tmp}/{tag}{seed}.pkl"
         e = dict(os.environ)
         if env: e["PYTHONPATH"] = env
-        p = subprocess.run([py, __file__, "--dump", str(seed), out], env=e,
+        for kv in filter(None, sets.split(",")):
+            k, v = kv.split("=", 1); e[k] = v
+        p = subprocess.run([py, __file__, "--dump", str(seed), out] + (["--int"] if a.int else []), env=e,
                            capture_output=True, text=True)
         if p.returncode != 0:
             return {"error": ("CRASH", f"rc={p.returncode} {p.stderr[-300:]}")}
         return pickle.load(open(out, "rb"))
 
     def one(seed):
-        ra, rb = run(a.a, a.a_env, seed, "a"), run(a.b, a.b_env, seed, "b")
+        ra, rb = run(a.a, a.a_env, seed, "a", a.a_set), run(a.b, a.b_env, seed, "b", a.b_set)
         r = compare(ra, rb)
         return f"seed {seed} {ra.get('cfg')}: {r}" if r else None
 
