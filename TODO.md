@@ -279,6 +279,24 @@ the sweep only has square protein pairs and 22 x L DNA pairs, so a short-A shape
   0.77x of October). Which hardware the SSE table should follow is a decision to make
   before changing it (Westmere / Sandy Bridge unmeasured; cudak has no bench setup).
 
+## Gate follow-ups from the 2026-12-24 round (AGENTS.md, "Global DNA float score-only and the adaptive band")
+
+- **Unrelated long Global affine pairs lose 0.66-0.78** (AVX2, double from L1000, float32
+  from L2000): the band rule sends every band-eligible pair to its own fill, and when the
+  band declines the own fill is slower than the shared kernel.  A planner-side probe (the
+  band's first fill, ~7 % of the table at L1000, before grouping; pairs it proves are done)
+  would route both kinds right; params changes then invalidate the result.
+- **The band rule is AVX2-only.**  AVX-512, NEON and SSE2 band fields are 0 (unmeasured);
+  SSE4's own kernels win without the band (caps moved instead).  Integer types are not
+  covered by the rule (their int16 groups / int8 tiers have their own caps).
+- **Local small-alphabet score caps are stale** (AVX2, the same sweep on main 7e730dc,
+  untouched here): default / best 0.55-0.64 at float32 affine sq L100 (own fill where the
+  shared kernel wins) and double affine 22 x 1000-3000.  And the own Local / Glocal affine
+  score fill slows ~1.4-1.6x between L700-1500 and L1000-2000 (double / float32) while the
+  shared kernel does not: a per-pair kernel switching form at a row length, not routing.
+- AVX2 Glocal float32 linear 22 x 1000-3000 stays shared at 0.68-0.73 of its own fill (the
+  200000-cell cap); Glocal affine double sq L300-500 likewise (0.82-0.93).
+
 ## Gate follow-ups from the 2026-12-16 round (AGENTS.md, "The gates after 0.8.0")
 
 - **A narrowed Scores walk.** int16 `auto` runs the Scores fill (1.3-1.9x the Pointers one
