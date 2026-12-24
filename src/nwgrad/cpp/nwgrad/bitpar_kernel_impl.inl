@@ -152,7 +152,7 @@ struct BpV {
 
 #ifndef NWGRAD_BITPAR_NO_VECTOR
 template <int NV>
-static long long bitpar_band_vec(::BitparScratch& s, int m, int n, int w, long long* blocks) {
+static long long bitpar_band_vec(::BitparScratch& s, int m, int n, int w, long long* blocks, int trace) {
     constexpr int W = BpV::W, B = NV * W;
     static_assert(B <= ::kBitparPad);
     const int nb = s.nb;
@@ -169,6 +169,22 @@ static long long bitpar_band_vec(::BitparScratch& s, int m, int n, int w, long l
     const BpV ONE = BpV::gen([](int) { return std::uint64_t(1); });
     long long steps = 0;
     constexpr long long kNever = (1LL << 60);
+    std::uint64_t* trw = nullptr;       // the trace (bitpar_unit.hpp, "THE PATH"): 2 B words a trip
+    if (trace) {
+        s.tr_B = B; s.tr_lo = lo; s.tr_hi = hi;
+        const std::size_t ng = static_cast<std::size_t>((nb + B - 1) / B);
+        s.tr_base.resize(ng); s.tr_t0.resize(ng);
+        std::size_t tot = 0;
+        for (std::size_t g = 0; g < ng; ++g) {
+            const long long r0 = static_cast<long long>(g) * B, rl = std::min<long long>(nb, r0 + B) - 1;
+            const long long t0 = std::max<long long>(1, 64 * r0 + 1 + lo);
+            const long long t1 = std::min<long long>(n, 64 * rl + 64 + hi) + (rl - r0);
+            s.tr_base[g] = tot; s.tr_t0[g] = t0;
+            tot += static_cast<std::size_t>(t1 - t0 + 1) * 2 * B;
+        }
+        if (s.tr.size() < tot) s.tr.resize(tot);
+        trw = s.tr.data();
+    }
 
     for (int r0 = 0; r0 < nb; r0 += B) {
         const int nbk = std::min(B, nb - r0);
@@ -203,7 +219,8 @@ static long long bitpar_band_vec(::BitparScratch& s, int m, int n, int w, long l
         }
         // The trips ta .. tb - 1, the lanes' masks fixed: ACT all ones on a running lane,
         // END all ones on an ended one.
-        auto run = [&](long long ta, long long tb, bool all, const BpV* ACT, const BpV* END) __attribute__((always_inline)) {
+        std::uint64_t* const trg = trw ? trw + s.tr_base[static_cast<std::size_t>(r0 / B)] : nullptr;
+        auto run = [&](long long ta, long long tb, bool all, bool tr, const BpV* ACT, const BpV* END) __attribute__((always_inline)) {
             for (long long t = ta; t < tb; ++t) {
                 BpV OP[NV], OM[NV];
                 for (int v = 0; v < NV; ++v) {
@@ -212,6 +229,7 @@ static long long bitpar_band_vec(::BitparScratch& s, int m, int n, int w, long l
                     BpV Eq = BpV::gen([&](int k) __attribute__((always_inline)) { return rw[k][bt[-k]]; });
                     const BpV Pv = P[v], Mv = M[v];
                     const BpV Xv = Eq | Mv;
+                    const BpV Eq0 = Eq;
                     Eq = Eq | CM[v];
                     const BpV Xh = (((Eq & Pv) + Pv) ^ Pv) | Eq;
                     BpV Ph = Mv | BpV::andnot(Xh | Pv, BpV::ones());
@@ -229,6 +247,11 @@ static long long bitpar_band_vec(::BitparScratch& s, int m, int n, int w, long l
                         om = BpV::andnot(END[v], om);
                     }
                     OP[v] = op; OM[v] = om;
+                    if (tr) {
+                        std::uint64_t* const o = trg + static_cast<std::size_t>(t - t0) * 2 * B + v * W;
+                        (Eq0 | BpV::andnot(Xh | Mv, BpV::ones())).store(o);
+                        P[v].store(o + B);
+                    }
                 }
                 hb[t - (B - 1)] = static_cast<unsigned char>(OP[NV - 1].top() | (OM[NV - 1].top() << 1));
                 const std::uint64_t c = hb[t + 1];
@@ -248,11 +271,14 @@ static long long bitpar_band_vec(::BitparScratch& s, int m, int n, int w, long l
                 em[l] = ta > en[l] ? ~std::uint64_t(0) : 0;
                 all = all && a;
             }
-            if (all) run(ta, tb, true, nullptr, nullptr);
-            else {
+            if (all) {
+                if (trg) run(ta, tb, true, true, nullptr, nullptr);
+                else run(ta, tb, true, false, nullptr, nullptr);
+            } else {
                 BpV ACT[NV], END[NV];
                 for (int v = 0; v < NV; ++v) { ACT[v] = BpV::load(am + v * W); END[v] = BpV::load(em + v * W); }
-                run(ta, tb, false, ACT, END);
+                if (trg) run(ta, tb, false, true, ACT, END);
+                else run(ta, tb, false, false, ACT, END);
             }
             ta = tb;
         }
@@ -265,9 +291,9 @@ static long long bitpar_band_vec(::BitparScratch& s, int m, int n, int w, long l
 // The level's pass: two vectors a group when the band is wide enough to keep their
 // lanes busy (a lane idles while its block is outside the band: lane l runs 65 l
 // columns behind lane 0 in band terms), else one.
-static long long bitpar_band_level(::BitparScratch& s, int m, int n, int w, long long* blocks) {
+static long long bitpar_band_level(::BitparScratch& s, int m, int n, int w, long long* blocks, int trace) {
     const long long span = 2LL * w + std::abs(static_cast<long long>(n) - m) + 64;   // a block's columns
-    if (span >= 65LL * 4 * BpV::W) return bitpar_band_vec<2>(s, m, n, w, blocks);
-    return bitpar_band_vec<1>(s, m, n, w, blocks);
+    if (span >= 65LL * 4 * BpV::W) return bitpar_band_vec<2>(s, m, n, w, blocks, trace);
+    return bitpar_band_vec<1>(s, m, n, w, blocks, trace);
 }
 #endif

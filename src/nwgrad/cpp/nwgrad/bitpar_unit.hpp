@@ -34,6 +34,19 @@
 //     Top(r + 1) = Top(r) + |pv_r| - |mv_r| + ce(r + 1) - ce(r);
 // the last block ends at column n and counts its rows up to m.
 //
+// THE PATH.  A pass can leave two bits a cell it ran (`trace`): DG, the diagonal move is
+// optimal, D(i, j) == D(i - 1, j - 1) + [a_i != b_j]; UP, the vertical one is,
+// D(i, j) == D(i - 1, j) + 1 (pv itself).  With dd = D(i, j) - D(i - 1, j - 1), 0 or 1,
+// and D0 = Xh | Mv the rows where dd == 0 (Hyyro), DG = Eq | ~D0: a match always has
+// dd == 0, a mismatch is optimal when dd == 1.  When neither bit is set the horizontal
+// move is optimal.  bitpar_walk() reads them in the linear Pointers walk's order
+// (diagonal before up before left), so on a band that holds every optimal path -- any
+// w >= (d - |D|) / 2, by the bound above -- it returns that walk's path, ties included:
+// a cell on an optimal path holds the true distance, a neighbour's value is a real
+// path's cost (no less than its true distance), so a move a bit calls optimal IS
+// optimal, and every truly optimal predecessor lies on an optimal path, in the band,
+// with its true value.
+//
 // Two kernels run a pass: the scalar one here (column by column; the reference, and
 // what a level without a vector form runs), and the level's vector kernel
 // (bitpar_kernel_impl.inl: consecutive blocks in 64-bit lanes on a skewed diagonal).
@@ -51,11 +64,19 @@ struct BitparScratch {
     std::vector<std::uint64_t> pv, mv;  // nb + pad
     std::vector<unsigned char> bs;      // b's slots: column j at [kBitparPad + j], zero (no match) around
     std::vector<unsigned char> hbuf;    // the vector kernels' horizontal deltas between block groups
+    // The trace of the last pass run with `trace`: blocks in groups of tr_B; group g's
+    // trips from tr_t0[g], 2 tr_B words a trip at tr_base[g] (DG of each lane, then UP);
+    // block r = g tr_B + l runs column j on trip j + l.
+    std::vector<std::uint64_t> tr;
+    std::vector<std::size_t> tr_base;
+    std::vector<long long> tr_t0;
+    int tr_B = 1;
+    long long tr_lo = 0, tr_hi = 0;     // the traced pass's diagonals
     int slot[256];                      // slot 0: a letter A lacks
     int nb = 0, ns = 1;
 };
 
-using bitpar_pass_fn = long long (*)(BitparScratch&, int m, int n, int w, long long* blocks);
+using bitpar_pass_fn = long long (*)(BitparScratch&, int m, int n, int w, long long* blocks, int trace);
 
 inline void bitpar_prepare(BitparScratch& s, const unsigned char* a, int m, const unsigned char* b, int n) {
     const int nb = (m + 63) / 64;
@@ -94,7 +115,7 @@ inline long long bitpar_value(const BitparScratch& s, int m, int n, long long hi
 }
 
 // One pass, column by column (the reference kernel).
-inline long long bitpar_band_scalar(BitparScratch& s, int m, int n, int w, long long* blocks) {
+inline long long bitpar_band_scalar(BitparScratch& s, int m, int n, int w, long long* blocks, int trace) {
     const int nb = s.nb, ns = s.ns;
     const int D = n - m;
     const long long hi = static_cast<long long>(std::max(0, D)) + w, lo = static_cast<long long>(std::min(0, D)) - w;
@@ -103,6 +124,19 @@ inline long long bitpar_band_scalar(BitparScratch& s, int m, int n, int w, long 
     const std::uint64_t* const peq = s.peq.data();
     const unsigned char* const bs = s.bs.data() + kBitparPad;
     for (int r = 0; r < nb; ++r) { pv[r] = ~std::uint64_t(0); mv[r] = 0; }
+    std::uint64_t* tr = nullptr;
+    if (trace) {                        // a group a block: its trips are its columns
+        s.tr_B = 1; s.tr_lo = lo; s.tr_hi = hi;
+        s.tr_base.resize(static_cast<std::size_t>(nb)); s.tr_t0.resize(static_cast<std::size_t>(nb));
+        std::size_t tot = 0;
+        for (int r = 0; r < nb; ++r) {
+            const long long cs = std::max<long long>(1, 64LL * r + 1 + lo), ce = std::min<long long>(n, 64LL * r + 64 + hi);
+            s.tr_base[static_cast<std::size_t>(r)] = tot; s.tr_t0[static_cast<std::size_t>(r)] = cs;
+            tot += 2 * static_cast<std::size_t>(ce - cs + 1);
+        }
+        if (s.tr.size() < tot) s.tr.resize(tot);
+        tr = s.tr.data();
+    }
     long long steps = 0;
     int first = 0, last = 0;            // blocks first .. last - 1 run in this column
     for (int j = 1; j <= n; ++j) {
@@ -112,6 +146,7 @@ inline long long bitpar_band_scalar(BitparScratch& s, int m, int n, int w, long 
         std::uint64_t hp = 1, hm = 0;   // the horizontal delta entering the first block from above: +1
         for (int r = first; r < last; ++r) {
             std::uint64_t Eq = peq[static_cast<std::size_t>(r) * static_cast<std::size_t>(ns) + sl];
+            const std::uint64_t Eq0 = Eq;
             const std::uint64_t Pv = pv[r], Mv = mv[r];
             const std::uint64_t Xv = Eq | Mv;
             Eq |= hm;
@@ -124,6 +159,12 @@ inline long long bitpar_band_scalar(BitparScratch& s, int m, int n, int w, long 
             pv[r] = Mh | ~(Xv | Ph);
             mv[r] = Ph & Xv;
             hp = op; hm = om;
+            if (tr) {
+                std::uint64_t* const o = tr + s.tr_base[static_cast<std::size_t>(r)] +
+                                         2 * static_cast<std::size_t>(j - s.tr_t0[static_cast<std::size_t>(r)]);
+                o[0] = Eq0 | ~(Xh | Mv);
+                o[1] = pv[r];
+            }
         }
         steps += last - first;
     }
@@ -131,17 +172,54 @@ inline long long bitpar_band_scalar(BitparScratch& s, int m, int n, int w, long 
     return bitpar_value(s, m, n, hi);
 }
 
+// The path of the last traced pass, start to end: 0 a diagonal move, 1 a vertical one
+// (a gap in B), 2 a horizontal one (a gap in A) -- band_run's linear hops.  False if the
+// walk leaves the columns a block ran (never, on a band that holds every optimal path).
+inline bool bitpar_walk(const BitparScratch& s, int m, int n, std::vector<unsigned char>& hops) {
+    hops.clear();
+    hops.reserve(static_cast<std::size_t>(m) + static_cast<std::size_t>(n));
+    const std::size_t TB = static_cast<std::size_t>(s.tr_B);
+    const std::uint64_t* const tr = s.tr.data();
+    int i = m, j = n;
+    while (i > 0 && j > 0) {
+        const long long r = (i - 1) >> 6;
+        if (j < 64 * r + 1 + s.tr_lo || j > 64 * r + 64 + s.tr_hi) return false;
+        const std::size_t g = static_cast<std::size_t>(r) / TB, l = static_cast<std::size_t>(r) - g * TB;
+        const std::uint64_t* const p = tr + s.tr_base[g] + static_cast<std::size_t>(j + static_cast<long long>(l) - s.tr_t0[g]) * 2 * TB;
+        const int bit = (i - 1) & 63;
+        if ((p[l] >> bit) & 1) { hops.push_back(0); --i; --j; }
+        else if ((p[TB + l] >> bit) & 1) { hops.push_back(1); --i; }
+        else { hops.push_back(2); --j; }
+    }
+    if (i > 0) hops.insert(hops.end(), static_cast<std::size_t>(i), 1);
+    if (j > 0) hops.insert(hops.end(), static_cast<std::size_t>(j), 2);
+    std::reverse(hops.begin(), hops.end());
+    return true;
+}
+
 // The Global edit distance of a (m >= 1) and b (n >= 1), proved (see the head of the file).
-// `w_out`: the half-width of the pass that proved it.
+// `w_out`: the half-width of the pass that proved it.  With `hops`: the path too (THE
+// PATH; one more pass, traced, at the least width the distance allows), false if its
+// walk failed (never expected; the caller then runs its own fill).
 inline long long bitpar_distance(BitparScratch& s, const unsigned char* a, int m, const unsigned char* b, int n,
-                                 bitpar_pass_fn pass, int* w_out = nullptr, long long* blocks = nullptr) {
+                                 bitpar_pass_fn pass, int* w_out = nullptr, long long* blocks = nullptr,
+                                 std::vector<unsigned char>* hops = nullptr, bool* walked = nullptr) {
     bitpar_prepare(s, a, m, b, n);
     const long long aD = std::abs(static_cast<long long>(n) - m);
     const int wcap = std::max(m, n);
     int w = std::min(wcap, std::max(32, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(std::min(m, n)))))));
+    long long d;
     for (;;) {
-        const long long d = pass(s, m, n, w, blocks);
-        if (d <= aD + 2LL * w || w >= wcap) { if (w_out) *w_out = w; return d; }
+        d = pass(s, m, n, w, blocks, 0);
+        if (d <= aD + 2LL * w || w >= wcap) break;
         w = static_cast<int>(std::min<long long>((d - aD + 1) / 2, wcap));
     }
+    if (w_out) *w_out = w;
+    if (hops) {
+        const int wt = static_cast<int>(std::min<long long>((d - aD + 1) / 2, wcap));
+        const long long dt = pass(s, m, n, wt, blocks, 1);
+        const bool ok = dt == d && bitpar_walk(s, m, n, *hops);
+        if (walked) *walked = ok;
+    }
+    return d;
 }
