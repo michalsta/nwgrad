@@ -551,3 +551,39 @@ def test_linear_replay_windows_and_rows(case, prec):
         acc_g += w[k] * gg[k]
     np.testing.assert_array_equal(G.matrices, acc_m)
     np.testing.assert_array_equal(G.gaps, acc_g)
+
+
+@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize("fill", ["striped", "rowwise"])
+@pytest.mark.parametrize("spread", ["narrow", "wide"])
+def test_compact_profile_rows(case, fill, spread):
+    """The striped / row-wise fills build one query-profile row per DISTINCT stacked row
+    (set * n + letter), found by marks over their range when it is short and by sorting
+    when the rows are spread over many sets (K = 60, tracks on sets 0 and 59): both give
+    the inter-pair fill's results (no profile there), and with equal sets the untracked
+    batch's."""
+    rng = np.random.default_rng(7 if spread == "narrow" else 8)
+    K = 60
+    A, B, mats, gaps, _, _ = random_problem(rng, 150, K, maxlen=14)
+    if spread == "narrow":
+        tracks = [list(rng.integers(20, 23, size=len(a))) for a in A]
+    else:
+        tracks = [list(rng.choice([0, K - 1], size=len(a))) for a in A]
+    for equal in (False, True):
+        if equal:
+            mats[:] = mats[0]
+            gaps[:] = gaps[0]
+        P = to_params(mats, gaps)
+        got = make_batch(case, "_double", A, B, P, tracks, None, fill=fill)
+        ref = make_batch(case, "_double", A, B, P, tracks, None, fill="interpair")
+        for b in (got, ref):
+            b.score_and_grad()
+        np.testing.assert_array_equal(got.scores(), ref.scores())
+        for x, y in zip(got.grads(), ref.grads()):
+            np.testing.assert_array_equal(x, y)
+        if equal:
+            u = BATCH["_double"](A, B, to_params(mats[:1], gaps[:1]), n_threads=4, gap_model=case[0],
+                                 mode=case[1])
+            u.fill = fill
+            u.score_and_grad()
+            np.testing.assert_array_equal(got.scores(), u.scores())
