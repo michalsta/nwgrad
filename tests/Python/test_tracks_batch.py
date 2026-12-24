@@ -506,3 +506,48 @@ def test_flat_track_array_validation():
     # a 2-D array is still one row per pair (all of A's lengths equal)
     b = make(["AC", "GT"], tracks=np.array([[0, 1], [2, 2]]))
     assert b[1].track == [2, 2]
+
+
+@pytest.mark.parametrize("case", [c for c in CASES if c[0] == "linear"])
+@pytest.mark.parametrize("prec", ["_double", ""])
+def test_linear_replay_windows_and_rows(case, prec):
+    """The linear replay visits a stored path's row entries 32 moves at a time (the moves
+    that are not gaps in A), the gaps in A between them counted by distance: paths of
+    every length mod 32, starting at every offset mod 4 of their slot (len A + len B mod
+    4), runs of gaps in A across window edges, local paths that start with gaps in A in
+    their first row, the empty path and empty sequences — each pair's own gradient, and
+    the weighted sum the dense one."""
+    rng = np.random.default_rng(101)
+    K = 5
+    A, B = [], []
+    for la in range(0, 12):
+        for lb in list(range(0, 9)) + [31, 32, 33, 63, 64, 65, 97]:
+            A.append("".join(rng.choice(list(ALPHA), size=la)))
+            B.append("".join(rng.choice(list(ALPHA), size=lb)))
+    for _ in range(60):   # long runs of gaps in A (B much longer) and of gaps in B
+        la, lb = int(rng.integers(1, 8)), int(rng.integers(40, 140))
+        if rng.integers(0, 2):
+            la, lb = lb, la
+        A.append("".join(rng.choice(list(ALPHA), size=la)))
+        B.append("".join(rng.choice(list(ALPHA), size=lb)))
+    mats = rng.normal(0, 1.5, size=(K, N, N))
+    gaps = rng.uniform(0.05, 0.6, size=(K, 4))   # cheap gaps: long gap runs
+    tracks = [list(rng.integers(0, K, size=len(a))) for a in A]
+    gtracks = [list(rng.integers(0, K, size=len(a) + 1)) for a in A]
+    P = to_params(mats, gaps)
+    batch = make_batch(case, prec, A, B, P, tracks, gtracks)
+    batch.score_and_grad()
+    gm, gg = batch.grads()
+    ref = per_pair(case, prec, A, B, P, tracks, gtracks)
+    for k, (s, m_, g_) in enumerate(ref):
+        assert batch.scores()[k] == s, k
+        np.testing.assert_array_equal(gm[k], m_)
+        np.testing.assert_array_equal(gg[k], g_)
+    w = rng.normal(size=len(A))
+    G = batch.weighted_grad(w)
+    acc_m, acc_g = np.zeros(gm.shape[1:]), np.zeros(gg.shape[1:])
+    for k in range(len(A)):
+        acc_m += w[k] * gm[k]
+        acc_g += w[k] * gg[k]
+    np.testing.assert_array_equal(G.matrices, acc_m)
+    np.testing.assert_array_equal(G.gaps, acc_g)
