@@ -2479,8 +2479,6 @@ private:
     mutable bool               rev_ready_ = false;
     // The shared query profile's rows (TrackJob::ra/crow): each distinct stacked row once.
     mutable std::vector<uint32_t> ra_, crow_;
-    mutable std::vector<uint32_t> cmark_;               // compact_rows_'s marks (scratch)
-    mutable std::vector<uint16_t> pk_;                  // hard_path_packed's words (scratch)
     mutable bool               compact_ready_ = false;  // ra_/crow_ describe this problem
 
     // ── Precondition checks ───────────────────────────────────────────────────
@@ -5131,6 +5129,11 @@ private:
     // fields the walks and fills read by 4 bytes; protein L300 linear Local float32 path
     // read 1.014-1.025 on M1 on four code layouts, 2026-11-13).
     int sg_ = kSgGlocal;
+    // Tracked scratch, after sg_ for the same reason (in the middle of the tracked members
+    // they cost untracked float32 affine batches +0.45 % instructions on AVX2, nighthaven,
+    // 2026-12-24): compact_rows_'s marks and hard_path_packed's words.
+    mutable std::vector<uint32_t> cmark_;
+    mutable std::vector<uint16_t> pk_;
     LhbJob<T> lhb_job_(DpBuffer& buf, int ncols, int nrows) {
         LhbJob<T> job{}; job.sat = sat_;
         job.b = lhb_b_.data(); job.n = ncols;

@@ -2231,8 +2231,11 @@ private:
     // fn(mv) runs the one traceback walk of pair i; with keep, mv is an OpsSink into
     // path_[i] (and the end cell and kStored are recorded), else NoMoves.  A path has at
     // most len_a + len_b moves, so at most that many runs.
+    // Out of line: where gcc inlined it into the inter-pair worker instead (it did once the
+    // tracked replay grew, 2026-12-24), fill_guide_gaps and store_grad_ went out of line in
+    // its place and untracked affine batches ran +52 instructions a pair (nighthaven, AVX2).
     template<class Al, class Fn>
-    void with_path_(size_t i, const Al& al, bool keep, Fn&& fn) {
+    [[gnu::noinline]] void with_path_(size_t i, const Al& al, bool keep, Fn&& fn) {
         if (!keep) { fn(NoMoves{}); return; }
         auto& ops = path_[i];
         const size_t cap = len_a(i) + len_b(i);
