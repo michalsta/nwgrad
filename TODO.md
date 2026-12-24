@@ -409,14 +409,19 @@ Tracks landed on branch `tracks` (2026-10-11; see AGENTS.md, "Tracks").  Deferre
   kernels, the inter-pair hard, score-only, banded and soft fills, the scaled soft
   kernels, the row kernels and Hirschberg (2026-11-03), Grid (2026-11-05).
   Then PosimiR's backend can switch from the emulation to `mode="glocal"`.
-- **Tracked linear batches now cost 1.12-1.42x untracked** (was 0.95-1.04 when tracks
-  landed; 2026-11-05, nighthaven and spot alike, AGENTS "Tracked cost"): the untracked
-  walk got faster, the tracked replay did not.  Mostly the tracked code path (tracked1),
-  not K: the per-pair path replay in `weighted_grad` and the tracked walk are the places
-  to look (PosimiR's training step is linear and tracked).
-- **Python track conversion** (`to_tracks` in py_exports.cpp) casts each pair's list
-  separately: ~1-2 µs per pair, seconds for millions.  Accepting one flat int array plus
-  offsets would remove it.
+- **Tracked linear batches cost 1.04-1.23x untracked per step after `perf/tracked-linear`**
+  (2026-12-24, cudak sse4, 1 thread, 100k miRNA pairs; was 1.10-1.32x there; double glocal
+  trackedK 1.31 unchanged; AGENTS
+  "The tracked linear cost, cut"): the entry replay, the uint16 walk sink, the row
+  compaction and the fused setup.  Left: (1) wg still replays ~2000 instructions a pair
+  against a dense untracked add; (2) double glocal trackedK's profile build (22 distinct
+  rows, K's cost, not the tracked path's); (3) the per-row penalty loads in the fills and
+  `tracked_lanes_`.  Not yet timed on AVX2 / AVX-512 / NEON: re-measure there (nighthaven,
+  solace, spot) before quoting ratios.
+- **Python track lists** are now read into one flat buffer (exact ints directly; 2026-12-24,
+  cudak: construction 55-57 -> 44-46 ms per 100k pairs, flat `uint16` arrays 28, untracked
+  26).  The flat input (since 2026-10-12) remains the fast path; what is left of the list
+  form is Python's per-element int reads.
 - **Track storage is per pair** (2 B per residue, both tracks).  PosimiR's tracks are a
   function of the miRNA's length (0, 1, 2, ...): interning identical tracks would make
   them free.  Not needed yet (≈ 90 B per Manakov pair).
