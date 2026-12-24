@@ -1097,8 +1097,18 @@ private:
         // the inter-pair fill (inter_eligible_)
         [[maybe_unused]] NwIntBound<T> sib;
         if constexpr (nw_sat<T>) { std::vector<T> st, gp; nw_int_prepare<T>(params, params.num_sets(), st, gp, sib); }
+        // the unit-cost tier's pairs run their own fill (unit_plan_min_, the batch plan's rule)
+        size_t unit_min = 0;
+        if constexpr (GM == GapModel::Linear && AM == AlignMode::Global && AB == AlignBand::Full)
+            if (const int bm = band_mode(); bm != 0 && !soft && !st.any() && params.num_sets() == 1 &&
+                (rows || s_.traceback == TracebackMode::Default || s_.traceback == TracebackMode::Pointers ||
+                 s_.traceback == TracebackMode::Grid) &&
+                bitpar_unit_scores(params.matrix.data(), static_cast<std::size_t>(params.matrix.size()),
+                                   params.gap_extend_a, params.gap_extend_b))
+                unit_min = bm == 2 ? 1 : static_cast<size_t>(std::max(1, unit_min_len<T>(!rows)));
         for (size_t i = 0; i < N; ++i) {
             const size_t la = problems[i].seq_a.size(), lb = problems[i].seq_b.size();
+            if (unit_min && std::min(la, lb) >= unit_min) { other.push_back(i); continue; }
             if (la == 0 || lb == 0 || (hb_case && hb_splits(own_tb, s_.traceback == TracebackMode::Default ? FullAl::kAutoPointerCells : 0, s_.hb_cutoff, la, lb)) ||
                 (!rows &&   // the score kernel keeps rows, not tables
                  !inter_pair_fits<T>(la, lb, GM == GapModel::Affine, soft, inter_w_(K), K.d.inter_w, s_.n_threads == 1, backend,
@@ -2582,6 +2592,7 @@ private:
         int default_backend = -1000, hb_cutoff = -1;   // what it was built for
         unsigned gate_epoch = ~0u;                      // ... and under which gate overrides
         int threads = -1;                               // ... and n_threads (rows plans; else 0)
+        int unit = -1;                                  // ... and unit_plan_min_ (the unit-cost tier's pairs)
         NwIntBound<T> ib;                               // ... and bound facts (integer T)
         int backend = -1;                               // every group's vector backend
         std::vector<size_t> elig, other;
@@ -2674,6 +2685,25 @@ private:
     // The bound facts are part of the key for an integer T (set_params() may move a pair
     // across a bound: int16's saturating regime has no inter-pair kernel, nor has a pair
     // past NI's quarter rule a narrow group); a floating T's are never prepared.
+    // The unit-cost tier (bitpar_unit.hpp; band_run): min(m, n) from which this batch's
+    // pairs run their own fill, where the tier takes them, and not a shared one; 0: none do.
+    // The tier's own conditions, as far as a plan can see them: Global, linear, untracked,
+    // hard or none, the band on, and for a call that keeps tables a traceback of the
+    // Pointers class (Aligner::band_viterbi_).
+    int unit_plan_min_(bool rows) const {
+        if constexpr (GM == GapModel::Linear && AM == AlignMode::Global) {
+            const int mode = band_mode();
+            if (mode == 0 || tracked_ || !params_ || grad_mode_ == GradMode::Soft || params_->p.num_sets() != 1) return 0;
+            if (!rows && s_.traceback != TracebackMode::Default && s_.traceback != TracebackMode::Pointers &&
+                s_.traceback != TracebackMode::Grid) return 0;
+            const AlignParams& p = params_->p;
+            if (!bitpar_unit_scores(p.matrix.data(), static_cast<std::size_t>(alpha_->size()), p.gap_extend_a, p.gap_extend_b)) return 0;
+            return mode == 2 ? 1 : std::max(1, unit_min_len<T>(!rows));
+        } else {
+            (void)rows;
+            return 0;
+        }
+    }
     const InterPlan& ensure_plan_(bool rows = false, bool narrow = false) {
         InterPlan& dst = narrow ? (rows ? nplan_rows_ : nplan_) : (rows ? plan_rows_ : plan_);
         const int def_backend = global_default_backend();
@@ -2681,11 +2711,16 @@ private:
         // (floating T: never prepared, so the key compares constants; skipped at compile time)
         const NwIntBound<T> ib = (nw_is_int<T> && params_) ? params_->ib : NwIntBound<T>{};
         const int threads = rows ? s_.n_threads : 0;   // inter_plan_cut's cut (rows plans only)
-        if (dst.default_backend == def_backend && dst.hb_cutoff == s_.hb_cutoff &&
+        const int unit = unit_plan_min_(rows);
+        if (dst.default_backend == def_backend && dst.hb_cutoff == s_.hb_cutoff && dst.unit == unit &&
             dst.gate_epoch == epoch && dst.threads == threads && (!nw_is_int<T> || same_bound_(dst.ib, ib))) return dst;
         const size_t N = size();
         InterPlan P;
         P.default_backend = def_backend; P.hb_cutoff = s_.hb_cutoff; P.gate_epoch = epoch; P.threads = threads; P.ib = ib;
+        P.unit = unit;
+        const auto unit_pair = [&](size_t i) {
+            return unit > 0 && std::min(len_a(i), len_b(i)) >= static_cast<size_t>(unit);
+        };
         P.backend = inter_backend_();
         P.nbackend = narrow ? narrow_inter_backend_() : -1;
         if (P.backend < 0 && P.nbackend < 0) {
@@ -2731,7 +2766,8 @@ private:
                                      (int_narrow_paths() & kIntNarrowOwnPath) &&
                                      s_.traceback != TracebackMode::Scores;
             for (size_t i = 0; i < N; ++i) {
-                if (narrow_eligible_(i, KN, rows)) nkeys.push_back({len_b(i), len_a(i), i});
+                if (unit_pair(i)) P.other.push_back(i);
+                else if (narrow_eligible_(i, KN, rows)) nkeys.push_back({len_b(i), len_a(i), i});
                 else if (own_narrows && own_narrow_holds_(i)) P.other.push_back(i);
                 else rest.push_back(i);
             }
@@ -2755,7 +2791,7 @@ private:
         const LevelKernels& K = level_kernels(P.backend);
         std::sort(back.begin(), back.end());
         for (size_t i : back) {
-            if (!inter_eligible_(i, K, rows)) { P.other.push_back(i); continue; }
+            if (unit_pair(i) || !inter_eligible_(i, K, rows)) { P.other.push_back(i); continue; }
             keys.push_back({len_b(i), len_a(i), i});
         }
         std::sort(keys.begin(), keys.end(), by_len);

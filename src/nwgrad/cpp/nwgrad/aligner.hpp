@@ -1401,7 +1401,12 @@ struct Aligner {
     bool band_call_(int backend, double& out, std::vector<unsigned char>* hops) {
         const int mode = band_mode();
         if (mode == 0 || tr_ || m_ < 1 || n_ < 1) return false;
-        if (mode == 1 && std::min(m_, n_) < band_min_len()) return false;
+        // Under band_min_len only the unit-cost tier runs (linear; from its own floor)
+        bool unit_only = false;
+        if (mode == 1 && std::min(m_, n_) < band_min_len()) {
+            if (GM != GapModel::Linear || std::min(m_, n_) < unit_min_len<T>(hops != nullptr)) return false;
+            unit_only = true;
+        }
         const auto f = level_kernels(backend).band_try;
         if (!f) return false;
         BandReq q;
@@ -1412,6 +1417,7 @@ struct Aligner {
         q.go_b = params_->gap_open_b; q.ge_b = params_->gap_extend_b;
         q.linear = GM == GapModel::Linear; q.backend = backend; q.mode = mode;
         q.hops = hops;
+        q.unit_only = unit_only ? 1 : 0;
         if constexpr (nw_is_int<T>) q.sat = sat_ ? 1 : 0;
         q.workers = nw_concurrent_workers;
         return f(q, out) == 1;

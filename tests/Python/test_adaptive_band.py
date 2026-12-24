@@ -324,7 +324,7 @@ def test_unit_cost_paths(dtype, tb, prm):
 
 def test_unit_cost_policy_and_threads():
     rng = np.random.default_rng(11)
-    A, B = pairs(rng, DNA, 60, 250, 900, "mixed")      # unrelated pairs too: never declined
+    A, B = pairs(rng, DNA, 80, 60, 900, "mixed")       # unrelated pairs too: never declined
     p = mm_params(DNA, 0, -1, 1)
     _tuning.set_gate("band_global", 0)
     ref = run("SeqPairBatchInt32", A, B, p, "linear")
@@ -332,7 +332,17 @@ def test_unit_cost_policy_and_threads():
     _tuning.set_gate("band_global", 1)
     E._band_stats(True, True)
     got = run("SeqPairBatchInt32", A, B, p, "linear", threads=4)
-    n_long = sum(min(len(x), len(y)) >= 300 for x, y in zip(A, B))
+    # the tier's own floor (kUnitMinLen: int32 score-only 150), below band_min_len's 300;
+    # the plan keeps those pairs off the shared fills
+    n_long = sum(min(len(x), len(y)) >= 150 for x, y in zip(A, B))
+    assert 0 < n_long < len(A)
     assert E._band_stats()[7] == n_long and E._band_stats()[2] == 0
+    assert ref[0].tobytes() == got[0].tobytes()
+    # an explicit band_min_len replaces the floor
+    _tuning.set_gate("band_min_len", 400)
+    E._band_stats(True, True)
+    got = run("SeqPairBatchInt32", A, B, p, "linear", threads=2)
+    assert E._band_stats()[7] == sum(min(len(x), len(y)) >= 400 for x, y in zip(A, B))
+    _tuning.set_gate("band_min_len", "default")
     assert ref[0].tobytes() == got[0].tobytes()
     same(run("SeqPairBatch", A, B, p, "linear", keep=True, threads=3), refp)

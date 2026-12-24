@@ -74,6 +74,7 @@ struct BitparScratch {
     long long tr_lo = 0, tr_hi = 0;     // the traced pass's diagonals
     int slot[256];                      // slot 0: a letter A lacks
     int nb = 0, ns = 1;
+    double rate = -1;                   // the last problem's (d - |D|) / min(m, n); < 0: none yet (bitpar_distance)
 };
 
 using bitpar_pass_fn = long long (*)(BitparScratch&, int m, int n, int w, long long* blocks, int trace);
@@ -199,26 +200,44 @@ inline bool bitpar_walk(const BitparScratch& s, int m, int n, std::vector<unsign
 
 // The Global edit distance of a (m >= 1) and b (n >= 1), proved (see the head of the file).
 // `w_out`: the half-width of the pass that proved it.  With `hops`: the path too (THE
-// PATH; one more pass, traced, at the least width the distance allows), false if its
-// walk failed (never expected; the caller then runs its own fill).
+// PATH), false in `walked` if its walk failed (never expected; the caller then runs its
+// own fill).
+// The first width: sqrt(min(m, n)) (at least 32) on a thread's first problem; after that
+// the last problem's excess (d - |D|) per residue, plus an eighth (BitparScratch::rate):
+// a batch of like pairs then proves in ONE pass.  A pass that does not prove gives the
+// width of one that must (d_w - |D| <= 2 w' for w' = ceil((d_w - |D|) / 2), and a wider
+// band's distance is no larger).  The trace rides on the pass expected to prove -- a
+// predicted first pass, any second one -- and any band of at least ceil((d - |D|) / 2)
+// holds every optimal path, so the path does not depend on which pass carried it; only
+// a first pass that proves unpredicted is followed by a traced one, at that least width.
+// The width moves time only: distance and path are the same at every prediction.
 inline long long bitpar_distance(BitparScratch& s, const unsigned char* a, int m, const unsigned char* b, int n,
                                  bitpar_pass_fn pass, int* w_out = nullptr, long long* blocks = nullptr,
                                  std::vector<unsigned char>* hops = nullptr, bool* walked = nullptr) {
     bitpar_prepare(s, a, m, b, n);
     const long long aD = std::abs(static_cast<long long>(n) - m);
-    const int wcap = std::max(m, n);
-    int w = std::min(wcap, std::max(32, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(std::min(m, n)))))));
+    const int wcap = std::max(m, n), mn = std::min(m, n);
+    const bool pred = s.rate >= 0;
+    int w = std::max(32, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(mn)))));
+    if (pred) w = std::max(8, static_cast<int>(std::ceil(s.rate * mn * 0.5625)) + 2);
+    w = std::min(w, wcap);
     long long d;
-    for (;;) {
-        d = pass(s, m, n, w, blocks, 0);
-        if (d <= aD + 2LL * w || w >= wcap) break;
+    bool traced = false;
+    for (int it = 0;; ++it) {
+        const bool tr = hops && (pred || it > 0);
+        d = pass(s, m, n, w, blocks, tr ? 1 : 0);
+        if (d <= aD + 2LL * w || w >= wcap) { traced = tr; break; }
         w = static_cast<int>(std::min<long long>((d - aD + 1) / 2, wcap));
     }
+    s.rate = static_cast<double>(d - aD) / mn;
     if (w_out) *w_out = w;
     if (hops) {
-        const int wt = static_cast<int>(std::min<long long>((d - aD + 1) / 2, wcap));
-        const long long dt = pass(s, m, n, wt, blocks, 1);
-        const bool ok = dt == d && bitpar_walk(s, m, n, *hops);
+        bool ok = true;
+        if (!traced) {
+            const int wt = static_cast<int>(std::min<long long>((d - aD + 1) / 2, wcap));
+            ok = pass(s, m, n, wt, blocks, 1) == d;
+        }
+        ok = ok && bitpar_walk(s, m, n, *hops);
         if (walked) *walked = ok;
     }
     return d;

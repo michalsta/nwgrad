@@ -377,6 +377,7 @@ struct BandReq {
     int sat = 0;                            // an int16 problem in the saturating regime (Aligner::sat_)
     int workers = 1;                        // the call's concurrent workers (nw_concurrent_workers)
     std::vector<unsigned char>* hops = nullptr;
+    int unit_only = 0;                      // under band_min_len: the unit-cost tier or nothing
 };
 using band_try_fn = int (*)(BandReq&, double& score);
 
@@ -1066,6 +1067,37 @@ inline int band_min_len() noexcept {
 inline int band_max_pct() noexcept {
     const int64_t o = band_gates()[2].load(std::memory_order_relaxed);
     return o < 0 ? kBandMaxPctDefault : (o > 100 ? 100 : static_cast<int>(o));
+}
+// The unit-cost tier's parameter test (band_run; the batch plan, BatchEngine::unit_plan_min_):
+// one match score M and one mismatch score X over the whole block, one gap cost G for both
+// sides, 2 (M - X) == 2 G + M, M > X, all integers.  (band_run adds the length-dependent
+// exactness bound of the type.)
+template <class S>
+inline bool bitpar_unit_scores(const S* blk, std::size_t N, double gea, double geb) noexcept {
+    if (N < 2 || !(gea == geb)) return false;
+    const S um = blk[0], ux = blk[1];
+    for (std::size_t c = 0; c < N; ++c)
+        for (std::size_t d = 0; d < N; ++d)
+            if (blk[c * N + d] != (c == d ? um : ux)) return false;
+    const double M = static_cast<double>(um), X = static_cast<double>(ux), G = gea, c = M - X;
+    return c > 0 && 2 * c == 2 * G + M && M == std::floor(M) && X == std::floor(X) && G == std::floor(G);
+}
+// The tier's own length floor at band_global 1: min(m, n) from which a unit-cost problem
+// runs it (Aligner::band_call_, below band_min_len only for the tier), and from which a
+// batch plan keeps such a pair off the shared (inter-pair) fills (BatchEngine::
+// unit_plan_min_).  An explicit band_min_len replaces it.  nighthaven AVX2, 2026-12-24,
+// DNA 0 / -1 / 1, tier on the own fill / the faster of the default route and the own fill
+// with the band off, 1 and 6 threads, 2 % and 10 % substituted: AGENTS.md, "The unit-cost
+// tier".
+template <class T> constexpr int kUnitMinLen(bool path) {
+    if (std::is_same_v<T, double>) return path ? 70 : 50;
+    if (std::is_same_v<T, float>) return path ? 100 : 70;
+    if (std::is_same_v<T, std::int64_t>) return path ? 200 : 150;
+    return path ? 250 : 150;
+}
+template <class T> inline int unit_min_len(bool path) noexcept {
+    const int64_t o = band_gates()[1].load(std::memory_order_relaxed);
+    return o < 0 ? kUnitMinLen<T>(path) : (o > (1 << 30) ? (1 << 30) : static_cast<int>(o));
 }
 // Counters of the tier (problems tried, proved, declined; band fills run and their cells),
 // for the tests and the sweeps; counted only while switched on.

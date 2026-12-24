@@ -417,20 +417,13 @@ int band_run(BandReq& q, double& score) {
     // kernel: exact, never declined, and outside the predictor (it neither reads nor
     // moves it).  Paths: the kernel's trace, walked in the linear Pointers walk's order
     // (bitpar_unit.hpp, "THE PATH"): score ties are distance ties (the map is exact).
-    if (q.linear && gea == geb && q.nalpha >= 2) {
+    if (q.linear && bitpar_unit_scores(static_cast<const T*>(q.blk), static_cast<std::size_t>(q.nalpha), gea, geb)) {
         const T* ublk = static_cast<const T*>(q.blk);
-        const std::size_t UN = static_cast<std::size_t>(q.nalpha);
-        const T um = ublk[0], ux = ublk[1];
-        bool two = true;
-        for (std::size_t c = 0; c < UN && two; ++c)
-            for (std::size_t d = 0; d < UN; ++d)
-                if (ublk[c * UN + d] != (c == d ? um : ux)) { two = false; break; }
-        const double M = static_cast<double>(um), X = static_cast<double>(ux), G = gea, c = M - X;
+        const double M = static_cast<double>(ublk[0]), X = static_cast<double>(ublk[1]), G = gea, c = M - X;
         const double Lu = static_cast<double>(m) + n;
         const double amx = std::max({std::abs(M), std::abs(X), G});
         const double exact = std::is_same_v<T, float> ? 16777216.0 : 4503599627370496.0;
-        bool ok = two && c > 0 && 2 * c == 2 * G + M && M == std::floor(M) && X == std::floor(X) && G == std::floor(G) &&
-                  (Lu + 2) * amx < exact;
+        bool ok = (Lu + 2) * amx < exact;
         if (ok) {
             static thread_local BitparScratch bp;
             const bitpar_pass_fn lv = level_kernels(q.backend).bitpar;
@@ -464,6 +457,7 @@ int band_run(BandReq& q, double& score) {
             if (q.hops) q.hops->clear();
         }
     }
+    if (q.unit_only) return 0;
     const int key = band_tkind<T>() * 2 + (q.linear ? 1 : 0);
     BandPred& pr = band_pred();
     struct Busy {   // the one try allowed while the type's last verdict is a decline
