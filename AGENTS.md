@@ -3045,6 +3045,73 @@ Also from the same sweep, **AVX-512 float score caps** the original sweep had no
 and float64 linear Global L300 (1.24-1.28x) lose with full groups while their neighbours
 win (L3000 0.66x, float64 L1000 0.78x); reproduced, not chased.
 
+### The narrowed Scores walk (branch `perf/narrow-scores-walk`, 2026-12-24)
+
+The follow-up of item 3 below.  `narrow_viterbi_` told its int16 aligner
+`auto_scores_ok_ = false`, so a narrowed int32 / int64 pair ran int16 Pointers (the slow int16
+fill) where an int16 pair ran Scores.  Now the narrow aligner keeps `auto_scores_ok_` (gate
+`narrow_scores`, `NWGRAD_NARROW_SCORES`; 0 = the codes as before), so it takes the Scores
+fill exactly where int16's own `auto` would (`auto_scores_`: affine, untracked, glocal ends,
+m <= hb_cutoff, <= 2^18 cells, AVX2 / AVX-512 / SSE4 / NEON), and walks its int16 tables
+itself (`hard_path_and_guide`): the wide aligner adopts the moves as a held path in Grid's
+form (`hirschberg_` + `grid_`, `hb_start_` = the walk's start cell, the fill's end cell and
+state), which every consumer replays (`hard_grad_affine_hb`, `hard_fields`, `aligned_hb`,
+`guide_j_grid_` in Pointers' guide convention).  Exact: the Scores walk takes Pointers' steps,
+ties included (`test_auto_scores.py`: int16 and int32 `auto` == `pointers` == `scores`), the
+narrowed values are the wide fill's (the narrowing argument above), and the replayed path is
+the walked one, so moves, start, guide and counts are those of the walk over the codes.
+Linear is unchanged (no linear Scores route; the narrowed run keeps the code fill).  int64
+gets it through the chain (int64 -> int32 -> int16, the int32 aligner adopts the held path).
+`ran_grid()` now reads true for such a pair (introspection only; the routing tests run under
+`IntNarrowOff`).  `_narrow_scores_stats` counts the runs (tests).
+
+**Verified** (cudak, Westmere sse4, gcc 16, release-wheel flags): pytest 7212 passed, 47
+skipped (test_logistic.py not collected: no scipy in that venv); `test_narrow_scores.py`
+(int32 / int64 x protein / DNA / zero-extend params x global / local / glocal x every level,
+gate 1 against gate 0, explicit `pointers` and the int16 batch: scores, aligned strings,
+coordinates, guides, per-pair and summed hard gradients, keep_paths and not; the route ran
+for every pair at L <= 400, none at L520 / L1000); `fuzz_ab.py --int` (new: integer
+batches, int16 / int32 / int64, params up to 400x scale) main 7e730dc / branch 3000 seeds
+and gate 0 / 1 in one build 2000 seeds, 0 differ (~16 % of seeds run the route);
+`fuzz_ab.py` float main / branch 400, `fuzz_fill.py` 300, `fuzz_int16p.py` 3003: 0.  The
+final build (route compiled for affine only) again: pytest 7212 passed, `fuzz_ab.py --int`
+main / branch 2000 more seeds and float 200, 0 differ.
+
+**Measured** (cudak sse4, NOT a target; another job loading the host, load 10-26 on 24
+threads; `tools/bench_narrow_scores.py`: main / branch / branch with `NWGRAD_NARROW_SCORES=0`
+alternated in separate processes, 5 rounds (7 for the first build), median of each process's
+best of 3 passes; protein, random +-10 % lengths, 30 % substituted, 4 % deleted, BLOSUM62
+11/1 affine or 0/1 linear, `fill="striped"`, grad_mode hard, `keep_paths=True`, 1 thread;
+branch / main ns per cell, gate-off / main in brackets; the final build, the first within
+0.01-0.03 of it):
+
+| affine | L60 | L100 | L200 | L400 | L1000 |
+|---|---|---|---|---|---|
+| int32 Global | 0.78 (1.00) | 0.69 (1.00) | 0.64 (1.00) | 0.60 (1.00) | 1.00 (1.00) |
+| int32 Local | 0.86 (1.00) | 0.79 (1.00) | 0.78 (1.00) | 0.67 (1.00) | 1.00 (1.00) |
+| int64 Global | 0.80 (1.02) | 0.69 (0.99) | 0.63 (1.00) | 0.61 (1.00) | 1.00 (1.00) |
+| int64 Local | 0.86 (0.97) | 0.80 (1.00) | 0.76 (1.00) | 0.67 (1.00) | 1.00 (1.00) |
+
+main's own ns per cell there: int32 Global 2.37 / 1.79 / 1.43 / 1.28 / 0.74 at L60-L1000.
+Controls: L1000 (past 2^18 cells, no route) 1.000-1.002; linear int32 / int64 Global and
+Local, every length, 0.98-1.02, except the first build's linear int64 Local L60-L200
+(1.05-1.06, the gate-off arm too, so placement, not the route; suspected: the route's code
+compiled into the linear instantiations of `narrow_viterbi_`).  The route is now compiled
+for affine int16 only (`kScoresRoute`), and the rebuilt branch's linear cells are 0.98-1.02
+everywhere (int64 Local L60-L200 0.996-1.002); one rebuild, so noise is not ruled out.  The gate-off arm sits at main's speed (single cells at 1.03-1.10: noise of
+the loaded host).  Without stored paths (`keep_paths=False`,
+the hard gradient alone; first build, 5 rounds, two arms), branch / main: int32 Global 0.78 / 0.68 /
+0.62 / 0.61 / 1.00 at L60 / L100 / L200 / L400 / L1000, Local 0.85 / 0.78 / 0.75 / 0.67 /
+1.00; int64 Global 0.79 / 0.70 / 0.65 / 0.63 / 1.00, Local 0.87 / 0.79 / 0.75 / 0.67 /
+1.00.
+**AVX2** (nighthaven, 2026-12-24, quiet, release-wheel flags, `tools/bench_narrow_scores.py`,
+main 7e730dc / branch / branch with the gate off in alternating processes, 7 rounds, 1 thread,
+with stored paths), branch / main at L60 / L100 / L200 / L400 / L1000: int32 Global 0.83 /
+0.76 / 0.60 / 0.76 / 1.00, Local 0.98 / 0.87 / 0.71 / 0.71 / 1.00; int64 Global 0.84 / 0.77 /
+0.63 / 0.75 / 1.00, Local 0.99 / 0.88 / 0.71 / 0.71 / 1.00; linear int32 / int64 0.99-1.01;
+gate off 0.99-1.01 in every cell.  Without stored paths (5 rounds): 0.59-0.84 Global,
+0.71-0.97 Local.  AVX-512, NEON and the targets' sse4 (skynet / wloczykij): not yet timed.
+
 ### The gates after 0.8.0: stale int16 budgets, serial groups, the Scores fill (branch `perf/gates-catchup`, 2026-12-16)
 
 **Found** by re-running, on 0.8.0 (`2834185`), the fleet cells a competitor still won
@@ -3085,8 +3152,8 @@ threads (spot 1 / 8), scores checked equal across arms.
    threads, wloczykij, spot 1 and 8 threads; path and hard alike), the same result bit for
    bit (`test_auto_scores.py`).  Never compared before: the fleet run's variants were
    floating-point only.  The narrowed run of an int32 / int64 pair keeps Pointers (it hands
-   codes to the wide aligner), so those own fills did not gain: a narrowed Scores walk is
-   the open follow-up (TODO.md).
+   codes to the wide aligner), so those own fills did not gain: a narrowed Scores walk was
+   the follow-up (done 2026-12-24, "The narrowed Scores walk" above; cudak only so far).
 4. **int16's gates** (simd_levels.hpp has the numbers): AVX2 small-alphabet score caps 4700
    -> Local 41000 / Global affine 400000 / Global linear 1.6 M (`score_small_global_lin`,
    new); the old cap was the widest pair of a 22 x L sweep and cost DNA L100 2.1-4.4x

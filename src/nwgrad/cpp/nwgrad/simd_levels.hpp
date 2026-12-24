@@ -790,7 +790,7 @@ enum class Gate : int {
     InterMinFill, SoftCkptRows, SoftCkptMinBytes, SoftDoubleFtz, ScoreInt8, InterScoreSmallCells, InterScoreInt8, ScoreInt8MinSegs, InterProfileBytes, InterGroupTiles, Count_,
     // Switches kept out of GateTable (their own override, soft_guide_defer_gate()): growing
     // the table moved its epoch and changed every gate reader's code in the engine units.
-    SoftGuideDefer = Count_, ScoreInt16, BandGlobal, BandMinLen, BandMaxPct, CountAll_
+    SoftGuideDefer = Count_, ScoreInt16, BandGlobal, BandMinLen, BandMaxPct, NarrowScores, CountAll_
 };
 inline constexpr const char* kGateNames[] = {
     "inter_group_bytes", "inter_soft_bytes", "inter_score_gather_cells",
@@ -800,7 +800,8 @@ inline constexpr const char* kGateNames[] = {
     "inter_min_fill", "soft_ckpt_rows", "soft_ckpt_min_bytes",
     "soft_double_ftz", "score_int8", "inter_score_small_cells",
     "inter_score_int8", "score_int8_min_segs", "inter_profile_bytes", "inter_group_tiles",
-    "soft_guide_defer", "score_int16", "band_global", "band_min_len", "band_max_pct"};
+    "soft_guide_defer", "score_int16", "band_global", "band_min_len", "band_max_pct",
+    "narrow_scores"};
 static_assert(sizeof(kGateNames) / sizeof(kGateNames[0]) == static_cast<size_t>(Gate::CountAll_));
 inline constexpr int64_t kGateUnset = -1;
 inline constexpr int64_t kGateOff = INT64_MAX;
@@ -1113,6 +1114,28 @@ template <class T> inline int unit_min_len(bool path, int level) noexcept {
     const int64_t o = band_gates()[1].load(std::memory_order_relaxed);
     return o < 0 ? kUnitMinLen<T>(path, level) : (o > (1 << 30) ? (1 << 30) : static_cast<int>(o));
 }
+// The narrowed Scores walk (Aligner::narrow_viterbi_): an int32 / int64 pair narrowed onto
+// int16 runs int16 `auto`'s Scores fill where int16's own `auto` would (auto_scores_) and
+// walks those tables into a held path, instead of the Pointers fill's codes.  Results never
+// change (the same walk, ties included).  narrow_scores / NWGRAD_NARROW_SCORES: 1 (default)
+// on, 0 off (the A/B switch); the gate wins over the environment.  Kept out of GateTable.
+inline std::atomic<int64_t>& narrow_scores_gate() noexcept {
+    static std::atomic<int64_t> v{kGateUnset};
+    return v;
+}
+inline bool narrow_scores_on() noexcept {
+    const int64_t o = narrow_scores_gate().load(std::memory_order_relaxed);
+    if (o >= 0) return o != 0;
+    static const int64_t v = env_nonneg_int("NWGRAD_NARROW_SCORES");
+    return v != 0;   // unset (-1): on
+}
+// Its counter (the tests' liveness check): narrowed runs walked from the int16 Scores
+// tables, counted only while switched on.
+struct NarrowScoresStats {
+    std::atomic<bool> on{false};
+    std::atomic<long long> runs{0};
+};
+inline NarrowScoresStats& narrow_scores_stats() noexcept { static NarrowScoresStats s; return s; }
 // Counters of the tier (problems tried, proved, declined; band fills run and their cells),
 // for the tests and the sweeps; counted only while switched on.
 struct BandStats {
