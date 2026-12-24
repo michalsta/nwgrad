@@ -332,9 +332,9 @@ def test_unit_cost_policy_and_threads():
     _tuning.set_gate("band_global", 1)
     E._band_stats(True, True)
     got = run("SeqPairBatchInt32", A, B, p, "linear", threads=4)
-    # the tier's own floor (kUnitMinLen: int32 score-only 150), below band_min_len's 300;
+    # the tier's own floor (kUnitMinLen: int32 score-only 140), below band_min_len's 300;
     # the plan keeps those pairs off the shared fills
-    n_long = sum(min(len(x), len(y)) >= 150 for x, y in zip(A, B))
+    n_long = sum(min(len(x), len(y)) >= 140 for x, y in zip(A, B))
     assert 0 < n_long < len(A)
     assert E._band_stats()[7] == n_long and E._band_stats()[2] == 0
     assert ref[0].tobytes() == got[0].tobytes()

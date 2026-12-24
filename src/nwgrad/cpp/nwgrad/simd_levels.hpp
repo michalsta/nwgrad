@@ -1090,10 +1090,10 @@ inline bool bitpar_unit_scores(const S* blk, std::size_t N, double gea, double g
 // with the band off, 1 and 6 threads, 2 % and 10 % substituted: AGENTS.md, "The unit-cost
 // tier".
 template <class T> constexpr int kUnitMinLen(bool path) {
-    if (std::is_same_v<T, double>) return path ? 70 : 50;
-    if (std::is_same_v<T, float>) return path ? 100 : 70;
-    if (std::is_same_v<T, std::int64_t>) return path ? 200 : 150;
-    return path ? 250 : 150;
+    if (std::is_same_v<T, double>) return path ? 45 : 40;
+    if (std::is_same_v<T, float>) return path ? 80 : 60;
+    if (std::is_same_v<T, std::int64_t>) return path ? 130 : 120;
+    return path ? 180 : 140;
 }
 template <class T> inline int unit_min_len(bool path) noexcept {
     const int64_t o = band_gates()[1].load(std::memory_order_relaxed);

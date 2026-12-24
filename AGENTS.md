@@ -4579,8 +4579,8 @@ with one match score M and one mismatch score X over the whole matrix, one gap c
 and a match costs 0, a mismatch and a gap `c = M - X`, so `score = M (m + n) / 2 - c d`.
 0 / -1 / 1 is the plain case; 2 / -1 / 2 and 4 / -2 / 4 qualify too.  The tier is exact and
 never declines, so it neither reads nor moves the band's predictor; `_band_stats()[7]`
-counts it (it also counts as tried and proved).  The same gates as the band: `band_global`,
-`band_min_len` (the Aligner's check, before the call).
+counts it (it also counts as tried and proved).  Gates: `band_global`, and a length floor
+of its own (below).
 - **The kernel** (`bitpar_unit.hpp`: the method, the scalar reference pass, the value, the
   walk; `bitpar_kernel_impl.inl`: the level's vector pass, in the band unit).  Myers' bit
   vectors in Hyyro's block form: block r holds rows 64 r + 1 .. 64 r + 64 as (pv, mv), a
@@ -4588,8 +4588,12 @@ counts it (it also counts as tried and proved).  The same gates as the band: `ba
   meet the diagonals `[min(0, D) - w, max(0, D) + w]`; a block that starts takes pv all
   ones, a block whose upper neighbour ended takes +1 from above -- both real paths, so a
   pass's result d_w is an upper bound, and `d_w <= |D| + 2 w` proves it (a path that leaves
-  the band makes more than d_w gap moves).  Two passes: w0 = max(32, sqrt(min(m, n))), then
-  `ceil((d_w - |D|) / 2)`, which always proves.  No doubling: edlib doubles k from 64.
+  the band makes more than d_w gap moves).  A pass that does not prove gives the width of
+  one that must, `ceil((d_w - |D|) / 2)`: at most two passes, no doubling (edlib doubles k
+  from 64).  The first width is max(32, sqrt(min(m, n))) on a thread's first problem and
+  after that the last problem's excess `(d - |D|) / min(m, n)` plus an eighth
+  (`BitparScratch::rate`), so a batch of like pairs proves in one pass.  The width moves
+  time only.
 - **The value** is read off the blocks' final words (Top(r + 1) = Top(r) + |pv| - |mv| +
   ce(r + 1) - ce(r)): nothing is summed in the loop.
 - **Vector form.** The carry between blocks of a column is serial and the scalar step is
@@ -4609,8 +4613,12 @@ counts it (it also counts as tried and proved).  The same gates as the band: `ba
   optimal) and DG = Eq | ~(Xh | Mv) (the diagonal one is: with D0 = Xh | Mv the rows whose
   diagonal delta is 0, a match always has it, a mismatch is optimal when it is 1); neither
   set: the horizontal move.  `bitpar_walk` reads them diagonal before up before left --
-  the linear Pointers walk's order, and score ties are distance ties -- on a third pass at
-  `ceil((d - |D|) / 2)`, which holds every optimal path.  0.25 B a cell of the band
+  the linear Pointers walk's order, and score ties are distance ties.  Any band of at
+  least `ceil((d - |D|) / 2)` holds every optimal path, so the trace rides on the pass
+  expected to prove (a predicted first pass, any second one) and the path does not depend
+  on which; only an unpredicted first pass that proves is followed by a traced one at
+  that least width.  (The first form always ran a third, traced pass: L1000 paths 27.7k
+  -> 46.1k Mcell/s on nighthaven with the predictor.)  0.25 B a cell of the band
   against the band tier's byte; no saturating lanes, no code-byte decline.  The first form
   (the band fill at that width, no probe) was 3-4x slower and is gone.
 - int16 in its saturating regime: taken when the score clears the band's own test with
@@ -4629,15 +4637,68 @@ sse4, 8000 batches, 0 differences from the tier.
 gaps 0; float32 linear, grid) scores -0.0 on the band (`band_global=2`) where the full fill
 gives +0.0 for one pair of three (seed 202, batch 3021).  Not fixed here (TODO.md).
 
-**Measured.** cudak (Westmere, sse4, 2 lanes, the machine shared with builds; score only,
-int32, fleet-like pairs 10 % substituted + 6 % indel, Mcell/s of the table, band off ->
-tier): L300 1271 -> 12206, L1000 3086 -> 22086, L10000 3442 -> 49910; float32 L1000 1372
--> 20164, L10000 1352 -> 50037.  AVX2, AVX-512 and NEON: not yet timed.
+**The floor and the plan (2026-12-24).** The band's `band_min_len` (300) was set for the
+anti-diagonal kernel; the tier pays far sooner.  `kUnitMinLen<T>(path)` / `unit_min_len`
+(simd_levels.hpp): min(m, n) from which a unit-cost problem runs the tier at `band_global`
+1 -- score-only double 40, float32 60, int64 120, int16 / int32 140; paths 45 / 80 / 130 /
+180 (an explicit `band_min_len` replaces it).  `Aligner::band_call_` lets a LINEAR problem
+under `band_min_len` through from that floor with `BandReq::unit_only`, and `band_run`
+returns right after the tier's test then.  And a batch plan did not know the tier: DNA at
+unit cost passes int16's quarter rule, so `ensure_plan_` put L1000 int16 / int32 score-only
+pairs in narrowed shared groups (AVX2's small-alphabet Global linear cap is 1.6 M cells),
+float32 pairs to L500 and double pairs of every length in shared float groups; none
+reached `compute_score`.  `BatchEngine::unit_plan_min_` (the tier's conditions as a plan
+sees them: Global, linear, untracked, one set, hard or none, the band on, a Pointers-class
+traceback for a call that keeps tables, `bitpar_unit_scores` on the double block) gives
+the same floor, part of the plan's key (`InterPlan::unit`); pairs from it on go to `other`
+(the streaming `align()` the same).  Floors from nighthaven (AVX2, DNA 0 / -1 / 1, +-10 %
+lengths, 2 % and 10 % substituted, 1 and 6 threads; tier on the own fill with no floor /
+the faster of the default route and the own fill with the band off):
 
-**Not done.** Batches still plan short unit-cost pairs into inter-pair groups (the planner
-does not know the tier; L100 and float32 L300 never reach it); an inter-pair form (pairs
-in lanes: no idle lanes on short pairs); Local and the semi-global ends (Myers' search
-form covers free ends in B); weights other than the unit relation.
+| | L30 | L50 | L70 | L100 | L150 | L200 | L300 | L500 | L1000 | L2000 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| score int16 / int32 | 0.17-0.20 | 0.23-0.27 | 0.29-0.33 | 0.38-0.45 | 1.00-1.15 | 1.33-1.48 | 1.8-2.2 | 2.8-3.8 | 4.3-6.3 | 5.8-9.3 |
+| score int64 | 0.17-0.19 | 0.23-0.26 | 0.30-0.31 | 0.40-0.42 | 3.4-4.0 | 4.2-5.1 | 5.0-7.0 | 7.4-10.8 | 5.8-10.7 | 5.8-9.3 |
+| score float32 | 0.43-0.53 | 0.78-0.93 | 1.19-1.35 | 2.0-2.1 | 3.1-3.9 | 4.4-5.1 | 5.7-7.8 | 7.7-11.3 | 10.6-17.0 | 18-29 |
+| score double | 0.77-0.96 | 1.5-2.7 | 2.3-2.7 | 3.9-4.3 | 6.2-7.2 | 7.8-9.5 | 9.2-12.8 | 13-19 | 20-31 | 35-55 |
+| path int16 / int32 | 0.33-0.46 | 0.41-0.52 | 0.51-0.61 | 0.63-0.69 | 0.77-0.88 | 0.96-2.04 | 1.25-3.6 | 1.9-5.4 | 6.8-10.4 | 10-19 |
+| path int64 | 0.41-0.52 | 0.55-0.67 | 0.70-0.85 | 0.91-1.07 | 1.18-1.41 | 1.67-1.86 | 2.4-3.7 | 3.7-5.3 | 6.9-10.3 | 11-19 |
+| path float32 | 0.46-0.62 | 0.69-0.86 | 0.97-1.11 | 1.38-1.62 | 2.0-2.5 | 2.7-3.4 | 3.9-5.9 | 6.3-9.0 | 9.7-14.9 | 17-27 |
+| path double | 0.67-0.89 | 1.08-1.38 | 1.6-1.95 | 2.4-2.9 | 3.6-4.6 | 4.9-6.4 | 7.3-10.2 | 12-16 | 15-24 | 27-44 |
+
+(Integer paths at L200: 0.96-1.09 at one thread, 1.56-2.04 at 6.)  Before the plan change
+the default / band-off ratio was 1.00 for double at every length, for float32 below L500
+and for int16 / int32 below L2000.  One table for every level: SSE4, AVX-512 and NEON
+floors are unmeasured.
+
+**Measured** (fleet harness, DNA Global linear cells, Mcell/s of the table, one thread
+unless noted; main 7e730dc -> branch, the best competitor arm of the same run beside it;
+release-wheel flags, quiet hosts; 2026-12-24):
+
+| cell | nighthaven (AVX2) main -> branch | competitor | wloczykij (SSE4, before the floor / plan / predictor) main -> branch | competitor |
+|---|---|---|---|---|
+| L10000 score int32 | 42457 -> 271074 | edlib 148359 | 13316 -> 79796 | edlib 49464 |
+| L10000 path int32 | 39698 -> 200978 | WFA2 57388 | 9279 -> 32316 | edlib 12896 |
+| L10000 score float32 | 29678 -> 271320 | | | |
+| L1000 score int32 | 15203 -> 80114 | WFA2 53795 | 8047 -> 24341 | edlib 11674 |
+| L1000 score int16 | 15254 -> 80349 | SeqAn 2 18139 | 7933 -> 24963 | parasail 2561 |
+| L1000 path int32 | 15490 -> 46062 | WFA2 38692 | 5846 -> 11823 | WFA2 8178 |
+| L1000 path float64 | 5851 -> 45676 | | 1236 -> 11796 | |
+| L1000 score int32, 6 / 32 threads | 81154 -> 420943 | WFA2 270889 | 64129 -> 114610 | WFA2 128392 |
+| L1000 path int32, 6 / 32 threads | 92498 -> 228990 | WFA2 196918 | 42651 -> 120548 | WFA2 107891 |
+| L100 score float64 | 3018 -> 9910 | | | |
+| L100 path int32 | 6504 -> 6502 | WFA2 9308 | 2130 -> 2127 | WFA2 2573 |
+
+The cells the tier does not take (miRNA, DNA L100 integers) read 0.97-1.03 of main on both
+hosts at one thread, but for nighthaven's DNA L100 / miRNA int32 score cells, which sit in
+one of two states from process to process on main too (20.3k | 34.5k; "The adaptive band",
+above).  Left behind a competitor: DNA L100 paths (WFA2 1.2-1.4x; under the floor).
+cudak (Westmere, sse4, shared with builds; first form): int32 score L300 1271 -> 12206,
+L1000 3086 -> 22086, L10000 3442 -> 49910.  AVX-512 and NEON: not yet timed.
+
+**Not done.** An inter-pair form (pairs in lanes: no idle lanes on short pairs, the way to
+DNA L100); Local and the semi-global ends (Myers' search form covers free ends in B);
+weights other than the unit relation; the floors on levels other than AVX2.
 
 ### Python bindings (`py_exports.cpp`)
 
