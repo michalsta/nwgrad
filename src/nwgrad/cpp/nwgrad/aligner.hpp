@@ -615,10 +615,41 @@ struct Aligner {
             if (gj) *gj = guide_j_affine_hb();
             return off;
         }
-        int pos = cap;
-        path_walk_(buf, [&](uint8_t k) { put(--pos, k); mv(k); }, i0, j0, gj);
-        return pos;
+        // The walk's moves go to pk_ through a PackSink (8 to a uint16_t word), then into
+        // dst at once: a byte store in the walk (the old put(), an OR into dst) may alias
+        // every member of this Aligner, so gcc reloaded the walk's members (rs_, tgeb_,
+        // the stride, pointers_ ...) and the sink's position at every step: the tracked
+        // walk ran ~35 % longer than the untracked one, which stores doubles (perf, float
+        // linear global, miRNA 22 x 50, cudak).  A uint16_t store aliases none of them.
+        pk_.resize(static_cast<size_t>(cap) / 8 + 1);
+        PackSink<std::remove_reference_t<Mv>> sink{pk_.data(), static_cast<int64_t>(cap) - 1, 0, &mv};
+        path_walk_(buf, sink, i0, j0, gj);
+        const int off = static_cast<int>(sink.p + 1);
+        if (off & 7) pk_[static_cast<size_t>(off) >> 3] = static_cast<uint16_t>(sink.acc << (2 * (off & 7)));
+        const size_t from = 2 * (static_cast<size_t>(off) >> 3), to = (static_cast<size_t>(cap) + 3) / 4;
+        static_assert(std::endian::native == std::endian::little, "pk_'s words are the packed bytes");
+        if (to > from) std::memcpy(dst + from, reinterpret_cast<const uint8_t*>(pk_.data()) + from, to - from);
+        return off;
     }
+    // hard_path_packed's move sink: the move at position p (cap-1 first, then down) shifted
+    // into acc; when p is a multiple of 8 the word of positions p..p+7 is complete (p's
+    // move in its low bits: the packed layout) and goes to w[p / 8].  kLocalCopy: the
+    // out-of-line walk (path_walk_ool_) runs on a copy of it, so its state stays in
+    // registers rather than in the caller's frame.
+    template <class Mv>
+    struct PackSink {
+        static constexpr bool kLocalCopy = true;
+        uint16_t* w;
+        int64_t   p;
+        uint32_t  acc;
+        Mv*       mv;
+        void operator()(uint8_t k) {
+            acc = (acc << 2) | k;
+            if ((p & 7) == 0) { w[p >> 3] = static_cast<uint16_t>(acc); acc = 0; }
+            --p;
+            (*mv)(k);
+        }
+    };
     // The path's moves into mv (last first) and its guide into gj, after compute_viterbi():
     // guide_j_from_viterbi(buf) and the path in one walk (the same walk, so the same
     // guide), into a caller-owned gj (no allocation once it has grown).
@@ -666,7 +697,13 @@ struct Aligner {
     template <int WS, class Emit>
     [[gnu::noinline]] void path_walk_ool_ws_(const DpBuffer& buf, Emit& emit, int& i0, int& j0,
                                              std::vector<int>* gj) const {
-        path_walk_body_<WS>(buf, emit, i0, j0, gj);
+        if constexpr (requires { Emit::kLocalCopy; }) {   // (PackSink: see there)
+            Emit e = emit;
+            path_walk_body_<WS>(buf, e, i0, j0, gj);
+            emit = e;
+        } else {
+            path_walk_body_<WS>(buf, emit, i0, j0, gj);
+        }
     }
 #else
         if constexpr (GM == GapModel::Linear && AM != AlignMode::Local)
@@ -687,7 +724,13 @@ struct Aligner {
     template <class Emit>
     [[gnu::noinline]] void path_walk_ool_(const DpBuffer& buf, Emit& emit, int& i0, int& j0,
                                           std::vector<int>* gj) const {
-        path_walk_body_(buf, emit, i0, j0, gj);
+        if constexpr (requires { Emit::kLocalCopy; }) {   // (PackSink: see there)
+            Emit e = emit;
+            path_walk_body_(buf, e, i0, j0, gj);
+            emit = e;
+        } else {
+            path_walk_body_(buf, emit, i0, j0, gj);
+        }
     }
     // WS (aarch64): the linear walk's end set, -1 = chosen in walk_linear (at run time), 0 =
     // glocal's (fixed), 1 = the runtime free ends (path_walk_ool_ws_).
@@ -2344,6 +2387,7 @@ private:
     // The shared query profile's rows (TrackJob::ra/crow): each distinct stacked row once.
     mutable std::vector<uint32_t> ra_, crow_;
     mutable bool               compact_ready_ = false;  // ra_/crow_ describe this problem
+    mutable std::vector<uint16_t> pk_;                  // hard_path_packed's words (scratch)
 
     // ── Precondition checks ───────────────────────────────────────────────────
     void check_problem() const {
