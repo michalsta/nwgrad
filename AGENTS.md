@@ -4565,6 +4565,80 @@ affine float32: the shared kernel takes them first); splitting-Hirschberg paths;
 and the semi-global ends; a narrower code table (two bits a cell) for paths with many
 workers; the looked-up scores (protein) want a gather.
 
+### The unit-cost tier: bit-parallel edit distance (branch `perf/bitpar-unit`, 2026-12-24)
+
+**Why.** After the adaptive band the cells still lost were Global DNA at unit cost, to edlib
+and WFA2 (nighthaven, DNA L10000 linear score: band 42.6k Mcell/s, edlib 147.5k; L1000 20.6k
+against WFA2 54.5k): the band fills a cell a lane operation and its bound asks for 25 % of the
+table, where a bit-vector kernel does 64 cells a word operation and needs the distance only.
+
+**What.** Inside `band_run` (simd_levels.cpp), before the predictor: a Global LINEAR problem
+with one match score M and one mismatch score X over the whole matrix, one gap cost G
+(`ge_a == ge_b`), `2 (M - X) == 2 G + M`, every value an integer the type holds exactly
+(the band's `E = 0` condition), is the edit distance d in disguise: give every letter M / 2
+and a match costs 0, a mismatch and a gap `c = M - X`, so `score = M (m + n) / 2 - c d`.
+0 / -1 / 1 is the plain case; 2 / -1 / 2 and 4 / -2 / 4 qualify too.  The tier is exact and
+never declines, so it neither reads nor moves the band's predictor; `_band_stats()[7]`
+counts it (it also counts as tried and proved).  The same gates as the band: `band_global`,
+`band_min_len` (the Aligner's check, before the call).
+- **The kernel** (`bitpar_unit.hpp`: the method, the scalar reference pass, the value, the
+  walk; `bitpar_kernel_impl.inl`: the level's vector pass, in the band unit).  Myers' bit
+  vectors in Hyyro's block form: block r holds rows 64 r + 1 .. 64 r + 64 as (pv, mv), a
+  step takes it one column on.  Banded as edlib: block r runs the columns where its rows
+  meet the diagonals `[min(0, D) - w, max(0, D) + w]`; a block that starts takes pv all
+  ones, a block whose upper neighbour ended takes +1 from above -- both real paths, so a
+  pass's result d_w is an upper bound, and `d_w <= |D| + 2 w` proves it (a path that leaves
+  the band makes more than d_w gap moves).  Two passes: w0 = max(32, sqrt(min(m, n))), then
+  `ceil((d_w - |D|) / 2)`, which always proves.  No doubling: edlib doubles k from 64.
+- **The value** is read off the blocks' final words (Top(r + 1) = Top(r) + |pv| - |mv| +
+  ce(r + 1) - ce(r)): nothing is summed in the loop.
+- **Vector form.** The carry between blocks of a column is serial and the scalar step is
+  throughput-bound (~37 instructions a block on x86: two-operand code, 16 registers; four
+  columns interleaved gained nothing on Westmere).  So consecutive BLOCKS sit in 64-bit
+  lanes (2 SSE2 / NEON, 4 AVX2, 8 AVX-512; one or two vectors a group) on a skewed diagonal:
+  trip t takes lane l through column t - l.  (pv, mv) stay in registers for a group's whole
+  sweep; the horizontal deltas move up a lane a trip (the lane shift is written per ISA:
+  `unpacklo`, `vpermq` + blend, `valignq`, `vext`); between groups they pass through one
+  byte a column (`hbuf`).  A lane outside its block's columns is held by a mask; the lanes'
+  starts and ends cut a sweep into at most 2 B + 1 stretches with fixed masks, and the
+  stretch with every lane running has none.  A lane idles while its block is outside the
+  band (lane l runs 65 l columns behind lane 0 in band terms), so narrow bands take one
+  vector a group and wide ones two (`bitpar_band_level`).  The words a vector pass leaves
+  are the scalar pass's bit for bit, at any width.
+- **Paths.** A traced pass stores two words a block step: UP = pv (the vertical move is
+  optimal) and DG = Eq | ~(Xh | Mv) (the diagonal one is: with D0 = Xh | Mv the rows whose
+  diagonal delta is 0, a match always has it, a mismatch is optimal when it is 1); neither
+  set: the horizontal move.  `bitpar_walk` reads them diagonal before up before left --
+  the linear Pointers walk's order, and score ties are distance ties -- on a third pass at
+  `ceil((d - |D|) / 2)`, which holds every optimal path.  0.25 B a cell of the band
+  against the band tier's byte; no saturating lanes, no code-byte decline.  The first form
+  (the band fill at that width, no probe) was 3-4x slower and is gone.
+- int16 in its saturating regime: taken when the score clears the band's own test with
+  Gpos <= max(M, 0) min(m, n), else the band's route.
+
+**Exactness evidence.** `tests/cpp/test_bitpar.cpp` (scalar and every level's pass: the
+distance against a table, the path against the table's walk, the words against the scalar
+pass at arbitrary widths; block and group boundaries); the lane logic at 1 / 3 / 4 / 8
+generic lanes (`NWGRAD_BITPAR_GENERIC_W`, standalone); `test_adaptive_band.py`
+(`test_unit_cost_*`: five parameter sets that qualify and four that must not, every type,
+DNA and protein alphabets, paths and hard gradients under pointers / grid / auto, policy
+and threads); `tools/fuzz_band.py` with a unit-cost parameter style (style 6): cudak sse2 /
+sse4, 8000 batches, 0 differences from the tier.
+
+**Found by that fuzz, older than the branch:** an all-zero problem (match 0, mismatch -0.0,
+gaps 0; float32 linear, grid) scores -0.0 on the band (`band_global=2`) where the full fill
+gives +0.0 for one pair of three (seed 202, batch 3021).  Not fixed here (TODO.md).
+
+**Measured.** cudak (Westmere, sse4, 2 lanes, the machine shared with builds; score only,
+int32, fleet-like pairs 10 % substituted + 6 % indel, Mcell/s of the table, band off ->
+tier): L300 1271 -> 12206, L1000 3086 -> 22086, L10000 3442 -> 49910; float32 L1000 1372
+-> 20164, L10000 1352 -> 50037.  AVX2, AVX-512 and NEON: not yet timed.
+
+**Not done.** Batches still plan short unit-cost pairs into inter-pair groups (the planner
+does not know the tier; L100 and float32 L300 never reach it); an inter-pair form (pairs
+in lanes: no idle lanes on short pairs); Local and the semi-global ends (Myers' search
+form covers free ends in B); weights other than the unit relation.
+
 ### Python bindings (`py_exports.cpp`)
 
 nanobind module `nwgrad_ext`, re-exported from `src/nwgrad/__init__.py`. Exposes:

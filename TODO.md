@@ -495,3 +495,17 @@ Open before it can go in:
 - Local, glocal and the semi-global ends have no band.  The caps (`band_max_pct` and its
   two factors, `band_min_len` 300) come from nighthaven alone (wloczykij only confirmed them).
 
+
+## The unit-cost tier: what is left (branch `perf/bitpar-unit`, 2026-12-24; AGENTS.md "The unit-cost tier")
+
+- **AVX-512 (solace) and NEON (spot) are untimed**; the vector pass there is compiled and, for
+  NEON, not yet run at all (no aarch64 host was up).  Run `ctest -R bitpar`-equivalent
+  (`nwgrad_tests "[bitpar]"`), `tools/fuzz_band.py` and the fleet's DNA linear Global cells.
+- The planner does not know the tier: short unit-cost pairs (and float32 score-only pairs to
+  ~L1000) go to inter-pair groups first.  Either hold them out, or an inter-pair bit-parallel
+  kernel (pairs in lanes).
+- Local / semi-global ends, and weights beyond `2 (M - X) == 2 G + M` (a mismatch at twice the
+  gap or more is the indel / LCS distance, also bit-parallel).
+- **The band's signed zero** (found by fuzz_band, older than the tier): match 0, mismatch -0.0,
+  gaps 0, float32 linear, grid: the band returns -0.0 where the full fill returns +0.0
+  (seed 202, batch 3021 of the fuzzer at 5ede109).
