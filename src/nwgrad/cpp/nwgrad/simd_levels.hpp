@@ -1089,15 +1089,29 @@ inline bool bitpar_unit_scores(const S* blk, std::size_t N, double gea, double g
 // DNA 0 / -1 / 1, tier on the own fill / the faster of the default route and the own fill
 // with the band off, 1 and 6 threads, 2 % and 10 % substituted: AGENTS.md, "The unit-cost
 // tier".
-template <class T> constexpr int kUnitMinLen(bool path) {
+// The two-lane x86 levels (SSE2, SSE4) take it sooner: the fills it replaces run at half
+// AVX2's width there (wloczykij, Piledriver sse4, the same sweep at 1 and 8 threads: the tier
+// wins from L100 for int16 / int32 paths, L150 for their scores, L50 for float32 scores and
+// int64 paths, L30 -- the shortest measured -- for double, int64 scores and float32 paths).
+// AVX-512 and NEON take AVX2's row, unmeasured.
+template <class T> constexpr int kUnitMinLen(bool path, int level) {
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    if (level == static_cast<int>(SimdLevel::Baseline) || level == static_cast<int>(SimdLevel::Sse4)) {
+        if (std::is_same_v<T, double>) return 24;
+        if (std::is_same_v<T, float>) return path ? 28 : 40;
+        if (std::is_same_v<T, std::int64_t>) return path ? 45 : 24;
+        return path ? 95 : 125;
+    }
+#endif
+    (void)level;
     if (std::is_same_v<T, double>) return path ? 45 : 40;
     if (std::is_same_v<T, float>) return path ? 80 : 60;
     if (std::is_same_v<T, std::int64_t>) return path ? 130 : 120;
     return path ? 180 : 140;
 }
-template <class T> inline int unit_min_len(bool path) noexcept {
+template <class T> inline int unit_min_len(bool path, int level) noexcept {
     const int64_t o = band_gates()[1].load(std::memory_order_relaxed);
-    return o < 0 ? kUnitMinLen<T>(path) : (o > (1 << 30) ? (1 << 30) : static_cast<int>(o));
+    return o < 0 ? kUnitMinLen<T>(path, level) : (o > (1 << 30) ? (1 << 30) : static_cast<int>(o));
 }
 // Counters of the tier (problems tried, proved, declined; band fills run and their cells),
 // for the tests and the sweeps; counted only while switched on.

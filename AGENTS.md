@@ -4668,14 +4668,21 @@ the faster of the default route and the own fill with the band off):
 
 (Integer paths at L200: 0.96-1.09 at one thread, 1.56-2.04 at 6.)  Before the plan change
 the default / band-off ratio was 1.00 for double at every length, for float32 below L500
-and for int16 / int32 below L2000.  One table for every level: SSE4, AVX-512 and NEON
-floors are unmeasured.
+and for int16 / int32 below L2000.  The two-lane x86 levels have a row of their own
+(double 24, float32 40 / paths 28, int64 24 / 45, int16 / int32 125 / 95), from the same
+sweep on wloczykij (Piledriver sse4, 1 and 8 threads), where the fills the tier replaces
+run at half the width: there it wins from L30 (the shortest measured) for double (1.2-2.3x),
+int64 scores (1.2-1.9x) and float32 paths at one thread (1.15x; 0.64-0.87 at 8 threads, L50
+1.56x / 0.88-1.27), from L50 for float32 scores (1.7x; 0.82-0.97 at 8 threads, L70 2.4x) and
+int64 paths (1.13x; L70 1.13-1.4), from L100 for int16 / int32 paths (1.06-1.23x) and from
+L150 for their scores (2.0-2.5x; L100 0.92-1.04).  AVX-512 and NEON take AVX2's row,
+unmeasured.
 
 **Measured** (fleet harness, DNA Global linear cells, Mcell/s of the table, one thread
 unless noted; main 7e730dc -> branch, the best competitor arm of the same run beside it;
 release-wheel flags, quiet hosts; 2026-12-24):
 
-| cell | nighthaven (AVX2) main -> branch | competitor | wloczykij (SSE4, before the floor / plan / predictor) main -> branch | competitor |
+| cell | nighthaven (AVX2) main -> branch | competitor | wloczykij (SSE4, before the floor / plan / predictor; after: below) main -> branch | competitor |
 |---|---|---|---|---|
 | L10000 score int32 | 42457 -> 271074 | edlib 148359 | 13316 -> 79796 | edlib 49464 |
 | L10000 path int32 | 39698 -> 200978 | WFA2 57388 | 9279 -> 32316 | edlib 12896 |
@@ -4688,6 +4695,11 @@ release-wheel flags, quiet hosts; 2026-12-24):
 | L1000 path int32, 6 / 32 threads | 92498 -> 228990 | WFA2 196918 | 42651 -> 120548 | WFA2 107891 |
 | L100 score float64 | 3018 -> 9910 | | | |
 | L100 path int32 | 6504 -> 6502 | WFA2 9308 | 2130 -> 2127 | WFA2 2573 |
+
+wloczykij again with the floors (AVX2's row there), the plan and the predictor (one thread):
+L10000 int64 score 13255 -> 112857, path 9252 -> 76335; L1000 score int16 7851 -> 33662,
+float32 3912 -> 34582, path int16 5783 -> 19002, float32 2938 -> 21542; L100 float64 score
+667 -> 5042, path 341 -> 2508; 32 threads L1000 path float64 26823 -> 144554.
 
 The cells the tier does not take (miRNA, DNA L100 integers) read 0.97-1.03 of main on both
 hosts at one thread, but for nighthaven's DNA L100 / miRNA int32 score cells, which sit in

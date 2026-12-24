@@ -1404,7 +1404,7 @@ struct Aligner {
         // Under band_min_len only the unit-cost tier runs (linear; from its own floor)
         bool unit_only = false;
         if (mode == 1 && std::min(m_, n_) < band_min_len()) {
-            if (GM != GapModel::Linear || std::min(m_, n_) < unit_min_len<T>(hops != nullptr)) return false;
+            if (GM != GapModel::Linear || std::min(m_, n_) < unit_min_len<T>(hops != nullptr, backend)) return false;
             unit_only = true;
         }
         const auto f = level_kernels(backend).band_try;
