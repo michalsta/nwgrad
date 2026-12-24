@@ -329,7 +329,7 @@ def test_unit_cost_policy_and_threads():
     _tuning.set_gate("band_global", 0)
     ref = run("SeqPairBatchInt32", A, B, p, "linear")
     refp = run("SeqPairBatch", A, B, p, "linear", keep=True)
-    _tuning.reset_gates()
+    _tuning.set_gate("band_global", 1)
     E._band_stats(True, True)
     got = run("SeqPairBatchInt32", A, B, p, "linear", threads=4)
     n_long = sum(min(len(x), len(y)) >= 300 for x, y in zip(A, B))
