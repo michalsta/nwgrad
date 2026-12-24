@@ -462,8 +462,9 @@ tracked / untracked per step, paths -> stored counts: linear global 1.39-1.45 ->
 1.28-1.37 (12); affine local 1.11-1.16 (1), 1.07-1.11 -> 1.11-1.17 (12). Tracked sg is
 then +11-15% over the one-walk untracked sg (fill, lane setup, `setup_tracks_`).
 
-**The tracked linear cost, cut (branch `perf/tracked-linear`, 2026-12-24).** Measured on
-cudak only (Westmere, sse4, 1 thread: not a target; AVX2 / AVX-512 / NEON not yet timed).
+**The tracked linear cost, cut (branch `perf/tracked-linear`, 2026-12-24).** Measured first
+on cudak (Westmere, sse4, 1 thread: not a target), then on nighthaven's AVX2 (the table at
+the end of this entry); AVX-512 / NEON not yet timed.
 100k random miRNA 22 x 50 pairs, linear gaps, global and glocal; tracked1 = one set and a
 constant track, trackedK = K = 25, each against the same batch untracked; one step =
 `set_params` + `score_and_grad` (sg) + `scores` + `weighted_grad` (wg); release-wheel
@@ -539,6 +540,42 @@ main's (0 of 672 differ); the Python suite (7240 passed); `tools/fuzz_ab.py` aga
 main (300 seeds, 0 differ), `tools/fuzz_fill.py` (300 seeds, 150 glocal: 0 failures),
 `tools/stress_tracks.py` (2 x 15 min, 65k rounds, 6.5M pairs: OK). New tests: `test_linear_replay_windows_and_rows`,
 `test_compact_profile_rows`, `test_track_lists_every_form` (test_tracks_batch.py).
+
+**AVX2** (nighthaven, 2026-12-24, quiet, release-wheel flags, `tools/bench_tracks.py`, 100k
+Manakov pairs, K = 25, best of 5; main `8317921` -> this branch; the tool's control arm
+0.98-1.02). Tracked / untracked per step, 1 / 6 threads:
+
+| | main tracked1 | branch tracked1 | main trackedK | branch trackedK | trackedK time, branch / main |
+|---|---|---|---|---|---|
+| double linear local | 1.16 / 1.14 | 1.13 / 1.14 | 1.20 / 1.16 | 1.17 / 1.14 | 0.96 / 0.97 |
+| double linear global | 1.31 / 1.30 | 1.14 / 1.16 | 1.37 / 1.35 | 1.21 / 1.19 | 0.89 / 0.89 |
+| double linear glocal | 1.28 / 1.26 | 1.18 / 1.18 | 1.34 / 1.31 | 1.24 / 1.23 | 0.92 / 0.93 |
+| float linear local | 1.27 / 1.23 | 1.19 / 1.17 | 1.29 / 1.24 | 1.21 / 1.18 | 0.94 / 0.95 |
+| float linear global | 1.39 / 1.36 | 1.21 / 1.19 | 1.43 / 1.39 | 1.25 / 1.21 | 0.86 / 0.86 |
+| float linear glocal | 1.36 / 1.32 | 1.25 / 1.27 | 1.39 / 1.34 | 1.28 / 1.25 | 0.91 / 0.92 |
+
+Tracked affine (the walk sink and `scale_counts_` serve it too) is 1.01-1.03 of main's
+time (trackedK, branch / main: double global 1.02 / 1.01, glocal 1.02 / 1.01, local 1.01 /
+1.01; float global 0.99 / 1.01, glocal 1.03 / 1.03, local 1.01 / 1.01): a small cost, not
+traced. Memory 32 -> 28 MB (1 thread), 33 -> 30 (6). Untracked, branch / main: 0.96-1.01,
+except float affine glocal 1.030 / 1.015, at identical instructions (0.9621 vs 0.9630 G a
+step, `perf stat`): placement, by the rule of "Code placement" unproven either way (main on
+a second layout, `NWGRAD_PLACEMENT_SHIFT=1536` at `mid`, read 0.0608 and 0.0634 s itself;
+the branch 0.0630-0.0652 on three builds).
+**What the first build of the branch did cost, and the pin.** Untracked affine batches ran
++52 instructions a pair in `score_and_grad` (float global 10151 -> 10205, double 14767 ->
+14820; float affine global +2.5 % time), with no untracked source changed. Not the two new
+`Aligner` members (moved after `sg_`: no change) and not the new helpers' inlining
+(`noinline` on the three: no change). A symbolized profile (`-O3 -g1`) showed it: on main
+gcc keeps `with_path_<run_interleaved_'s lambda>` out of line with `fill_guide_gaps` and
+`store_grad_` inlined in it; on the branch it inlined `with_path_` into the inter-pair
+worker and put those two out of line. `with_path_` is now `[[gnu::noinline]]`: instructions
+a step, main / before / pinned, float affine global 1.0272 / 1.0325 / 1.0275 G, local
+0.9436 / 0.9480 / 0.9419, double affine global 1.4890 / 1.4934 / 1.4864, local 1.5212 /
+1.5255 / 1.5189, double linear local 1.0374 / 1.0387 / 1.0339, float linear 0.8651 /
+0.8645 / 0.8640 (global), 0.7350 / 0.7368 / 0.7350 (local). After the pin, cudak again:
+the suite 7274 passed, the tracks tests 1230, `fuzz_ab.py` against main 300 float and 300
+integer seeds 0 differ, `fuzz_fill.py` 300, `stress_tracks.py` 6 min (12916 rounds) OK.
 
 ### Vectorization: the faster hard-gradient kernels (prototyped, measured on 3 machines)
 

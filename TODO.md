@@ -412,15 +412,17 @@ Tracks landed on branch `tracks` (2026-10-11; see AGENTS.md, "Tracks").  Deferre
   kernels, the inter-pair hard, score-only, banded and soft fills, the scaled soft
   kernels, the row kernels and Hirschberg (2026-11-03), Grid (2026-11-05).
   Then PosimiR's backend can switch from the emulation to `mode="glocal"`.
-- **Tracked linear batches cost 1.04-1.23x untracked per step after `perf/tracked-linear`**
-  (2026-12-24, cudak sse4, 1 thread, 100k miRNA pairs; was 1.10-1.32x there; double glocal
-  trackedK 1.31 unchanged; AGENTS
+- **Tracked linear batches cost 1.13-1.28x untracked per step on AVX2 after
+  `perf/tracked-linear`** (2026-12-24, nighthaven, 100k Manakov pairs, K = 25: was
+  1.16-1.43x; cudak sse4 1.04-1.23x, was 1.10-1.32x, double glocal trackedK 1.31
+  unchanged; AGENTS
   "The tracked linear cost, cut"): the entry replay, the uint16 walk sink, the row
   compaction and the fused setup.  Left: (1) wg still replays ~2000 instructions a pair
   against a dense untracked add; (2) double glocal trackedK's profile build (22 distinct
   rows, K's cost, not the tracked path's); (3) the per-row penalty loads in the fills and
-  `tracked_lanes_`.  Not yet timed on AVX2 / AVX-512 / NEON: re-measure there (nighthaven,
-  solace, spot) before quoting ratios.
+  `tracked_lanes_`; (4) tracked AFFINE steps read 1.01-1.03 of main's time on AVX2 after
+  the branch (the uint16 walk sink or `scale_counts_`, which serve affine too): not traced.
+  Not yet timed on AVX-512 / NEON (solace, spot).
 - **Python track lists** are now read into one flat buffer (exact ints directly; 2026-12-24,
   cudak: construction 55-57 -> 44-46 ms per 100k pairs, flat `uint16` arrays 28, untracked
   26).  The flat input (since 2026-10-12) remains the fast path; what is left of the list
