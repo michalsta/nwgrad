@@ -1706,8 +1706,16 @@ private:
     // Pair i's hard gradient from its stored path, sparse into `t`: every field of the
     // flat K-set layout it touches — the matrix stack first (set*n*n + a*n + b), then the
     // gaps (K*n*n + 4*set + field) — with the walk gradient's counts (gap fields negative).
-    void tpath_grad_(size_t i, Touched& t) const {
-        if constexpr (GM == GapModel::Linear) { tpath_grad_linear_(i, t); return; }
+    // `counts_only`: leave the counts in t.slot (t.keys / t.n listing them) for the caller
+    // to turn into values (the weighted sum's scale_counts_), else t.vals.
+    // Linear paths with many gaps in A (at least len A of them: global miRNA x site,
+    // 22 x 50) are replayed by row entries (tpath_grad_linear_), the rest by runs: on
+    // cudak the entry replay took 15 % fewer cycles than the runs on linear global
+    // (mispredicts 15 -> 6 a pair) but 37 % more instructions on glocal, whose paths are
+    // mostly diagonal (long runs: the run loop's best case).
+    void tpath_grad_(size_t i, Touched& t, bool counts_only = false) const {
+        if constexpr (GM == GapModel::Linear)
+            if (tps_[i][2] >= 2 * static_cast<int>(len_a(i))) { tpath_grad_linear_(i, t, counts_only); return; }
         const auto ca = codes_a(i), cb = codes_b(i);
         const auto tk = track(i), gk = gap_track(i);
         const size_t na = static_cast<size_t>(alpha_->size());
@@ -1754,7 +1762,7 @@ private:
             k += run;
         }
         t.n = n;
-        t.end_counts(static_cast<uint32_t>(gbase));
+        if (!counts_only) t.end_counts(static_cast<uint32_t>(gbase));
     }
     // tpath_grad_ for linear gaps, by DP ROWS instead of runs: a linear path enters each
     // row it crosses exactly once, by a diagonal (one matrix key) or a gap in B (the row's
@@ -1767,8 +1775,7 @@ private:
     // (count 0, not listed unless h > 0).  The counts are the run replay's, field for
     // field (only the order in which fields are first listed differs, and every consumer
     // adds each listed field once), so the sums are bit-identical.
-    // `counts_only`: leave the counts in t.slot (t.keys / t.n listing them) for the caller
-    // to turn into values (the weighted sum's scale_counts_), else t.vals as tpath_grad_'s.
+    // (counts_only: as tpath_grad_'s)
     void tpath_grad_linear_(size_t i, Touched& t, bool counts_only = false) const {
         const uint32_t na = static_cast<uint32_t>(alpha_->size());
         const uint32_t gbase = static_cast<uint32_t>(static_cast<size_t>(nsets_) * nn_);
@@ -1977,7 +1984,7 @@ private:
         std::vector<double> partial(nblocks * gs, 0.0);
         std::atomic<size_t> next{0};
         const bool counts = grad_mode_ != GradMode::Soft && s_.track_counts;
-        const bool lin_paths = GM == GapModel::Linear && grad_mode_ == GradMode::Hard && !s_.track_counts;
+        const bool paths = grad_mode_ == GradMode::Hard && !s_.track_counts;
         const uint32_t gbase = static_cast<uint32_t>(static_cast<size_t>(nsets_) * nn_);
         auto worker = [&]() {
             std::vector<double> scaled;
@@ -1991,8 +1998,8 @@ private:
                         const uint32_t* d = tcw_[r.w].data() + r.off;
                         for (uint32_t q = 0; q < r.n; q += 16) __builtin_prefetch(d + q);
                     }
-                    if (lin_paths && weights) {   // the counts scaled straight from the slots
-                        tpath_grad_linear_(i, t, true);
+                    if (paths && weights) {   // the counts scaled straight from the slots
+                        tpath_grad_(i, t, true);
                         const size_t nk = t.n;
                         if (scaled.size() < nk) scaled.resize(nk);
                         scale_counts_(scaled.data(), t.keys.data(), t.slot.data(), nk, gbase, weights[i]);
