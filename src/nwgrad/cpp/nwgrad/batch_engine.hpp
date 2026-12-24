@@ -1097,6 +1097,7 @@ private:
         // the inter-pair fill (inter_eligible_)
         [[maybe_unused]] NwIntBound<T> sib;
         if constexpr (nw_sat<T>) { std::vector<T> st, gp; nw_int_prepare<T>(params, params.num_sets(), st, gp, sib); }
+        [[maybe_unused]] const bool band_ok = band_batch_ok_(params, st.any());
         for (size_t i = 0; i < N; ++i) {
             const size_t la = problems[i].seq_a.size(), lb = problems[i].seq_b.size();
             if (la == 0 || lb == 0 || (hb_case && hb_splits(own_tb, s_.traceback == TracebackMode::Default ? FullAl::kAutoPointerCells : 0, s_.hb_cutoff, la, lb)) ||
@@ -1107,6 +1108,11 @@ private:
             }
             if constexpr (nw_sat<T>)
                 if (nw_int_bound_check<T, AM == AlignMode::Local, false>(sib, static_cast<int>(la), static_cast<int>(lb)) != 0) {
+                    other.push_back(i); continue;
+                }
+            // the band rule of inter_eligible_ (score only)
+            if constexpr (AM == AlignMode::Global && std::is_floating_point_v<T> && AB == AlignBand::Full)
+                if (rows && band_ok && band_score_own<T>(params.matrix.size(), la, lb, GM == GapModel::Affine, backend)) {
                     other.push_back(i); continue;
                 }
             // the linear cell gate of inter_eligible_ (hard fills only; score-only groups
@@ -2548,8 +2554,30 @@ private:
             if (grad_mode_ != GradMode::Soft &&
                 (len_a(i) + 1) * (len_b(i) + 1) > inter_linear_cap<T, AM != AlignMode::Local>(alpha_->size(), K.level))
                 return false;
+        // Score only: a pair whose own fill runs the adaptive band leaves the shared score
+        // kernel (band_score_own, simd_levels.hpp).
+        if constexpr (AM == AlignMode::Global && std::is_floating_point_v<T>)
+            if (rows && band_batch_ok_(params_->p, tracked_) &&
+                band_score_own<T>(alpha_->size(), len_a(i), len_b(i), GM == GapModel::Affine, K.level))
+                return false;
         // Hirschberg pairs past the cutoff split: no shared fill.
         return !hb_splits(own_tb_(tracked_), s_.traceback == TracebackMode::Default ? FullAl::kAutoPointerCells : 0, s_.hb_cutoff, len_a(i), len_b(i));
+    }
+    // What the adaptive band needs of the batch (Aligner::band_call_ / band_run): untracked,
+    // every gap parameter it reads >= 0 (linear gaps: the extends).
+    static bool band_batch_ok_(const AlignParams& p, bool tracked) noexcept {
+        if (tracked) return false;
+        const bool ext = p.gap_extend_a >= 0 && p.gap_extend_b >= 0;
+        if constexpr (GM == GapModel::Linear) return ext;
+        else return ext && p.gap_open_a >= 0 && p.gap_open_b >= 0;
+    }
+    // The band rule's inputs, a key of the score-only plans (floating T, Global; else 0):
+    // band_global and band_min_len move no gate epoch, and set_params() may change the signs.
+    int band_plan_key_() const {
+        if constexpr (AM == AlignMode::Global && std::is_floating_point_v<T>) {
+            if (!params_ || !band_batch_ok_(params_->p, tracked_)) return 1;
+            return 2 + band_mode() + 3 * std::min(band_min_len(), 1 << 20);
+        } else return 0;
     }
 
 public:
@@ -2583,6 +2611,7 @@ private:
         unsigned gate_epoch = ~0u;                      // ... and under which gate overrides
         int threads = -1;                               // ... and n_threads (rows plans; else 0)
         NwIntBound<T> ib;                               // ... and bound facts (integer T)
+        int band_key = 0;                               // ... and the band rule's inputs (rows plans)
         int backend = -1;                               // every group's vector backend
         std::vector<size_t> elig, other;
         std::vector<std::pair<size_t, size_t>> groups;   // [start, end) into elig
@@ -2681,11 +2710,14 @@ private:
         // (floating T: never prepared, so the key compares constants; skipped at compile time)
         const NwIntBound<T> ib = (nw_is_int<T> && params_) ? params_->ib : NwIntBound<T>{};
         const int threads = rows ? s_.n_threads : 0;   // inter_plan_cut's cut (rows plans only)
+        const int band_key = rows ? band_plan_key_() : 0;
         if (dst.default_backend == def_backend && dst.hb_cutoff == s_.hb_cutoff &&
-            dst.gate_epoch == epoch && dst.threads == threads && (!nw_is_int<T> || same_bound_(dst.ib, ib))) return dst;
+            dst.gate_epoch == epoch && dst.threads == threads && dst.band_key == band_key &&
+            (!nw_is_int<T> || same_bound_(dst.ib, ib))) return dst;
         const size_t N = size();
         InterPlan P;
         P.default_backend = def_backend; P.hb_cutoff = s_.hb_cutoff; P.gate_epoch = epoch; P.threads = threads; P.ib = ib;
+        P.band_key = band_key;
         P.backend = inter_backend_();
         P.nbackend = narrow ? narrow_inter_backend_() : -1;
         if (P.backend < 0 && P.nbackend < 0) {
