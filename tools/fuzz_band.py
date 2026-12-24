@@ -58,8 +58,16 @@ def draw_pairs(rng, alpha, n, hi):
 
 
 def draw_params(rng, integer):
-    style = int(rng.integers(6))
-    if style == 5:
+    style = int(rng.integers(7))
+    if style == 6:      # an affine image of edit distance: 2 (M - X) == 2 G + M (the unit-cost tier, linear gaps)
+        alpha = seq_alpha = DNA if rng.random() < 0.6 else AA
+        while True:
+            c, M = int(rng.integers(1, 6)), 2 * int(rng.integers(-2, 5))
+            if c - M // 2 >= 0:
+                break
+        m = np.where(np.eye(len(alpha), dtype=bool), float(M), float(M - c))
+        g = [float(rng.integers(0, 5)), float(c - M // 2), float(rng.integers(0, 5)), float(c - M // 2)]
+    elif style == 5:
         alpha, m = BLOSUM62.alphabet, np.array(BLOSUM62.to_matrix(), dtype=float)
         seq_alpha = AA
         g = [11.0, 1.0, 11.0, 1.0] if rng.random() < 0.5 else list(map(float, rng.integers(0, 14, 4)))

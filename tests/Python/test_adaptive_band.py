@@ -187,7 +187,7 @@ def test_default_policy_proves_and_declines(dtype):
         _tuning.set_gate("band_global", 1)
         E._band_stats(True, True)
         got = run(CLASSES[dtype], A, B, p, "affine")
-        tried, proved, declined, fills, band_cells, full_cells, _ = E._band_stats()
+        tried, proved, declined, fills, band_cells, full_cells, *_ = E._band_stats()
         same(got, ref)
         if want_proved:
             assert proved == len(A) and declined == 0
@@ -262,3 +262,77 @@ def test_int16_lanes_and_their_fallback(dtype, gap):
             got = run(CLASSES[dtype], A, B, p, gap, tb=tb, keep=keep, grad=grad)
             same(got, ref)
     assert E._band_stats()[1] > 0
+
+
+# ── The unit-cost tier (bitpar_unit.hpp): linear problems that are edit distance ──
+
+def mm_params(alpha, ma, mi, g):
+    k = len(alpha)
+    m = np.where(np.eye(k, dtype=bool), float(ma), float(mi))
+    return nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet=alpha), 0.0, float(g), 0.0, float(g))
+
+
+# (match, mismatch, gap): 2 (M - X) == 2 G + M makes the score M (m + n) / 2 - (M - X) d.
+UNIT = [(0, -1, 1), (2, -1, 2), (4, -2, 4), (-2, -3, 2), (6, 1, 2)]
+NOT_UNIT = [(1, -1, 1), (2, -4, 2), (0, -1, 2), (0, -2, 1)]
+
+
+@pytest.mark.parametrize("dtype", list(CLASSES))
+@pytest.mark.parametrize("prm", UNIT + NOT_UNIT)
+@pytest.mark.parametrize("alpha", [DNA, AA])
+def test_unit_cost_scores(dtype, prm, alpha):
+    rng = np.random.default_rng(zlib.crc32(repr((dtype, prm, alpha)).encode()))
+    A, B = pairs(rng, alpha, 16, 1, 700, "mixed")
+    A += ["".join(rng.choice(list(alpha), 1500))]
+    B += [mutate(rng, A[-1], alpha, 0.08, 0.04)]
+    A += [alpha[0], alpha[0] * 65, alpha[1] * 64, alpha[0] * 129]
+    B += [alpha[1] * 3, alpha[0] * 64, alpha[1], alpha[0] * 128 + alpha[1] * 200]
+    p = mm_params(alpha, *prm)
+    _tuning.set_gate("band_global", 0)
+    ref = run(CLASSES[dtype], A, B, p, "linear")
+    _tuning.set_gate("band_global", 2)
+    got = run(CLASSES[dtype], A, B, p, "linear")
+    st = E._band_stats()
+    assert st[7] == (len(A) if prm in UNIT else 0)
+    assert st[0] == len(A) and st[1] == len(A)
+    assert ref[0].tobytes() == got[0].tobytes()
+    if prm in UNIT:                                   # ... and they are the edit distance
+        M, X, G = prm
+        b = nwgrad.SeqPairBatchInt64(A, B, mm_params(alpha, 0, -1, 1), n_threads=1, gap_model="linear", mode="global",
+                                     grad_mode="none")
+        _tuning.set_gate("band_global", 0)
+        b.score_and_grad()
+        d = -np.array(b.scores())
+        want = np.array([M * (len(x) + len(y)) / 2 for x, y in zip(A, B)]) - (M - X) * d
+        np.testing.assert_array_equal(np.array(ref[0], dtype=float), want)
+
+
+@pytest.mark.parametrize("dtype", list(CLASSES))
+@pytest.mark.parametrize("tb", ["pointers", "grid", None])
+@pytest.mark.parametrize("prm", [(0, -1, 1), (2, -1, 2)])
+def test_unit_cost_paths(dtype, tb, prm):
+    rng = np.random.default_rng(zlib.crc32(repr((dtype, tb, prm)).encode()))
+    A, B = pairs(rng, DNA, 20, 1, 500, "mixed")
+    p = mm_params(DNA, *prm)
+    _tuning.set_gate("band_global", 0)
+    ref = run(CLASSES[dtype], A, B, p, "linear", tb=tb, keep=True, grad="hard")
+    _tuning.set_gate("band_global", 2)
+    got = run(CLASSES[dtype], A, B, p, "linear", tb=tb, keep=True, grad="hard")
+    assert E._band_stats()[7] == len(A)
+    same(got, ref)
+
+
+def test_unit_cost_policy_and_threads():
+    rng = np.random.default_rng(11)
+    A, B = pairs(rng, DNA, 60, 250, 900, "mixed")      # unrelated pairs too: never declined
+    p = mm_params(DNA, 0, -1, 1)
+    _tuning.set_gate("band_global", 0)
+    ref = run("SeqPairBatchInt32", A, B, p, "linear")
+    refp = run("SeqPairBatch", A, B, p, "linear", keep=True)
+    _tuning.reset_gates()
+    E._band_stats(True, True)
+    got = run("SeqPairBatchInt32", A, B, p, "linear", threads=4)
+    n_long = sum(min(len(x), len(y)) >= 300 for x, y in zip(A, B))
+    assert E._band_stats()[7] == n_long and E._band_stats()[2] == 0
+    assert ref[0].tobytes() == got[0].tobytes()
+    same(run("SeqPairBatch", A, B, p, "linear", keep=True, threads=3), refp)

@@ -28,6 +28,7 @@
 #  include <xmmintrin.h>   // _mm_getcsr / _mm_setcsr (FlushDenormalsScope)
 #endif
 #include <cstring>
+#include "bitpar_unit.hpp"
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -1070,7 +1071,8 @@ inline int band_max_pct() noexcept {
 // for the tests and the sweeps; counted only while switched on.
 struct BandStats {
     std::atomic<bool> on{false};
-    std::atomic<long long> tries{0}, proved{0}, declined{0}, fills{0}, band_cells{0}, full_cells{0}, last_w{0};
+    std::atomic<long long> tries{0}, proved{0}, declined{0}, fills{0}, band_cells{0}, full_cells{0}, last_w{0},
+                           bitpar{0};      // problems the unit-cost tier scored (bitpar_unit.hpp)
 };
 inline BandStats& band_stats() noexcept { static BandStats s; return s; }
 // Clears the tier's predictor (simd_levels.cpp; the extension's _band_stats(reset) and the
@@ -1658,6 +1660,7 @@ struct LevelKernels {
     band_fn_t<int32_t> band_i32 = nullptr;
     band_fn_t<int64_t> band_i64 = nullptr;
     band_try_fn        band_try = nullptr;
+    bitpar_pass_fn     bitpar = nullptr;    // the unit-cost tier's pass (bitpar_kernel_impl.inl); null: the scalar one
     template <class T> band_fn_t<T> band_of() const noexcept {
         if constexpr (std::is_same_v<T, double>)        return band_d;
         else if constexpr (std::is_same_v<T, float>)    return band_f;
@@ -1736,7 +1739,7 @@ void register_level_profile(SimdLevel l, typename TypedKernels<T>::profile_fn pr
 // The adaptive band's kernels, from the level's band TU (level_<name>_band.cpp).
 NWGRAD_BASELINE_ONLY
 void register_level_band(SimdLevel l, band_fn_t<double> d, band_fn_t<float> f, band_fn_t<int16_t> i16,
-                         band_fn_t<int32_t> i32, band_fn_t<int64_t> i64);
+                         band_fn_t<int32_t> i32, band_fn_t<int64_t> i64, bitpar_pass_fn bitpar);
 NWGRAD_BASELINE_ONLY
 void register_level_common(SimdLevel l, int row_block, score8_fn score_i8);
 // The int16 proving score kernel (score16_kernel_impl.inl), from the level's typed unit.

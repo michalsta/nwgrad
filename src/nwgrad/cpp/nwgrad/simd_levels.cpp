@@ -410,13 +410,69 @@ int band_run(BandReq& q, double& score) {
     const double gea = q.ge_a, geb = q.ge_b;
     if (!(goa >= 0 && gob >= 0 && gea >= 0 && geb >= 0)) return 0;
     const T tgoa = static_cast<T>(goa), tgob = static_cast<T>(gob), tgea = static_cast<T>(gea), tgeb = static_cast<T>(geb);
+    // The unit-cost tier (bitpar_unit.hpp): a linear problem whose scores are an affine
+    // image of the edit distance -- one match score M and one mismatch score X over the
+    // whole matrix, one gap cost G, 2 (M - X) == 2 G + M, everything an integer the type
+    // holds exactly -- has  score = M (m + n) / 2 - (M - X) d,  d from the bit-parallel
+    // kernel: exact, never declined, and outside the predictor (it neither reads nor
+    // moves it).  Score only: that is the answer.  Paths: every optimal path makes d
+    // edits, so it stays within w = (d - |D|) / 2 of the diagonals [min(0, D), max(0, D)]
+    // (a path that reaches one further makes |D| + 2 (w + 1) > d gap moves); the band
+    // fill of that width then holds the full fill's values on every optimal path, as
+    // THE PROOF OF A WIDTH asks, with no probe.
+    int w_unit = -1;
+    if (q.linear && gea == geb && q.nalpha >= 2) {
+        const T* ublk = static_cast<const T*>(q.blk);
+        const std::size_t UN = static_cast<std::size_t>(q.nalpha);
+        const T um = ublk[0], ux = ublk[1];
+        bool two = true;
+        for (std::size_t c = 0; c < UN && two; ++c)
+            for (std::size_t d = 0; d < UN; ++d)
+                if (ublk[c * UN + d] != (c == d ? um : ux)) { two = false; break; }
+        const double M = static_cast<double>(um), X = static_cast<double>(ux), G = gea, c = M - X;
+        const double Lu = static_cast<double>(m) + n;
+        const double amx = std::max({std::abs(M), std::abs(X), G});
+        const double exact = std::is_same_v<T, float> ? 16777216.0 : 4503599627370496.0;
+        bool ok = two && c > 0 && 2 * c == 2 * G + M && M == std::floor(M) && X == std::floor(X) && G == std::floor(G) &&
+                  (Lu + 2) * amx < exact;
+        if (ok) {
+            static thread_local BitparScratch bp;
+            const bitpar_pass_fn lv = level_kernels(q.backend).bitpar;
+            int wp = 0; long long blocks = 0;
+            const long long d = bitpar_distance(bp, q.a, m, q.b, n, lv ? lv : &bitpar_band_scalar, &wp, &blocks);
+            const double s = M * Lu / 2 - c * static_cast<double>(d);
+            if constexpr (std::is_same_v<T, int16_t>) {
+                // The saturating regime: the fill's result is the exact one only above
+                // Gpos - 32768 (see INT16 LANES); Gpos <= max(M, 0) min(m, n).
+                if (q.sat) {
+                    const double gp = std::max(M, 0.0) * std::min(m, n);
+                    ok = gp <= 32766.0 && s > gp - 32768.0;
+                }
+            }
+            if (ok) {
+                BandStats& ust = band_stats();
+                if (ust.on.load(std::memory_order_relaxed)) {
+                    ust.bitpar.fetch_add(1, std::memory_order_relaxed);
+                    if (!q.hops) {
+                        ust.tries.fetch_add(1, std::memory_order_relaxed);
+                        ust.proved.fetch_add(1, std::memory_order_relaxed);
+                        ust.full_cells.fetch_add(static_cast<long long>(m) * n, std::memory_order_relaxed);
+                        ust.band_cells.fetch_add(blocks * 64, std::memory_order_relaxed);
+                        ust.last_w.store(wp, std::memory_order_relaxed);
+                    }
+                }
+                if (!q.hops) { score = s; return 1; }
+                w_unit = static_cast<int>(std::max<long long>(1, (d - std::abs(static_cast<long long>(n) - m) + 1) / 2));
+            }
+        }
+    }
     const int key = band_tkind<T>() * 2 + (q.linear ? 1 : 0);
     BandPred& pr = band_pred();
     struct Busy {   // the one try allowed while the type's last verdict is a decline
         std::atomic<unsigned char>* b = nullptr;
         ~Busy() { if (b) b->store(0, std::memory_order_relaxed); }
     } busy;
-    if (mode == 1) {
+    if (mode == 1 && w_unit < 0) {
         const unsigned char sk = pr.skip[key].load(std::memory_order_relaxed);
         if (sk > 0) { pr.skip[key].store(static_cast<unsigned char>(sk - 1), std::memory_order_relaxed); return 0; }
         if (pr.fails[key].load(std::memory_order_relaxed) > 0) {
@@ -542,7 +598,7 @@ int band_run(BandReq& q, double& score) {
         sat16 = gpos <= 32766.0 && amax <= 32767.0 && level_kernels(q.backend).band_i16 != nullptr &&
                 (sizeof(T) > 2 || q.sat);
     }
-    if (std::is_same_v<T, int16_t> && q.sat && !sat16) return decline();   // the plain kernel cannot run it
+    if (std::is_same_v<T, int16_t> && q.sat && !sat16) return w_unit >= 0 ? 0 : decline();   // the plain kernel cannot run it
 
     struct Ends { unsigned char* codes; std::size_t cstride; int lo; int end_state; };
     Ends ends{nullptr, 0, 0, 0};
@@ -556,7 +612,10 @@ int band_run(BandReq& q, double& score) {
         max_frac *= kBandAffineIntPctOfMax / 100.0;
     // The probe must be cheap against what it can save: at most half the budget, a quarter
     // when its scores are looked up (that band cell runs 3-5x slower).
-    if (frac(w) > (subk == 0 ? 0.25 : 0.5) * max_frac) return decline();
+    if (w_unit >= 0) {                  // the unit-cost tier knows the width: one fill, outside the predictor
+        if (frac(w_unit) > max_frac) return 0;
+        if (std::is_same_v<T, int16_t> && q.sat && !sat16) return 0;
+    } else if (frac(w) > (subk == 0 ? 0.25 : 0.5) * max_frac) return decline();
     // One fill of band ww with kernel type K (K = T, or int16_t saturating); the score as a double.
     auto fill_k = [&]<class K>(int ww, bool codes, bool sat) -> double {
         static thread_local std::vector<K> rows, kblk, kprof;
@@ -629,6 +688,11 @@ int band_run(BandReq& q, double& score) {
     double spent = 0.0, sfin = 0.0;
     int w_final = -1;
     for (;;) {
+        if (w_unit >= 0) {
+            w_final = w_unit; sfin = fill(w_unit, true);
+            if (sfin == -1e300) return 0;
+            break;
+        }
         const double s = fill(w, false);
         if (s == -1e300) return decline();
         spent += frac(w);
@@ -647,7 +711,7 @@ int band_run(BandReq& q, double& score) {
         st.proved.fetch_add(1, std::memory_order_relaxed);
         st.last_w.store(w_final, std::memory_order_relaxed);
     }
-    if (mode == 1) pr.fails[key].store(0, std::memory_order_relaxed);
+    if (mode == 1 && w_unit < 0) pr.fails[key].store(0, std::memory_order_relaxed);
     score = sfin;
     if (want_path) {
         // The walk of walk_affine / the linear code walk over the band's bytes.
@@ -695,8 +759,9 @@ void band_pred_reset() noexcept {
     for (auto& x : p.busy) x.store(0, std::memory_order_relaxed);
 }
 void register_level_band(SimdLevel l, band_fn_t<double> d, band_fn_t<float> f, band_fn_t<int16_t> i16,
-                         band_fn_t<int32_t> i32, band_fn_t<int64_t> i64) {
+                         band_fn_t<int32_t> i32, band_fn_t<int64_t> i64, bitpar_pass_fn bitpar) {
     LevelKernels& k = level_table()[(int)l];
     k.band_d = d; k.band_f = f; k.band_i16 = i16; k.band_i32 = i32; k.band_i64 = i64;
+    k.bitpar = bitpar;
     k.band_try = &band_try_impl;
 }
