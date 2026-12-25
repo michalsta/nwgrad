@@ -1102,8 +1102,9 @@ static void striped_affine_full(ViterbiJob<T>& job) {
     }
     // Per vector, never keyed on one (see kernels_pointers_impl.inl): a fill that grows
     // only part of a group must not leave the rest short for the next one.  resize() also
-    // applies the placement, so it runs even when the size suffices.
-    for (auto* v : {&buf.VM, &buf.VX, &buf.VY}) v->resize(std::max(v->size(), vsz));
+    // applies the placement, so it runs even when the size suffices.  Nothing is kept: this
+    // fill writes every cell it or the walk reads (PlacedVec::resize).
+    for (auto* v : {&buf.VM, &buf.VX, &buf.VY}) v->resize(std::max(v->size(), vsz), false);
     // striped slot within a row (offset past slot 0) for DP column j in 1..n
     auto scol = [seg](int j) -> std::size_t {
         return (std::size_t)((j - 1) % seg) * W + (j - 1) / seg;
