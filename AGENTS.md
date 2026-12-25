@@ -3046,7 +3046,9 @@ slower than the better arm, up to 2.65x. What the data said, gate by gate:
   everywhere (striped 1.08-1.50 at L300-700, 1.12-1.40 at L2000-3000; L1000 alone 0.92-0.97).
   spot with the cap: L300 1.000, L500 linear 0.755 / affine 0.925. So the cap is per gap model
   (`f32_small_global_lin` for linear, `score_small_global` affine): SSE 200000 / 10^6 cells,
-  AVX2 200000 / none, NEON 250000 / 250000, AVX-512 4 x 10^7 / 4 x 10^7.
+  AVX2 200000 / none, NEON 250000 / 250000, AVX-512 4 x 10^7 / 4 x 10^7.  (Since 2026-12-24
+  the adaptive band decides long Global pairs on AVX2, and SSE4 float32 caps are 70000 /
+  8000: "Global DNA float score-only and the adaptive band" below.)
 - **The linear hard gather caps (`inter_linear_*_gather_cells`, `inter_global_linear_*`).**
   The integer caps (15000 / 6000 cells) were too high: int16 and int32 cross at L60-80
   (4000 cells) on every x86 level, int64 at L40-60 on AVX2 (2500; solace's avx2 run has
@@ -3299,6 +3301,95 @@ nighthaven's five are DNA L1000 linear score cells whose passes last 2-3 ms and 
 of two states, 2.08 or 2.7 ms, that swap between builds (0.8.0: Global slow, Local fast;
 this branch's first build both fast, its last Global fast, Local slow): placement ("Code
 placement" below: this branch edits the engine units), not a gate.
+
+### Global DNA float score-only and the adaptive band (branch `perf/float-score-gate`, 2026-12-24)
+
+**Found** by the fleet rebench of main `7e730dc` (nighthaven AVX2, dna_L1000, 1 thread):
+the default score-only route of Global DNA float pairs ran 1.5-2.6x slower than its own
+`fill="striped"`.  The default sent them to the shared inter-pair score kernel (AVX2
+float32 affine and double, linear and affine, have no small-alphabet Global cap); the own
+fill wins because it runs the adaptive band (`Aligner::band_score_`), which the shared
+kernel never reaches.  With the band off the own fill LOSES to the shared one on the same
+pairs (float32 affine 0.87 / 0.96 at 1 / 6 threads, double affine 0.65 / 0.70; double
+linear still wins 1.38 / 2.13).  So the crossover is the band's, and depends on how
+similar the pairs are, not only on their length.
+
+**Measured** (`gate_sweep_dna.py`-style, arms inter / own / default in one process, the
+band predictor reset per configuration; DNA score only, Global, the fleet and alt
+problems, +-10 % L x L, 22 x L, a mixed batch; related = 10 % substitutions + 3 %
+indels, unrelated = independent; 1 / 6 threads; own / shared speed):
+
+| AVX2 | related sq | unrelated sq | 22 x L |
+|---|---|---|---|
+| float32 affine | L300 0.58-0.68, L500 0.88-1.01, L700 1.29-1.64, L1000-5000 1.65-2.83 | wins L500-1500 (1.02-1.41), loses L2000-10000 (0.69-0.82) | shared at every L to 3000 (0.33-0.66) |
+| double affine | L300 0.84-1.02, L400 0.95-1.18, L500-3000 1.07-2.49 | wins L300-700 (1.10-1.38), loses L1000-10000 (0.66-0.80) | shared to 3000 (0.55-0.85) |
+| float32 linear | L300 1.03-1.45, L400+ 1.34-6.3 | L300 0.93-0.99, L400+ 1.05-1.61 | 1.03-1.13 from L1000 (1 thread), 0.95-1.02 at 6 |
+| double linear | L150 0.98-1.02, L200 1.09-1.12, L300+ 1.33-5.2 | L150 0.94-0.98, L200+ 1.05-1.61 | 0.97-1.20 from L400 (shared to 22 x 1300) |
+
+A cell count cannot separate 22 x 3000 (69000 cells, shared wins) from 300 x 300 (90000,
+own wins): only a pair with min(len A, len B) >= band_min_len (300) reaches the band.
+**The rule** (`band_score_own`, simd_levels.hpp; checked per pair in `inter_eligible_`
+for score-only plans, and in `stream_inter_`): a Global pair over <= 8 letters in a
+floating type, in a batch the band can serve (untracked, every gap parameter >= 0, band
+mode on), takes its own fill from min(len A, len B) >= `score_small_band` (affine) /
+`score_small_band_lin` (linear), new per-type fields, 0 = never; band mode 1 also needs
+band_min_len.  AVX2: float32 affine 600, linear 300; double affine 350.  Double linear
+gets a cell cap instead (`score_small_global_lin` 30000: sq L150 stays shared, L200
+leaves; the own fill wins there without the band).  The band gates and the params' gap
+signs are part of the score-only plans' key (`band_plan_key_`: `band_global` /
+`band_min_len` move no gate epoch, and `set_params()` can make a gap negative).  An
+`inter_score_small_cells` override switches the rule off (the sweeps' inter / own arms
+keep their meaning).  Global only: Glocal has no band.  The other levels' band fields are
+0 (unmeasured).  The first form applied the rule to every such pair, and unrelated long
+affine pairs, which the band declines, then ran 0.66-0.78 of the shared kernel's speed
+(double from L1000, float32 from L2000).
+
+**The plan asks the band (`BatchEngine::band_probe_`, 2026-12-25).**  I had written that
+nothing at plan time tells the two kinds apart; the band itself does.  Before the rule is
+applied, a few of the pairs it would move (1 per 32, at most 4, evenly spaced; none when
+there are 8 or fewer: the rule then simply applies) go through `band_try` under the mode's
+own policy with `BandReq::probe` set, so that the process-wide predictor is neither read
+nor moved, and the rule applies only if at least half are taken.  The verdict lives in the
+plan (score-only plans: rebuilt with `band_plan_key_`, not on every `set_params()`:
+relatedness is the sequences'); the streaming `align()` asks on every call (it caches
+nothing).  A probe is one pair's band fill, so a first call pays at most 1 / 32 of a pass
+more.  nighthaven (AVX2, main 2b257f8 against the branch, `fg_ab.py`: 48+ pairs of +-10 %
+L x L, default route, best of 7 after 0.4 s, two alternations, 1 / 6 threads; speed
+branch / main; every sum equal): related (10 % substitutions, 3 % indels) float32 affine
+L300-500 1.00, L700 1.55 / 1.72, L1000 1.66 / 1.86, L2000 2.35 / 2.70, L3000 2.46 / 2.83;
+double affine L500 1.16 / 1.57, L700 1.72 / 1.80, L1000 1.51 / 1.55, L2000-3000
+2.27-2.47; double linear (its cell cap; mismatch -3, not the unit-cost tier's problem)
+L300 1.54, L500-3000 2.87-4.20; float32 linear L300 1.19 / 1.63, longer 0.97-1.01.
+**Unrelated** pairs: float32 and double affine 1.00-1.01 at every length and thread count
+(the probe declines, they stay shared), float32 linear 1.00, double linear 1.24-1.71 (the
+own fill wins there without the band).  main's own spread between the two alternations:
+0.94.  Tests: `test_band_score_route.py::test_unrelated_pairs_keep_the_shared_kernel`.
+
+**SSE4** (nighthaven, `NWGRAD_ISA=sse4`, the same sweep): there the own striped kernels win
+without the band, related and unrelated alike -- float32 affine from L300 (related
+0.96-1.45, unrelated 1.11-1.12; 22 x L shared to 3000, own 0.59-0.92), float32 linear
+from L150 (1.09-1.11; 22 x L from B 200-300) -- so `kGateCapsSse4` takes float32 caps
+70000 cells (affine, was 10^6) and 8000 (linear, was 200000).  Double was already capped
+(1200 cells).  SSE2 shares `kGateCapsSse` and was not measured: unchanged.  Glocal
+shares the Global caps (`inter_score_ok`'s `local` is false for it): measured on main,
+SSE4 float32 Glocal own wins from L300 (affine) and L100 (linear), AVX2 double linear
+Glocal from L150-200, so the new caps only move winners.
+
+**Verified** (the sweep rerun on the branch, default / better arm, median / worst; 1 and 6
+threads): AVX2 Global related 0.990 / 0.150 -> 1.001 / 0.715 (the worst: `mix` batches
+whose long pairs fall under 600, and the band predictor's state carried between arms);
+unrelated 0.998 / 0.623 -> 1.000 / 0.665 (the long unrelated affine cells above); SSE4
+related 0.999 / 0.283 -> 1.000 / 0.883, unrelated 1.000 / 0.732 -> 1.000 / 0.962; Glocal
+AVX2 0.999 / 0.648 -> 1.000 / 0.684 (float32 linear 22 x 2000-3000, untouched), SSE4
+0.944 / 0.709 -> 1.000 / 0.765; Local 1.000 / 0.548 -> 1.000 / 0.546 (the same cells:
+Local's caps are stale too, see TODO.md).  Scores equal across arms in all 1432 records.
+The evidence cells, branch / main, alternated processes, best of 5 (fleet dna_L1000):
+1 thread double linear 3.75, double affine 2.00, float32 affine 2.12; 6 threads 3.95 /
+1.78 / 2.02.  Controls (DNA L100, miRNA Local, protein L1000, DNA L1000 Local and int32)
+1.00-1.01; DNA L1000 float32 linear Global read 0.95 once and is bimodal across processes
+in both builds (19.3k / 20.4k Mcell/s), same route.  `tests/Python/test_band_score_route.py`
+(routing at AVX2, scores on every route and level, the key, streaming) fails 4 of 11 on
+main.
 
 ### Score-only integer kernel: two segments a trip (branch `perf/int-unroll`, 2026-10-31)
 
