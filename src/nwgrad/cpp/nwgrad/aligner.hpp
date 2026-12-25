@@ -3280,6 +3280,14 @@ private:
     [[gnu::noinline]] static void emit_gap_(Emit& emit, TBTable s, int i, int j, bool open) {
         emit(s, i, j, open);
     }
+    // A run of len gap moves from (i, j), last first; `open`: the run's last-emitted move
+    // (the first of the alignment) opens the gap.  One call a run, the emits in a loop of
+    // their own (see walk_affine_impl's gap branches).
+    template <class Emit>
+    [[gnu::noinline]] static void emit_gap_run_(Emit& emit, TBTable s, int i, int j, int len, bool open) {
+        if (s == TBTable::Y) { for (; len > 1; --len, --j) emit(TBTable::Y, i, j, false); emit(TBTable::Y, i, j, open); }
+        else                 { for (; len > 1; --len, --i) emit(TBTable::X, i, j, false); emit(TBTable::X, i, j, open); }
+    }
     template <class Emit>
     [[gnu::noinline]] static void emit_border_run_(Emit& emit, TBTable s, int i, int j) {
         if (s == TBTable::Y) { for (; j > 0; --j) emit(TBTable::Y, 0, j, j == 1); }
@@ -3342,23 +3350,44 @@ private:
                 emit(TBTable::M, i, j, false);
                 --i; --j;
             } else if (tbl == TBTable::X) {   // gap in B: advance i, gap_b penalties
-                if constexpr (Tr) { go_b = tgob_[static_cast<size_t>(i)]; ge_b = tgeb_[static_cast<size_t>(i)]; }
-                if constexpr (Ptr) prev = from_code((c >> 2) & 3);
-                else { const size_t k = cell_index(i-1, j);
-                       prev = argmax(nw_sub(nw_sub(buf.VM[k], go_b), ge_b),
-                                     nw_sub(buf.VX[k], ge_b),
-                                     nw_sub(nw_sub(buf.VY[k], go_b), ge_b)); }
-                emit_gap_(emit, TBTable::X, i, j, prev != TBTable::X);
-                --i;
+                if constexpr (Ptr) {
+                    if constexpr (Tr) { go_b = tgob_[static_cast<size_t>(i)]; ge_b = tgeb_[static_cast<size_t>(i)]; }
+                    prev = from_code((c >> 2) & 3);
+                    emit_gap_(emit, TBTable::X, i, j, prev != TBTable::X);
+                    --i;
+                } else {
+                    // Score tables: the whole run here, then its emits in one call.  The
+                    // same reads, comparisons and emits as one move a trip of the outer
+                    // loop (which re-enters here whenever it would have gone on), without
+                    // the loop's tests, the state dispatch and a call a move.
+                    const int i1 = i;
+                    do {
+                        if constexpr (Tr) { go_b = tgob_[static_cast<size_t>(i)]; ge_b = tgeb_[static_cast<size_t>(i)]; }
+                        const size_t k = cell_index(i-1, j);
+                        prev = argmax(nw_sub(nw_sub(buf.VM[k], go_b), ge_b),
+                                      nw_sub(buf.VX[k], ge_b),
+                                      nw_sub(nw_sub(buf.VY[k], go_b), ge_b));
+                        --i;
+                    } while (prev == TBTable::X && i > 0);
+                    emit_gap_run_(emit, TBTable::X, i1, j, i1 - i, prev != TBTable::X);
+                }
             } else {                          // gap in A: advance j, gap_a penalties
                 if constexpr (Tr) { go_a = tgoa_[static_cast<size_t>(i)]; ge_a = tgea_[static_cast<size_t>(i)]; }
-                if constexpr (Ptr) prev = from_code(c >> 4);
-                else { const size_t k = cell_index(i, j-1);
-                       prev = argmax(nw_sub(nw_sub(buf.VM[k], go_a), ge_a),
-                                     nw_sub(nw_sub(buf.VX[k], go_a), ge_a),
-                                     nw_sub(buf.VY[k], ge_a)); }
-                emit_gap_(emit, TBTable::Y, i, j, prev != TBTable::Y);
-                --j;
+                if constexpr (Ptr) {
+                    prev = from_code(c >> 4);
+                    emit_gap_(emit, TBTable::Y, i, j, prev != TBTable::Y);
+                    --j;
+                } else {
+                    const int j1 = j;
+                    do {
+                        const size_t k = cell_index(i, j-1);
+                        prev = argmax(nw_sub(nw_sub(buf.VM[k], go_a), ge_a),
+                                      nw_sub(nw_sub(buf.VX[k], go_a), ge_a),
+                                      nw_sub(buf.VY[k], ge_a));
+                        --j;
+                    } while (prev == TBTable::Y && j > 0);
+                    emit_gap_run_(emit, TBTable::Y, i, j1, j1 - j, prev != TBTable::Y);
+                }
             }
             tbl = prev;
         }
