@@ -214,6 +214,9 @@ M1 (NEON). All builds use release-wheel compiler flags.
   residues 1.3-2.0x with one thread, float32 batches of 400 residues 1.2-1.6x with one
   thread. On Apple Silicon int64 batches past ~100 residues (1.1-1.9x) and linear-gap float
   Local batches (1.1-2.2x) leave a shared fill that lost there.
+- **Older x86 CPUs (the SSE levels), one thread, float32 / double pairs of about 280-500
+  residues** no longer share a fill whose tables overflow the cache: the limit now follows
+  the machine's L2 + L3 sizes. On an AMD Piledriver, 1.2-2.5x faster there. Same results.
 - **Integer batches on AVX2 pick the shared or the own fill where each wins** (results
   unchanged; int64 on the SSE levels too: up to 1.9x at 100-250 residues on an Intel core,
   more on older AMD ones). DNA-sized alphabets in int16 / int32 lanes share their fill up to ~160

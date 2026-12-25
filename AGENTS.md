@@ -4051,6 +4051,24 @@ off there) and an inter-pair form are untried.  (4) Paths and gradients of these
 still fill at int32.  (5) Protein Global past G = 32766 (L ~5800) and Local past a score of
 32767 stay at int32: a biased / rebased lane would be the next step.
 
+### The SSE one-thread float budget follows the cache (branch `perf/cache-budget`, 2026-12-25)
+
+The SSE table's one-thread shared-fill budget for float32 / double (12 MiB) was fitted on
+Intel hosts forced to sse4.  On the machines that run SSE by default it is far past the
+cache: wloczykij (Piledriver, 2 MiB L2 + 6 MiB L3 a node), hard affine, one thread, shared
+/ own by the bytes of W pairs' tables: 3.0 MB (L250) 0.58-0.84, 4.3 MB (L300) DNA
+1.57-2.06, protein 1.00-1.99, 7.7 MB (L400) 1.05-2.54, the default sharing at all of them
+(it is the fleet's lost cell protein L300 Local affine path double, one thread).  cudak
+(Westmere, 256 KiB + 12 MiB) wins through 7.7 MB (0.68-0.95), nighthaven forced to sse4
+(1.25 + 18 MiB) too.  So `inter_pair_fits` caps that budget at `cache_half_kb()` = 7/16 of
+(L2 + L3) as the C library reports them (`sysconf`; unknown: no cap; never below 2 MiB;
+`NWGRAD_CACHE_HALF_KB` overrides, read once per process): 3.5 MiB on wloczykij, 5.4 on
+cudak, 8.4 on nighthaven.  The fraction is from wloczykij's +-10 % batches with the cap
+forced: 4 MiB left L300 at 1.11-1.43 of the better route, 3 MiB put L250 at 1.05-1.26.
+float32 / double, SSE2 / SSE4, one thread only; integers already stop at 3 MiB there, and
+AVX2 / AVX-512 / NEON are untouched.  Routing only (bit for bit).  skynet reports 512 KiB +
+16 MiB for the same Piledriver core (7.2 MiB): wrong, but no worse than before.
+
 ### Narrowing for paths and inter-pair groups (branch `proto/narrow-paths`, 2026-11-10)
 
 Review r2 proposal 1: the half-width lanes of `narrow_score_` extended to every
