@@ -770,7 +770,6 @@ struct Aligner {
 #else   // (the same step, written in the call: a named closure changed gcc 16's x86 code)
             if constexpr (AM != AlignMode::Local) {
                 if (!pointers_ && !tables_striped_ &&   // an H table, row-major or interleaved
-                    m_ <= kLinWalkCap_ && n_ <= kLinWalkCap_ &&
                     (AM == AlignMode::Global || sg_is_glocal_())) {   // (the other free ends: walk_linear)
                     int* const g = gj ? gj->data() : nullptr;
                     const std::pair<int, int> c0 = tr_ ? walk_linear_global_h_<true>(buf, emit, g)
@@ -3163,28 +3162,17 @@ private:
         };
         int i = m_, j = (AM == AlignMode::Global) ? n_ : best_j_;
         if (i > 0 && j > 0) {
-            // The rows' substitution rows and B's codes, each behind one spare entry, so
-            // the loop reads "the row above" / "the column before" with no test at row 1
-            // / column 1 (the spare entry's value is never used: the loop ends there).
-            const T* rp[kLinWalkCap_ + 1];
-            uint8_t cb[kLinWalkCap_ + 1];
-            {
-                const T* const blk = &blkT_[0];
-                const size_t na = static_cast<size_t>(nalpha_);
-                for (int r = 1; r <= i; ++r)
-                    rp[r] = blk + (Tr ? static_cast<size_t>(rs_[static_cast<size_t>(r) - 1])
-                                      : static_cast<size_t>(a_idx_[static_cast<size_t>(r) - 1])) * na;
-                rp[0] = rp[1];
-                std::memcpy(cb + 1, &b_idx_[0], static_cast<size_t>(j));
-                cb[0] = cb[1];
-            }
             LinWalkIn_ in;
-            in.rp = rp; in.cb = cb;
             in.H = buf.H.data();
             in.lf = inter_w_ ? static_cast<size_t>(inter_w_) : size_t{1};
             in.up = (inter_w_ ? inter_stride_ : stride_) * in.lf;
             in.ge = static_cast<T>(params_->gap_extend_b);
+            in.ar = &a_idx_[0];
+            in.rs = Tr ? &rs_[0] : nullptr;
             in.tge = Tr ? &tgeb_[0] : nullptr;
+            in.br = &b_idx_[0];
+            in.blk = &blkT_[0];
+            in.na = static_cast<size_t>(nalpha_);
             in.g = g;
             in.idx = cell_index(i, j);
             in.ij = (static_cast<uint64_t>(i) << 32) | static_cast<uint32_t>(j);
@@ -3201,18 +3189,21 @@ private:
     // sink a local copy: inlined into the path walk (with every other walk beside it) gcc
     // kept the loop's own chain -- the cell index, the substitution row, the column code --
     // on the stack, a store and a reload a move.
-    static constexpr int kLinWalkCap_ = 255;   // rows and columns (its tables are on the stack)
     struct LinWalkIn_ {
-        const T* H; const T* const* rp; const uint8_t* cb; const T* tge;
-        int* g; size_t up, lf, idx; uint64_t ij; T ge;
+        const T* H; const T* blk; const uint8_t* ar; const uint32_t* rs; const uint8_t* br; const T* tge;
+        int* g; size_t up, lf, na, idx; uint64_t ij; T ge;
     };
     template <bool Tr, bool G, class Emit>
     [[gnu::noinline]] static uint64_t lin_global_h_loop_(const LinWalkIn_& in, Emit& emit) {
         auto body = [&in](auto& e) __attribute__((always_inline)) {
-            const T* const H = in.H; const T* const* const rp = in.rp; const uint8_t* const cb = in.cb;
+            const T* const H = in.H; const T* const blk = in.blk;
+            const uint8_t* const ar = in.ar; const uint32_t* const rs = in.rs; const uint8_t* const br = in.br;
             const T* const tge = in.tge; int* const g = in.g;
-            const size_t up = in.up, lf = in.lf;
+            const size_t up = in.up, lf = in.lf, na = in.na;
             const T ge_b0 = in.ge;
+            auto row_of = [&](size_t r) __attribute__((always_inline)) {   // DP row r + 1's substitution row
+                return blk + (Tr ? static_cast<size_t>(rs[r]) : static_cast<size_t>(ar[r])) * na;
+            };
             // (i, j)'s step by the move k (0 diagonal, 1 up, 2 left), as one word
             const uint64_t dij[3] = {(uint64_t{1} << 32) | 1u, uint64_t{1} << 32, 1u};
             auto sel = [](uintptr_t a, uintptr_t b, uintptr_t take_b) __attribute__((always_inline)) {
@@ -3223,13 +3214,13 @@ private:
             // The cell's substitution row and column code ride in registers, the next
             // row's / column's loaded before the move is known: read at the new (i, j),
             // two loads in a row sat on the chain from one move to the next.
-            const T* rowp = rp[ij >> 32];
-            size_t rb = cb[static_cast<uint32_t>(ij)];
+            const T* rowp = row_of((ij >> 32) - 1);
+            size_t rb = br[static_cast<uint32_t>(ij) - 1];
             T gb = Tr ? tge[ij >> 32] : ge_b0;
             do {
                 const size_t ci = static_cast<size_t>(ij >> 32), cj = static_cast<uint32_t>(ij);
-                const T* const prow = rp[ci - 1];
-                const size_t pb = cb[cj - 1];
+                const T* const prow = row_of(ci - 1 - (ci > 1));   // (row 1 / column 1: any
+                const size_t pb = br[cj - 1 - (cj > 1)];           //  valid entry, never used)
                 const size_t iu = idx - up, iul = iu - lf, il = idx - lf;
                 const T h = H[idx];
                 const unsigned nd = h != H[iul] + rowp[rb];
