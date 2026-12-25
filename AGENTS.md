@@ -1702,6 +1702,60 @@ Every type (float32 / double / int16 both regimes / int32 / int64), every mode, 
   Grid now needs ~0.5x pmax's instructions (was ~0.7x).  `run_tb_` keeps int16 Global / Glocal
   on pmax because Grid lost at 32 lanes (solace); that comparison must be re-run there.
 
+**Grid below `hb_cutoff` for float32 and double (branch `perf/grid-floor`, 2026-12-25).**
+I had taken the 512-row cutoff for a boundary someone had measured; it was only the
+Hirschberg base case's, inherited.  Under it every affine float pair ran the Pointers fill, and
+from a few hundred residues Grid is the faster way to the same bytes.  `Aligner::grid_ok_` now
+admits an affine float32 / double pair of at least `grid_float_min_rows` rows AND columns
+(simd_levels.hpp: double 150, float32 200, on SSE and AVX2; 0 = the cutoff alone on AVX-512
+and AArch64, unmeasured there) while `hb_cutoff` is the default; a chosen cutoff decides alone.
+Gate `grid_float_min_rows` (0 / None: off; it moves the plan epoch).  Bit-identical: Grid is
+Pointers' walk (`test_grid_float_floor.py`: floor default / 0 / 1 / 300, every level, mode
+and fill, path and hard; `test_grid.cpp` "floating auto takes Grid below hb_cutoff").
+- nighthaven AVX2, own fills of +-10 % L x L pairs, ns per cell Pointers / Grid, 1 thread
+  (path; hard and Local / Glocal within 0.03): double DNA L100 1.29 / 1.34, L150 1.22 / 1.06,
+  L200 1.15 / 0.93, L300 1.12 / 0.79, L400 1.08 / 0.69, L500 0.90 / 0.62; protein L150 1.33 /
+  1.18, L300 1.23 / 0.89, L500 1.02 / 0.72; float32 DNA L100 1.00 / 1.09, L150 0.87 / 0.87,
+  L200 0.79 / 0.76, L250 0.75 / 0.69, L400 0.70 / 0.58, L500 0.61 / 0.50; protein L200 0.90 /
+  0.87, L300 0.85 / 0.86, L400 0.81 / 0.75, L500 0.75 / 0.67.
+- End to end, the new default / main `2b257f8` (two builds alternated, sums equal, 1 | 6
+  threads): double L200 1.00 | 0.87-0.97, L250 1.00 | 0.76-0.85, L300 1.00 | 0.71-0.79, L400
+  0.69-0.91 | 0.65-0.70, L500 0.67-0.71 | 0.64-0.66; float32 L250 1.00 | 0.91-1.02, L400
+  0.90-0.95 | 0.88-0.92, L500 0.81-0.89 | 0.84-0.88; L60-L150 and L700 1.00 (a first 6-thread
+  reading of 1.08-1.13 on short DNA was drift between rounds: three more alternations tied).
+  At one thread the shared fill still held most pairs under L400, hence the next item.
+- **The one-thread shared-fill budget for double, 8 MiB where the own fill is Grid**
+  (`inter_pair_fits(..., grid_own)`, `BatchEngine::grid_own_`, `kGridOwnGroupKb1`; untracked,
+  hard / path, opens >= 0).  Exact L x L affine paths, 1 thread, shared / own ns per cell: DNA
+  Global L260 0.78 / 0.81, L290 0.80 / 0.79, L320 0.81 / 0.74, L350 0.81 / 0.72; DNA Local L290
+  0.76 / 0.83, L320 0.77 / 0.77; protein Global L230 0.97 / 0.96, L260 0.99 / 0.91, L350 1.01 /
+  0.80; protein Local L260 0.97 / 0.98, L320 0.99 / 0.90.  float32 keeps its budget (shared
+  0.36-0.58, own 0.58-0.87 through L350).  At 6 threads the existing budget already sits on
+  the crossover (shared / own: L180 0.60 / 1.05 float32 DNA, L190 0.88 / 1.00, L200 1.05 /
+  0.85; double L180 1.08 / 1.17, L190 1.63 / 1.08): unchanged.
+- **Linear gaps too** (same branch; `grid_float_min_rows<T>(level, linear, local)`): double
+  Global / Glocal from 200 rows and columns, double Local from 150, float32 Local from 250;
+  float32 Global keeps the cutoff (a tie) and the integer types too (their own fills run in
+  int16 lanes and win).  Own fills, 1 thread, ns per cell, `auto` before (the H table) /
+  Grid: double Global DNA L200 0.54 / 0.51, L300 0.52 / 0.43, L500 0.47 / 0.36; double Local
+  L150 0.88 / 0.69, L300 0.81 / 0.49, L500 0.69 / 0.42 (protein 0.94 / 0.77, 0.86 / 0.54,
+  0.71 / 0.44); float32 Local L250 0.49 / 0.42, L500 0.39 / 0.30; float32 Global L300 0.30 /
+  0.32, L500 0.26 / 0.24; int32 Global L300 0.16 / 0.21.  6 threads the same order (double
+  Local L300 1.00 / 0.58).  The shared linear fill and its cell caps are untouched: for DNA
+  it still beats both where it applies (float32 0.21), and for double past L250 at 6
+  threads it no longer does (0.64 against Grid's 0.52) -- not retuned here (TODO.md).
+- Tried on the way and shelved, branch `perf/inter-codes` (`ff49c1d`, unmerged): the inter-pair
+  affine fill writing direction bytes over rolling rows instead of three interleaved score
+  tables.  The table fill is store-bound (nighthaven, perf: `exe_activity.bound_on_stores`
+  22-36 % of cycles at L60-L100, 35-48 % at L130-L300; 99.5 % of them in `inter_fill_affine`),
+  and the bytes removed that -- bit-identical, 57 tests -- yet ran SLOWER in cache: ns per cell
+  tables / codes, 1 thread, DNA float32 Global L60 0.39 / 0.58, L100 0.37 / 0.53, L300 0.42 /
+  0.49; Local 0.42 / 0.69; double 0.64 / 1.01; int16 0.20 / 0.28; protein float32 0.58 / 0.74.
+  The codes cost more than the stores they save: per vector step two extra max / compare
+  pairs a state, three byte blends against constants gcc kept on the stack, and a two-shuffle
+  narrowing.  It ties only where the tables leave L2 (6 threads L200: 1.04 / 0.99).  The
+  walk over score tables, by equality, is what makes the shared fill cheap; leave it.
+
 ### Linear gaps: Pointers and Hirschberg (2026-10-05)
 
 - **`traceback="pointers"` for linear** (`viterbi_linear_ptr`): one direction byte per
@@ -3297,9 +3351,10 @@ threads (spot 1 / 8), scores checked equal across arms.
 5. **The fleet harness times the ramp.**  Every arm of ~4 ms passes ran its first 3-6
    calls 1.3-1.6x slower than the rest on nighthaven (DNA L1000 int32 Local linear: 4.6 ms
    x 6, then 2.95; float32 8.4, 8.0, 7.3, then 5.9; narrowing off 5.2, 5.0, 4.0, then
-   3.9), and fleetbench takes one warm-up and the best of 3-5: its number for that cell,
-   7000 Mcell/s, is the ramp's, the steady state 10700.  Not chased (the CPU's frequency
-   ramp is the suspect); a time-based warm-up in `arm.py` and the C drivers would remove it.
+   3.9), and fleetbench took one warm-up and the best of 3-5: its number for that cell,
+   7000 Mcell/s, was the ramp's, the steady state 10700.  **Run down 2026-12-25: it was
+   never the frequency ramp.  See "Two timing hazards" below; the harness now warms up for
+   0.6 s and sets `OPENBLAS_NUM_THREADS=1`.**
 
 **Verified.**  Suites: pytest 6982 passed, ctest 17 / 17 (cudak, sse2 / sse4).  The DNA
 score sweep with the compiled table as the default arm (nighthaven, default / better arm,
@@ -3314,6 +3369,45 @@ nighthaven's five are DNA L1000 linear score cells whose passes last 2-3 ms and 
 of two states, 2.08 or 2.7 ms, that swap between builds (0.8.0: Global slow, Local fast;
 this branch's first build both fast, its last Global fast, Local slow): placement ("Code
 placement" below: this branch edits the engine units), not a gate.
+
+### Two timing hazards on short cells (found 2026-12-25, nighthaven)
+
+For two months the short cells of every benchmark on nighthaven came in two states, and I
+had written the second state down as "bimodal", "the ramp", "placement" or "noise", as the
+day suggested.  It was none of those.  There are two causes, both outside nwgrad, and both
+end within about half a second of the process starting: so they are invisible to a long
+benchmark and decide a short one.
+
+1. **numpy's OpenBLAS workers spin after import.**  `import numpy` (which `import nwgrad`
+   does) leaves the OpenBLAS pool busy-waiting for roughly half a second (0.52 CPU-s in the
+   first 0.25 s, scipy-openblas 0.3.34), on the sibling hyperthreads among others.  A
+   one-thread batch pass of ~1 ms timed inside that window ran 1.6 ms for 0.92 (DNA L100
+   Global linear score int16); pinned to one CPU, after a 2 s sleep, or with
+   `OPENBLAS_NUM_THREADS=1`, 0.92.  Nothing nwgrad does wakes the pool again.  The
+   competitors' C drivers import no numpy, so only the Python-driven arms paid it: every
+   earlier fleet number for an nwgrad cell with passes under ~0.2 s may be understated.
+2. **Stores are slow while the rest of the package sleeps.**  With BLAS silenced, the cells
+   that WRITE TABLES (inter-pair path and hard fills from about L60) were still bimodal per
+   launch, 1.16-1.31x, for the first 0-0.4 s, one-way (slow, then fast for good).  Refuted
+   one by one: ASLR (`setarch -R`), frequency, the hyperthread sibling (idle), the AVX
+   licence (sse4 shows it too), load stalls (`cycle_activity.stalls_l2/l3_miss` equal).
+   What differs is `exe_activity.bound_on_stores`: 54 % of cycles in the slow state against
+   34 %; an RFO miss out of L2 costs ~237 cycles there against ~91.  A busy loop on any
+   other core (`taskset -c 10 sh -c 'while :; do :; done'`) removes the slow state, 12
+   launches of 12.  Score-only cells keep rows, not tables, and never show it.
+
+**What to do.**  Benchmark arms: `OPENBLAS_NUM_THREADS=1` (not `OMP_NUM_THREADS`, which
+would throttle other tools' threads) and at least 0.6 s of warm-up passes before the timed
+ones; `tools/fleetbench/arm.py` and `drivers/drv_common.hpp` do both since 2026-12-25
+(`--warmup-min`, every tool alike).  For a one-thread A/B of a table-writing cell, keep a
+spinner on a distant core for the whole run, or the first arm of each process reads slow.
+If a cell still looks two-valued, read `perf stat -e cpu_core/exe_activity.bound_on_stores/u`
+before writing "placement".
+
+**How store-bound the shared fill is** (same host, spinner on, 1 thread, float32 affine
+path, perf): `bound_on_stores` 2-5 % of cycles at 22 x 50, 11-17 % at L40, 22-36 % at
+L60-L100, 35-48 % at L130-L300; `inter_fill_affine<float>` holds 78 % of the cycles, 99.5 %
+of the store-bound ones and 86 % of the RFO misses.
 
 ### Global DNA float score-only and the adaptive band (branch `perf/float-score-gate`, 2026-12-24)
 

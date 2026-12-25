@@ -37,3 +37,13 @@ python tools/fleetbench/report.py --results ~/nwbench/results --out report.md
 
 `coordinator.py` holds the fleet layout of the published run in `HOSTS`; edit it for
 another fleet.
+
+## Warm-up
+
+Every arm (Python and the C++ drivers alike) repeats its warm-up pass until `--warmup-min`
+seconds (0.6) have gone by, then times `--reps` passes. One pass was not enough on short
+cells: for the first few tenths of a second of a process, numpy's OpenBLAS workers spin on
+the sibling hyperthreads (hence `OPENBLAS_NUM_THREADS=1` in `arm.py`), and on an otherwise
+idle package stores that miss L2 cost over twice as much. Both end by themselves; a
+few-millisecond pass timed before that read 1.2-1.7x slow. See AGENTS.md, "Two timing
+hazards on short cells".
