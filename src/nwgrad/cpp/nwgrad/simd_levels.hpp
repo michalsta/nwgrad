@@ -1227,6 +1227,15 @@ inline bool narrow_scores_on() noexcept {
 // Global L300 0.30 / 0.32, L400 0.28 / 0.27, L500 0.26 / 0.24 (a tie: no floor); int32 loses
 // at every length (0.16 / 0.21 at L300: its fill runs in int16 lanes).  6 threads agree.
 // So linear: double Global / Glocal 200, Local 150; float32 Local 250, Global none.
+// AVX-512 measured 2026-12-25 (solace, the same experiment, 1 and 8 threads alike; Grid at a
+// floor of 64 / Pointers, own fills): NO floor there.  Affine float32 1.34-1.55 at L100-L150,
+// 1.19-1.27 at L300, 1.05-1.08 at L500 (Local 0.99-1.01 throughout: it already runs Grid's
+// one pass); affine double 1.15-1.34 at L100-L150, 1.05-1.21 at L250-L300, 0.97-1.11 at L400,
+// 0.92-1.02 at L500.  Linear float32 1.03-1.49 everywhere; int32 1.2-2.3; linear double is the
+// one that crosses below the cutoff: L300 0.91-1.02, L400 0.84-0.92, L500 0.76-0.88 -- a
+// 10-20 % gain on L400-L512 own fills, not taken: with one thread the shared fill still
+// beats that Grid there (0.65-0.74 of Pointers), and the kGridOwnGroupKb1 rule below would
+// send those pairs away from it (TODO.md).
 inline std::atomic<int64_t>& grid_float_gate() noexcept {
     static std::atomic<int64_t> v{kGateUnset};
     return v;
@@ -1486,8 +1495,8 @@ inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20
 // int32 batch's groups are its own -- with int16 capped alone the sweep did not move.
 inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33000,     3072,      18432,   30000000,   40000000, kGateNoCap,     520000,      31000,     520000,     520000 },
                                                  {     160000,    14700,      33000,     3072,      18432,   16000000,   31000000, kGateNoCap,     160000,      23000,     160000,     160000 },
-                                                 {       1700,     1700,       4000,     1024,       1024,    4000000,    4000000, kGateNoCap,       1700,       1700,       1700,       1700 },   // int16 (small_*: 2026-12-17, above)
-                                                 {       2600,     3800,       4000,     1024,       1024,    4000000,    4000000, kGateNoCap,       2600,       3800,       2600,       2600 },   // int32 (small_*: as int16's)
+                                                 {       1700,     1700,       4000,     1536,       1536,    4000000,    4000000, kGateNoCap,       1700,       1700,       1700,       1700 },   // int16 (small_*: 2026-12-17, above; group_kb: 2026-12-25, "AVX-512 routing" below)
+                                                 {       2600,     3800,       4000,     2048,       2048,    4000000,    4000000, kGateNoCap,       2600,       3800,       2600,       2600 },   // int32 (small_*: as int16's; group_kb: 2026-12-25, an int64 batch's groups, kInt64NarrowGroupKb512)
                                                  {       1700,     3800,       6600,     1500,       2048,       4700,    2500000, kGateNoCap,       1700,       3800,       1700,       1700 },   // int64 (small_glob: 2026-12-17, below)
                                                  3072, 8192, 20000,
                                                  { 7000, 10000, 1000, 7000 }, { 5000, 5000, 0, 0 }, 16384, 40000000 };
@@ -1726,6 +1735,36 @@ inline constexpr size_t kInterSmtBudget16 = 9;
 // (shared / own 6 threads L100 0.89-1.09, L120 1.00-1.20).  Other levels: unmeasured, off.
 inline constexpr uint32_t kSmallI16GroupKb = 2560;
 inline constexpr uint32_t kSmallI16GroupKbSse4 = 1280;
+// AVX-512 routing (solace, Tiger Lake 8c / 16t, 2026-12-25; hard, +-10 % batches, shared with no
+// budget / own fill; the table's integer budgets, 1 MiB at every thread count, predate the
+// narrowed own fills and the 32-lane int16 groups).  AFFINE, int16 lanes (an int32 batch's
+// groups too), 192 bytes a cell:
+//   DNA      8 threads   L80 0.37-0.48  L100 0.46-0.62  L120 0.63-0.85  L140 1.48-2.05
+//            16 threads  L60 0.39-0.55  L80 0.55-0.75   L100 1.79-2.29
+//            1 thread    Global L140 0.71-0.78  L200 0.97-1.05  L250 1.12-1.16
+//                        Local  L250 0.82-0.86  L300 0.98-1.01  L400 1.46-1.49
+//   protein  8 threads   L60 0.67-0.82  L80 0.76-0.95   L100 0.88-1.11  L120 1.12-1.42
+//            16 threads  L60 0.74-0.93  L80 0.94-1.24
+//            1 thread    L80 0.73-0.95  L100 0.85-1.14  L140 1.05-1.46
+// where the default (1 MiB: L72; 9/16 of it with two threads a core: L54) read, against the
+// better route: DNA 8 threads L80 1.93-2.48, L100 1.59-2.17, L120 1.18-1.62; 16 threads L60
+// 1.76-2.41, L80 1.43-1.84; protein L80 1.06-1.31 (1 and 8 threads), L60 1.11-1.37 (16).
+// So: the table's int16 budget 1536 KiB (L88; two a core 864, L66); over small alphabets
+// kSmallI16GroupKb512 (3072 KiB, L126) with one thread a core, kSmallI16GroupKb512Smt (1536,
+// L88) with two, and with one thread a Global / Glocal group stops at kSmallI16GroupKb512G1
+// (5632 KiB, L170) where the 16 MiB floor let it run to L290 (1.05-1.17 at L200-L300).
+inline constexpr uint32_t kSmallI16GroupKb512 = 3072, kSmallI16GroupKb512Smt = 1536, kSmallI16GroupKb512G1 = 5632;
+// The floating types with ONE thread (same host and day; 192 bytes a cell at either type: 16
+// float32 or 8 double lanes), shared / own:
+//   float32 DNA      L250 0.43-0.54  L300 0.51-0.61  L400 0.83-0.85  L500 1.08-1.47  L700 1.30-2.45
+//   float32 protein  L300 0.48-0.51  L400 0.63-0.67  L500 0.80-0.84  L700 0.82-0.92
+//   double  DNA      L250 0.59-0.69  L300 0.67-0.74  L400 0.98-1.06  L500 1.31-1.80
+//   double  protein  L250 0.63-0.73  L300 0.67-0.78  L400 0.88-0.95  L500 1.17-1.18
+// The 16 MiB budget (L295) sent L400 to the own fills: default / better route float32 protein
+// 1.51-1.57, DNA 1.18-1.20, double protein 1.06-1.13 (and 1.06-1.23 at L300, a batch the
+// budget cut in two).  float32: 32 MiB over small alphabets (L413), 64 MiB otherwise (L584;
+// nothing past L700 measured); double 24 MiB (L357).  Affine, hard and path fills only.
+inline constexpr uint32_t kF32GroupKb512One = 65536, kF32SmallGroupKb512One = 32768, kF64GroupKb512One = 24576;
 // An int64 batch's narrow groups run at int32 lanes, but an int64 pair's OWN fill narrows
 // twice (Aligner::narrow_viterbi_, chained) and runs at int16 lanes wherever int16 holds the
 // pair: there the group loses early.  nighthaven AVX2, 2026-12-25, hard affine, narrow group
@@ -1748,20 +1787,44 @@ inline constexpr uint32_t kSmallI16GroupKbSse4 = 1280;
 // L80 1.15, L160 1.54; one thread DNA L140 1.35, L300 1.71; protein L100 1.25, L300 1.81.
 // The default ran the group at every one of those lengths.  kInt64NarrowGroupKbSse = 400
 // KiB (L91 at 4 lanes).  AVX-512 and NEON: unmeasured, no cap.
-inline constexpr uint32_t kInt64NarrowGroupKb = 800, kInt64NarrowGroupKbSse = 400;
+// AVX-512 (solace, 2026-12-25; 16 int32 lanes against 32 int16): group / own, DNA Global 8
+// threads L100 0.89, L120 1.41, L160 4.81; Local L120 0.86, L140 2.04; 16 threads L80
+// 0.79-0.89, L100 2.33-2.87; 1 thread Global L100 0.93, L140 1.18, L200 1.70, L250 2.00;
+// Local L140 0.98, L200 1.27, L300 1.73; protein L80 0.74-0.87, L100 0.90-1.10, L140
+// 1.20-1.51.  The default grouped to L300 with one thread (1.26-2.01 off the better route at
+// L200-L250) and left at L72 with eight (1.10-1.75 off at L80-L100).  kInt64NarrowGroupKb512 =
+// 2048 KiB (L102; 9/16 of it with two threads a core, L76), and the int32 row's budget (what
+// those groups are admitted under) is raised from 1 MiB to the same.
+inline constexpr uint32_t kInt64NarrowGroupKb = 800, kInt64NarrowGroupKbSse = 400, kInt64NarrowGroupKb512 = 2048;
+// NEON (spot, M1 under macOS, 2026-12-25; 4 int32 lanes against 8 int16): group / own, 1 thread,
+// DNA L80 0.86-0.92, L100 0.94-0.99, L140 1.08-1.09, L250 1.19-1.20, L400 1.33-1.34; protein
+// L80 0.92-1.05, L100 1.00-1.13, L200 1.19-1.27, L400 1.41-1.45; 4 threads the same (L100
+// 0.98-1.19, L250 1.22-1.43, L300 1.47-1.89), the default grouping at all of them.  As SSE's 4
+// lanes: 400 KiB (L90).
+inline constexpr uint32_t kInt64NarrowGroupKbNeon = 400;
 inline uint32_t int64_narrow_group_kb(int level) noexcept {
 #if !(defined(__aarch64__) || defined(_M_ARM64))
+    if (level == static_cast<int>(SimdLevel::Avx512)) return kInt64NarrowGroupKb512;
     if (level == static_cast<int>(SimdLevel::Avx2)) return kInt64NarrowGroupKb;
     if (level == static_cast<int>(SimdLevel::Sse4) || level == static_cast<int>(SimdLevel::Baseline))
         return kInt64NarrowGroupKbSse;
+    return 0;
 #else
     (void)level;
+    return kInt64NarrowGroupKbNeon;
 #endif
-    return 0;
 }
 inline bool level_is_sse4(int level) noexcept {   // SimdLevel has no SSE levels on AArch64
 #if !(defined(__aarch64__) || defined(_M_ARM64))
     return level == static_cast<int>(SimdLevel::Sse4);
+#else
+    (void)level;
+    return false;
+#endif
+}
+inline bool level_is_avx512(int level) noexcept {   // no such name on AArch64
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    return level == static_cast<int>(SimdLevel::Avx512);
 #else
     (void)level;
     return false;
@@ -1801,6 +1864,43 @@ template <class T> constexpr bool small_i16_group_level(int level) noexcept {
 // L200 1.04-1.05, L250 2.5-3.7): the same wall.
 // own_grid: the pair's own fill is Grid (the caller says so); the two caps that exist only
 // because of it apply only then.
+// AVX-512 (solace, 2026-12-25; every type 64 bytes a cell: 32 int16, 16 float32, 8 double
+// lanes), shared / own, DNA:
+//   8 threads   int16 | int32  L160 0.37-0.47  L200 0.45-0.58  L250 1.07-1.53
+//               float32 | double L200 0.51-0.62, L250 0.99-1.30 (their byte budget, L220, is right)
+//   16 threads  int16 | int32  L160 0.73-1.11;  floats L160 0.70-1.05
+//   1 thread    int16 | int32  L400 0.44-0.72  L500 0.46-0.77  L700 0.56-0.86
+//               float32 L500 0.61-0.62, L700 0.78-0.92;  double L500 0.70-0.73, L700 1.07-1.23
+// The integers took the byte budget of 1 MiB (L127; 16 MiB with one thread, L511): default /
+// better route 1.72-2.69 at L160-L200 with 8 threads, 1.10-1.79 at L500-L700 with one.
+// Only int16 lanes and (one thread) float32 get a cap here; 0 leaves the byte budget.
+template <class T>
+constexpr size_t linear_small_cells_512(bool single, bool shared_core) noexcept {
+    const bool i16 = std::is_same_v<T, std::int16_t>;
+    if (single) return (i16 || std::is_same_v<T, float>) ? 520000 : 0;     // L720: nothing longer measured
+    if (!i16) return 0;
+    return shared_core ? 25000 : 49000;                                    // L157 / L220
+}
+// NEON (spot, M1 under macOS, 2026-12-25), shared / own, DNA, 1 thread | 4 threads:
+//   float32 Local   L160 1.03 | 1.01  L300 1.07 | 1.08  L500 1.18 | 1.23  L700 1.75 | 1.78
+//   double  Local   L160 1.08 | 1.08  L300 1.15 | 1.15  L500 1.24 | 1.31  L700 2.18 | 2.22
+//   float32 Global  L160 0.84 | 0.83  L400 0.95 | 0.98  L500 1.01 | 1.03  L700 1.18 | 1.21
+//   int16 | int32   win at every length to L700 (0.48-0.81); double Global never shares (2 lanes).
+// The default shared all of the float rows.  Local floats: 25000 cells (L157; nothing shorter
+// was measured, so the shared fill keeps what it had below); float32 Global 200000 (L446).
+template <class T>
+constexpr size_t linear_small_cells_neon(bool global_mode) noexcept {
+    if (std::is_same_v<T, float>) return global_mode ? 200000 : 25000;
+    if (std::is_same_v<T, double>) return global_mode ? 0 : 25000;
+    return 0;
+}
+inline bool level_is_neon_build() noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return true;
+#else
+    return false;
+#endif
+}
 template <class T>
 constexpr size_t linear_small_cells(bool global_mode, bool single, bool shared_core, bool own_grid) noexcept {
     const bool f64 = std::is_same_v<T, double>, f32 = std::is_same_v<T, float>;
@@ -1868,9 +1968,11 @@ inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W,
                             bool shared_core = false, bool grid_own = false,
                             bool global_mode = false) noexcept {
     const size_t cells = (la + 1) * (lb + 1);
-    if (!affine && !soft && small_alpha && linear_small_caps_level(level) &&
-        gate_override(Gate::InterGroupBytes) < 0) {
-        const size_t c = linear_small_cells<T>(global_mode, single, shared_core && !single, grid_own);
+    if (!affine && !soft && small_alpha && gate_override(Gate::InterGroupBytes) < 0) {
+        size_t c = 0;
+        if (linear_small_caps_level(level)) c = linear_small_cells<T>(global_mode, single, shared_core && !single, grid_own);
+        else if (level_is_avx512(level)) c = linear_small_cells_512<T>(single, shared_core && !single);
+        else if (level_is_neon_build()) c = linear_small_cells_neon<T>(global_mode);
         if (c) return cells <= c;
     }
     const GateLevelCaps& lc = gate_caps(level);
@@ -1890,6 +1992,15 @@ inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W,
     if (small_alpha && affine && !single && std::is_same_v<T, std::int16_t> && level_is_sse4(level))
         kb = std::max<size_t>(kb, kSmallI16GroupKbSse4);
     if (shared_core && !single) kb = kb * kInterSmtBudget16 / 16;
+    if (small_alpha && affine && std::is_same_v<T, std::int16_t> && level_is_avx512(level)) {
+        // kb is already scaled for two threads a core; the Smt value is given outright.
+        if (!single) kb = std::max<size_t>(kb, shared_core ? kSmallI16GroupKb512Smt : kSmallI16GroupKb512);
+        else if (global_mode) kb = kSmallI16GroupKb512G1;
+    }
+    if (single && affine && !soft && level_is_avx512(level)) {
+        if (std::is_same_v<T, float>) kb = std::max<size_t>(kb, small_alpha ? kF32SmallGroupKb512One : kF32GroupKb512One);
+        else if (std::is_same_v<T, double>) kb = std::max<size_t>(kb, kF64GroupKb512One);
+    }
     // A double pair whose own fill is Grid (grid_float_min_rows; the caller says so), one
     // thread: the own fill crosses the shared one earlier than against Pointers.  nighthaven
     // AVX2, 2026-12-25, exact L x L affine paths, shared / own ns per cell: DNA Global L260

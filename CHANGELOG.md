@@ -211,13 +211,16 @@ M1 (NEON). All builds use release-wheel compiler flags.
   which int16 `auto` uses for short pairs, no longer moves stale tables before each pair**
   (results unchanged): about 9 % on such batches, and 1.5-1.7x where a batch also had a
   few shared groups.
-
+- **AVX-512: batches of short and medium pairs are routed by measured budgets** (results
+  unchanged). The shared fill's integer budgets there predated the narrowed own fills:
+  int16 / int32 DNA batches of 80-120 residues ran 1.2-2.5x slower than they could with
+  several threads, linear ones of 160-200 residues 1.7-2.7x, int64 batches of 200-300
+  residues 1.3-2.0x with one thread, float32 batches of 400 residues 1.2-1.6x with one
+  thread. On Apple Silicon int64 batches past ~100 residues (1.1-1.9x) and linear-gap float
+  Local batches (1.1-2.2x) leave a shared fill that lost there.
 - **Older x86 CPUs (the SSE levels), one thread, float32 / double pairs of about 280-500
   residues** no longer share a fill whose tables overflow the cache: the limit now follows
   the machine's L2 + L3 sizes. On an AMD Piledriver, 1.2-2.5x faster there. Same results.
-
-### Platforms and packaging
-
 - **Integer batches on AVX2 pick the shared or the own fill where each wins** (results
   unchanged; int64 on the SSE levels too: up to 1.9x at 100-250 residues on an Intel core,
   more on older AMD ones). DNA-sized alphabets in int16 / int32 lanes share their fill up to ~160
@@ -229,6 +232,9 @@ M1 (NEON). All builds use release-wheel compiler flags.
   (integers 1.2-1.8x at 200-300 residues, up to 2.4x with more threads than cores), and
   double leaves the shared fill where its own Grid fill wins (local: 1.2-1.6x from 200
   residues).
+
+### Platforms and packaging
+
 - **Python:** `requires-python >= 3.10`. Wheels for CPython 3.10–3.15 and the
   free-threaded 3.14t / 3.15t builds (Linux and macOS).
 - **Wheels:** Linux x86_64 and aarch64 (manylinux_2_28 and musllinux_1_2), macOS arm64

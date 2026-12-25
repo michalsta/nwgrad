@@ -575,3 +575,23 @@ Open before it can go in:
   threads (default / best 1.28-1.37: an int32-specific cap of ~105000 cells for its int16-lane
   groups would take it), and the integers past L700 with one thread (the shared fill still
   wins 0.45-0.67 at L700; sweep further before moving the 16 MiB floor).
+
+
+## NEON shared-fill budgets with several threads (seen on spot 2026-12-25, half an hour)
+
+`perf/avx512-routing` fixed what one sweep could place (int64 narrow groups, linear floats).
+Left, from the 4-thread sweep (AGENTS "AVX-512 and NEON shared-fill budgets"): affine double
+leaves the shared fill at L300 where it still wins (0.69-0.75; default 1.34-1.44 off), DNA
+Local int16 / int32 likewise (1.18-1.30 off), and linear int16 / int32 go own at L500 with 4
+threads (1.33-1.93 off). Needs L260-L400 in finer steps at 4 and 8 threads, and an 8-thread
+run (4P + 4E cores): one `smt5.py` / `smt7.py` pass each, ~10 minutes of spot.
+
+## AVX-512: a Grid floor for linear double only (measured 2026-12-25, not taken)
+
+solace, own fills, Grid / Pointers: linear double L400 0.84-0.92, L500 0.76-0.88 (1 and 8
+threads); every other type and gap model loses or ties below `hb_cutoff` (simd_levels.hpp,
+at `grid_float_min_rows`). Taking it needs the one-thread `grid_own` budget rule
+(`kGridOwnGroupKb1`) kept off linear pairs at AVX-512: the shared linear fill wins there
+through L500 (0.65-0.74). Worth 10-20 % on double linear batches of 400-512 residues with
+several threads.
+
