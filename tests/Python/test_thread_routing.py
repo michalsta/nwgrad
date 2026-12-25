@@ -13,7 +13,9 @@ from nwgrad import _tuning
 from nwgrad.matrices import BLOSUM62
 
 LEVELS = [lv for lv in nwgrad.available_isa_levels() if lv != "scalar_fallback"]
-CLS = {"int16": nwgrad.SeqPairBatchInt16, "int32": nwgrad.SeqPairBatchInt32, "int64": nwgrad.SeqPairBatchInt64}
+CLS = {"int16": nwgrad.SeqPairBatchInt16, "int32": nwgrad.SeqPairBatchInt32, "int64": nwgrad.SeqPairBatchInt64,
+       "float32": nwgrad.SeqPairBatch, "double": nwgrad.SeqPairBatchDouble}
+INT = ["int16", "int32", "int64"]
 needs_avx2 = pytest.mark.skipif("avx2" not in LEVELS, reason="the budgets are AVX2's")
 
 
@@ -36,15 +38,17 @@ def _pairs(rng, kind, n, lo, hi):
     return A, B
 
 
-def _params(kind):
+def _params(kind, gap="affine"):
+    lin = gap == "linear"
     if kind == "protein":
-        return nwgrad.AlignParams(BLOSUM62, 11.0, 1.0, 11.0, 1.0)
+        return nwgrad.AlignParams(BLOSUM62, 0.0 if lin else 11.0, 4.0 if lin else 1.0, 0.0 if lin else 11.0, 4.0 if lin else 1.0)
     m = np.where(np.eye(4, dtype=bool), 2.0, -4.0)      # many ties
-    return nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet="ACGT"), 4.0, 2.0, 4.0, 2.0)
+    return nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet="ACGT"), 0.0 if lin else 4.0, 3.0 if lin else 2.0,
+                              0.0 if lin else 4.0, 3.0 if lin else 2.0)
 
 
-def _run(dtype, A, B, P, mode, threads, kernel="auto", gm="hard"):
-    b = CLS[dtype](A, B, P, n_threads=threads, gap_model="affine", mode=mode, grad_mode=gm, kernel=kernel)
+def _run(dtype, A, B, P, mode, threads, kernel="auto", gm="hard", gap="affine"):
+    b = CLS[dtype](A, B, P, n_threads=threads, gap_model=gap, mode=mode, grad_mode=gm, kernel=kernel)
     b.score_and_grad(keep_paths=True)
     out = {"scores": np.asarray(b.scores()).tobytes(),
            "aligned": [b[i].aligned() for i in range(len(A))],
@@ -57,25 +61,28 @@ def _run(dtype, A, B, P, mode, threads, kernel="auto", gm="hard"):
 @pytest.mark.parametrize("dtype", list(CLS))
 @pytest.mark.parametrize("mode", ["global", "local", "glocal"])
 @pytest.mark.parametrize("threads", [1, 2, 4])
-def test_every_route_gives_the_same_results(dtype, mode, threads):
+@pytest.mark.parametrize("gap", ["affine", "linear"])
+def test_every_route_gives_the_same_results(dtype, mode, threads, gap):
+    if gap == "affine" and dtype not in INT:
+        pytest.skip("the affine budgets of this file are the integer types'")
     rng = np.random.default_rng(11)
-    A, B = _pairs(rng, "dna", 40, 60, 230)
-    P = _params("dna")
+    A, B = _pairs(rng, "dna", 40, 60, 360 if gap == "linear" else 230)
+    P = _params("dna", gap)
     for lv in LEVELS:
         ref = None
         for ov in ({}, dict(inter_group_bytes=0), dict(inter_group_bytes=None)):
             with _tuning.override(**ov):
-                out, _ = _run(dtype, A, B, P, mode, threads, kernel=lv)
+                out, _ = _run(dtype, A, B, P, mode, threads, kernel=lv, gap=gap)
             if ref is None:
                 ref = out
             assert out == ref, (lv, ov)
 
 
-def _plan(dtype, kind, L, mode, threads, n=32, **ov):
+def _plan(dtype, kind, L, mode, threads, n=32, gap="affine", **ov):
     rng = np.random.default_rng(L)
     A, B = _pairs(rng, kind, n, L, L)
     with _tuning.override(**ov):
-        b = CLS[dtype](A, B, _params(kind), n_threads=threads, gap_model="affine", mode=mode,
+        b = CLS[dtype](A, B, _params(kind, gap), n_threads=threads, gap_model=gap, mode=mode,
                        grad_mode="hard", kernel="avx2")
         return list(b._inter_plan())[:2]
 
@@ -128,3 +135,30 @@ def test_int64_cap_needs_a_pair_int16_holds():
     kw = dict(n_threads=1, gap_model="affine", mode="local", grad_mode="hard", kernel="avx2")
     assert list(nwgrad.SeqPairBatchInt64(A, B, P, **kw)._inter_plan())[:2] == [32, 0]
     assert list(nwgrad.SeqPairBatchInt64(A, B, _params("dna"), **kw)._inter_plan())[0] == 0
+
+
+@needs_avx2
+@pytest.mark.skipif((os.cpu_count() or 1) < 4, reason="two threads must not share a core")
+@pytest.mark.parametrize("dtype", ["int16", "int32", "float32"])
+@pytest.mark.parametrize("mode", ["global", "local"])
+def test_linear_small_alphabet_cells_with_several_threads(dtype, mode):
+    # Linear gaps, alphabets <= 8: a cell cap in place of the byte budget (85000-90000 cells
+    # with one worker a core).  251 x 251 shares -- the byte budget stopped the integers at
+    # ~L200 -- and 341 x 341 does not.
+    assert _plan(dtype, "dna", 250, mode, 2, gap="linear") == [32, 0]
+    assert _plan(dtype, "dna", 340, mode, 2, gap="linear")[0] == 0
+
+
+@needs_avx2
+def test_linear_double_follows_its_grid_own_fill():
+    # double's own linear fill is Grid from 150-200 rows and beats the shared one early in
+    # Local (27000 cells: L164), late in Global (one thread: 176000 cells).  With the floor
+    # off the own fill is the table fill again and the old budget holds.
+    if not _tuning.defaults()["grid_float_min_rows"]:
+        pytest.skip("no Grid floor at this level")
+    assert _plan("double", "dna", 200, "local", 1, gap="linear")[0] == 0
+    assert _plan("double", "dna", 200, "global", 1, gap="linear") == [32, 0]
+    assert _plan("double", "dna", 200, "local", 1, gap="linear", grid_float_min_rows=0) == [32, 0]
+    if (os.cpu_count() or 1) >= 4:
+        assert _plan("double", "dna", 200, "local", 2, gap="linear")[0] == 0
+        assert _plan("double", "dna", 200, "global", 2, gap="linear") == [32, 0]

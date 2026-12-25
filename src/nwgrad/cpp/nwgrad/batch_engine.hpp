@@ -2674,12 +2674,14 @@ private:
     // Whether a pair's own fill is Grid below hb_cutoff (Aligner::grid_ok_'s floor for the
     // floating types, grid_float_min_rows): inter_pair_fits' one-thread budget asks.
     bool grid_own_(size_t la, size_t lb, const AlignParams& p, bool tracked, bool soft, int level) const noexcept {
-        if constexpr (GM == GapModel::Affine && std::is_floating_point_v<T>) {
-            const int f = grid_float_min_rows<T>(level);
+        if constexpr (std::is_floating_point_v<T>) {
+            const int f = grid_float_min_rows<T>(level, GM == GapModel::Linear, AM == AlignMode::Local);
             if (f <= 0 || tracked || soft || s_.hb_cutoff != BatchSettings{}.hb_cutoff ||
                 !(s_.traceback == TracebackMode::Default || s_.traceback == TracebackMode::Grid) ||
-                std::min(la, lb) < static_cast<size_t>(f) || !(p.gap_open_a >= 0 && p.gap_open_b >= 0))
+                std::min(la, lb) < static_cast<size_t>(f))
                 return false;
+            if constexpr (GM == GapModel::Affine)
+                if (!(p.gap_open_a >= 0 && p.gap_open_b >= 0)) return false;
             if constexpr (AM == AlignMode::Local) return p.gap_extend_a >= 0 && p.gap_extend_b >= 0;
             return true;
         } else {

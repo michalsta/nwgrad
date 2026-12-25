@@ -3445,7 +3445,7 @@ in both builds (19.3k / 20.4k Mcell/s), same route.  `tests/Python/test_band_sco
 (routing at AVX2, scores on every route and level, the key, streaming) fails 4 of 11 on
 main.
 
-### Shared-fill budgets by thread count: int16 over small alphabets, int64 (branch `perf/thread-routing`, 2026-12-25)
+### Shared-fill budgets by thread count: int16 over small alphabets, int64, linear gaps (branch `perf/thread-routing`, 2026-12-25)
 
 **Found** while asking whether `n_threads=0` should mean logical cores (it should not,
 yet: below).  Timing 12 threads against 6 on nighthaven showed cells that were SLOWER
@@ -3483,6 +3483,28 @@ table), AVX2 only (the other levels are unmeasured), and leave every result bit 
    explicit `inter_group_bytes` is taken as given).  Default / best before -> after: 6
    threads up to 1.90 -> 0.97-1.07 (protein Global L80 1.16: DNA still wins there, 0.84), 12
    threads up to 1.73 -> 1.00-1.14, one thread up to 2.29 -> 0.98-1.14.
+4. **Linear gaps over small alphabets borrowed the affine byte budgets, and were wrong in
+   both directions.**  On AVX2 every type's linear group is 32 bytes a cell (W lanes of
+   one table), so the wall is the same for all: the shared fill wins to ~L300 with one
+   worker a core (6 threads: int16 L250 0.55-0.73, L300 0.91-1.00, L400 2.4-3.0), to ~L200
+   with two a core (12 threads: L160 0.52-0.63, L250 2.4-3.1), and through L700 with one
+   thread for the integers (0.42-0.75).  The byte budget cut the integers at ~L200 with 6
+   threads (default / best 1.21-1.82 at L200-L300) and at L150 with 12, where an int32 pair
+   past it fell back to an int32-lane group that lost to BOTH pure routes (1.4-2.4 at
+   L160-L200).  And double, whose own linear fill is Grid from 150-200 rows since this
+   week, kept sharing: Local loses from ~L165 at every thread count (one thread L200 1.20,
+   L400 1.55, L700 1.75), Global from ~L420 alone.  Now `linear_small_cells<T>(global,
+   single, shared_core, own_grid)` gives a cell cap in place of the byte budget
+   (`inter_pair_fits`; an explicit `inter_group_bytes` is taken as given; soft pairs keep
+   their own caps): one worker a core 85000-90000 cells (double Global 80000), two a core
+   34000-46000, double Local 27000 where its own fill is Grid (`grid_own_`, now also for
+   linear gaps), and with one thread only the Grid-driven caps (double Local 27000, Global
+   176000; float32 Local 120000).  Default / best after: 6 threads 0.89-1.08, 12 threads
+   1.00-1.04 (int32 Local L200 1.17), one thread 0.95-1.02 below L700.
+   Left: int32 at L300 with 6 threads reads 1.28-1.37 (its groups are int16-lane and take
+   int16's cap, L291, but an int32 pair's own linear fill is slower than int16's, so its
+   crossover is ~L335); the integers at L700 with one thread 1.13-1.30 (the 16 MiB floor
+   ends at L723 and the shared fill still wins 0.45-0.67 there; nothing longer measured).
 - Protein int16 / int32 and every float cell: unchanged, within one length step of their
   crossovers (6 threads protein int16 Global L100-L120 shares at 1.09-1.20, Local 0.89-1.00:
   one budget for both modes; left).

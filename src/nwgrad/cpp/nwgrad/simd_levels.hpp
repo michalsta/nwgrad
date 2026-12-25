@@ -1682,12 +1682,70 @@ template <class T> constexpr bool small_i16_group_level(int level) noexcept {
     return false;
 #endif
 }
+// LINEAR gaps over alphabets of up to 8 letters, AVX2: cells (M+1)(n+1) a pair up to which
+// the shared fill is taken, in place of the byte budget (0: the byte budget as before).
+// Every type's group is 32 bytes a cell there (W lanes of one table), and the wall is the
+// same for all: nighthaven, 2026-12-25, hard, 20 %-mutated DNA pairs of L +-10 %, shared with
+// no budget or cap / own fill, int16 | int32 (its groups are int16's) | float32 | double:
+//   6 threads   Global L250 0.55 | 0.44 | 0.67 | 0.86   L300 1.00 | 0.74 | 0.81 | 1.03
+//                      L400 2.97 | 1.64 | 2.24 | 2.73
+//               Local  L250 0.73 | 0.53 | 0.79 | 1.30   L300 0.91 | 0.70 | 0.98 | 1.44
+//                      L400 2.39 | 1.79 | 2.51 | 3.42
+//   12 threads  Global L160 0.52 | 0.44 | 0.54 | 0.58   L200 1.27 | 1.08 | 0.74 | 0.76
+//                      L250 3.12 | 2.48 | 2.95 | 3.99
+//               Local  L160 0.63 | 0.48 | 0.62 | 0.91   L200 0.84 | 0.69 | 0.77 | 1.07
+//                      L250 2.41 | 1.91 | 2.20 | 3.18
+//   1 thread    Global L400 0.52 | 0.40 | 0.73 | 0.98   L500 0.51 | 0.41 | 0.76 | 1.09
+//                      L700 0.42 | 0.46 | 0.94 | 1.19
+//               Local  L200 0.62 | 0.51 | 0.69 | 1.20   L300 0.72 | 0.55 | 0.92 | 1.42
+//                      L400 0.74 | 0.56 | 1.05 | 1.55   L700 0.66 | 0.58 | 1.30 | 1.75
+// (double Local: 6 threads L160 0.98, L200 1.17; one thread L160 0.98 -- its own fill is
+// Grid from 150 rows, grid_float_min_rows.)  The byte budgets, borrowed from the affine
+// fills, cut the integers at ~L200 with several threads (default / best 1.21-1.82 at
+// L200-L300 with 6 threads; with 12, 9/16 of it ended at L150 and an int32 pair past it
+// fell back to an int32-lane group: 1.4-2.4 at L160-L200) and let double share to L720 with
+// one thread (1.2-1.6 from L200, Local).  int64 (6 threads Local L250 0.92; 12 threads
+// L200 1.04-1.05, L250 2.5-3.7): the same wall.
+// own_grid: the pair's own fill is Grid (the caller says so); the two caps that exist only
+// because of it apply only then.
+template <class T>
+constexpr size_t linear_small_cells(bool global_mode, bool single, bool shared_core, bool own_grid) noexcept {
+    const bool f64 = std::is_same_v<T, double>, f32 = std::is_same_v<T, float>;
+    if (single) {
+        if (f64 && own_grid) return global_mode ? 176000 : 27000;      // L420 / L164
+        if (f32 && own_grid && !global_mode) return 120000;            // L346
+        return 0;
+    }
+    if (shared_core) {
+        if (f64) return (!global_mode && own_grid) ? 34000 : 46000;    // L184 / L214
+        if (f32) return 46000;
+        if (std::is_same_v<T, std::int64_t>) return 36000;             // L190
+        return global_mode ? 34000 : 44000;                            // L184 / L210
+    }
+    if (f64) return (!global_mode && own_grid) ? 27000 : 80000;        // L164 / L283
+    if (f32) return 90000;                                             // L300
+    if (std::is_same_v<T, std::int64_t>) return global_mode ? 85000 : 75000;
+    return 85000;                                                      // L291
+}
+inline bool linear_small_caps_level(int level) noexcept {
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    return level == static_cast<int>(SimdLevel::Avx2);
+#else
+    (void)level;
+    return false;
+#endif
+}
 template <class T>
 inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W, int Ws,
                             bool single, int level, bool small_alpha = false,
                             bool shared_core = false, bool grid_own = false,
                             bool global_mode = false) noexcept {
     const size_t cells = (la + 1) * (lb + 1);
+    if (!affine && !soft && small_alpha && linear_small_caps_level(level) &&
+        gate_override(Gate::InterGroupBytes) < 0) {
+        const size_t c = linear_small_cells<T>(global_mode, single, shared_core && !single, grid_own);
+        if (c) return cells <= c;
+    }
     const GateLevelCaps& lc = gate_caps(level);
     const GateTypeCaps& tc = lc.template of<T>();
     size_t kb = single ? std::max(tc.group_kb_1, small_alpha ? lc.group_small_kb_1 : 0u) : tc.group_kb;
