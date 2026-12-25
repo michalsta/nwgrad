@@ -196,6 +196,11 @@ M1 (NEON). All builds use release-wheel compiler flags.
   Linear gaps likewise for double (from 150-200 rows: 1.1-1.7x) and float32 Local (from
   250). Gate `grid_float_min_rows` (`nwgrad._tuning`); a non-default `hb_cutoff` is
   honoured as before.
+- **CPUs with a narrow L1 cache (AMD Bulldozer / Piledriver, some VMs): the `scores` fill,
+  which int16 `auto` uses for short pairs, no longer moves stale tables before each pair**
+  (results unchanged): about 9 % on such batches, and 1.5-1.7x where a batch also had a
+  few shared groups.
+
 - **Older x86 CPUs (the SSE levels), one thread, float32 / double pairs of about 280-500
   residues** no longer share a fill whose tables overflow the cache: the limit now follows
   the machine's L2 + L3 sizes. On an AMD Piledriver, 1.2-2.5x faster there. Same results.
