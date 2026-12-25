@@ -3338,9 +3338,10 @@ threads (spot 1 / 8), scores checked equal across arms.
 5. **The fleet harness times the ramp.**  Every arm of ~4 ms passes ran its first 3-6
    calls 1.3-1.6x slower than the rest on nighthaven (DNA L1000 int32 Local linear: 4.6 ms
    x 6, then 2.95; float32 8.4, 8.0, 7.3, then 5.9; narrowing off 5.2, 5.0, 4.0, then
-   3.9), and fleetbench takes one warm-up and the best of 3-5: its number for that cell,
-   7000 Mcell/s, is the ramp's, the steady state 10700.  Not chased (the CPU's frequency
-   ramp is the suspect); a time-based warm-up in `arm.py` and the C drivers would remove it.
+   3.9), and fleetbench took one warm-up and the best of 3-5: its number for that cell,
+   7000 Mcell/s, was the ramp's, the steady state 10700.  **Run down 2026-12-25: it was
+   never the frequency ramp.  See "Two timing hazards" below; the harness now warms up for
+   0.6 s and sets `OPENBLAS_NUM_THREADS=1`.**
 
 **Verified.**  Suites: pytest 6982 passed, ctest 17 / 17 (cudak, sse2 / sse4).  The DNA
 score sweep with the compiled table as the default arm (nighthaven, default / better arm,
@@ -3355,6 +3356,45 @@ nighthaven's five are DNA L1000 linear score cells whose passes last 2-3 ms and 
 of two states, 2.08 or 2.7 ms, that swap between builds (0.8.0: Global slow, Local fast;
 this branch's first build both fast, its last Global fast, Local slow): placement ("Code
 placement" below: this branch edits the engine units), not a gate.
+
+### Two timing hazards on short cells (found 2026-12-25, nighthaven)
+
+For two months the short cells of every benchmark on nighthaven came in two states, and I
+had written the second state down as "bimodal", "the ramp", "placement" or "noise", as the
+day suggested.  It was none of those.  There are two causes, both outside nwgrad, and both
+end within about half a second of the process starting: so they are invisible to a long
+benchmark and decide a short one.
+
+1. **numpy's OpenBLAS workers spin after import.**  `import numpy` (which `import nwgrad`
+   does) leaves the OpenBLAS pool busy-waiting for roughly half a second (0.52 CPU-s in the
+   first 0.25 s, scipy-openblas 0.3.34), on the sibling hyperthreads among others.  A
+   one-thread batch pass of ~1 ms timed inside that window ran 1.6 ms for 0.92 (DNA L100
+   Global linear score int16); pinned to one CPU, after a 2 s sleep, or with
+   `OPENBLAS_NUM_THREADS=1`, 0.92.  Nothing nwgrad does wakes the pool again.  The
+   competitors' C drivers import no numpy, so only the Python-driven arms paid it: every
+   earlier fleet number for an nwgrad cell with passes under ~0.2 s may be understated.
+2. **Stores are slow while the rest of the package sleeps.**  With BLAS silenced, the cells
+   that WRITE TABLES (inter-pair path and hard fills from about L60) were still bimodal per
+   launch, 1.16-1.31x, for the first 0-0.4 s, one-way (slow, then fast for good).  Refuted
+   one by one: ASLR (`setarch -R`), frequency, the hyperthread sibling (idle), the AVX
+   licence (sse4 shows it too), load stalls (`cycle_activity.stalls_l2/l3_miss` equal).
+   What differs is `exe_activity.bound_on_stores`: 54 % of cycles in the slow state against
+   34 %; an RFO miss out of L2 costs ~237 cycles there against ~91.  A busy loop on any
+   other core (`taskset -c 10 sh -c 'while :; do :; done'`) removes the slow state, 12
+   launches of 12.  Score-only cells keep rows, not tables, and never show it.
+
+**What to do.**  Benchmark arms: `OPENBLAS_NUM_THREADS=1` (not `OMP_NUM_THREADS`, which
+would throttle other tools' threads) and at least 0.6 s of warm-up passes before the timed
+ones; `tools/fleetbench/arm.py` and `drivers/drv_common.hpp` do both since 2026-12-25
+(`--warmup-min`, every tool alike).  For a one-thread A/B of a table-writing cell, keep a
+spinner on a distant core for the whole run, or the first arm of each process reads slow.
+If a cell still looks two-valued, read `perf stat -e cpu_core/exe_activity.bound_on_stores/u`
+before writing "placement".
+
+**How store-bound the shared fill is** (same host, spinner on, 1 thread, float32 affine
+path, perf): `bound_on_stores` 2-5 % of cycles at 22 x 50, 11-17 % at L40, 22-36 % at
+L60-L100, 35-48 % at L130-L300; `inter_fill_affine<float>` holds 78 % of the cycles, 99.5 %
+of the store-bound ones and 86 % of the RFO misses.
 
 ### Global DNA float score-only and the adaptive band (branch `perf/float-score-gate`, 2026-12-24)
 
