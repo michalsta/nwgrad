@@ -464,7 +464,8 @@ int band_run(BandReq& q, double& score) {
         std::atomic<unsigned char>* b = nullptr;
         ~Busy() { if (b) b->store(0, std::memory_order_relaxed); }
     } busy;
-    if (mode == 1) {
+    const bool pred = mode == 1 && !q.probe;
+    if (pred) {
         const unsigned char sk = pr.skip[key].load(std::memory_order_relaxed);
         if (sk > 0) { pr.skip[key].store(static_cast<unsigned char>(sk - 1), std::memory_order_relaxed); return 0; }
         if (pr.fails[key].load(std::memory_order_relaxed) > 0) {
@@ -487,7 +488,7 @@ int band_run(BandReq& q, double& score) {
     BandStats& st = band_stats();
     const bool counting = st.on.load(std::memory_order_relaxed);
     auto decline = [&]() {
-        if (mode == 1) {
+        if (pred) {
             unsigned char f = pr.fails[key].load(std::memory_order_relaxed);
             if (f < 8) ++f;
             pr.fails[key].store(f, std::memory_order_relaxed);
@@ -695,7 +696,7 @@ int band_run(BandReq& q, double& score) {
         st.proved.fetch_add(1, std::memory_order_relaxed);
         st.last_w.store(w_final, std::memory_order_relaxed);
     }
-    if (mode == 1) pr.fails[key].store(0, std::memory_order_relaxed);
+    if (pred) pr.fails[key].store(0, std::memory_order_relaxed);
     score = sfin;
     if (want_path) {
         // The walk of walk_affine / the linear code walk over the band's bytes.

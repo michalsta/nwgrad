@@ -165,6 +165,12 @@ M1 (NEON). All builds use release-wheel compiler flags.
   gradient 0.67–0.74 for miRNA and 0.84–0.85 for DNA L100. Score-only: 0.64 from
   table-lookup substitution scores in the inter-pair kernels. On AVX-512, int8 lanes
   bring miRNA score-only to 0.81 for int16 and 0.47 for int32 (1 thread).
+- **Long Global DNA score-only batches in float32 / double** now take the per-pair route
+  where the adaptive band serves it, instead of the inter-pair kernel that bypassed the
+  band. Related DNA L1000 pairs on AVX2: 0.25–0.56 of the time (1 and 6 threads); on SSE4
+  float32 L300–L1000: 0.28–0.87. The batch plan first tries the band on a few sample pairs,
+  so unrelated pairs, which the band declines, keep the inter-pair kernel. Scores are
+  unchanged.
 - **Linear-gap score-only** has a dedicated kernel: geometric mean 0.63 on AVX2, and
   0.33–0.45 from L3000. M1: 0.80.
 - **Integer score-only.** int32 is narrowed to int16 when the problem fits: short

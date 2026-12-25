@@ -279,6 +279,23 @@ the sweep only has square protein pairs and 22 x L DNA pairs, so a short-A shape
   0.77x of October). Which hardware the SSE table should follow is a decision to make
   before changing it (Westmere / Sandy Bridge unmeasured; cudak has no bench setup).
 
+## Gate follow-ups from the 2026-12-24 round (AGENTS.md, "Global DNA float score-only and the adaptive band")
+
+- **The band rule's probe decides for the whole batch** (`band_probe_`, 2026-12-25: 1-4
+  sample pairs, a majority).  A batch that MIXES related and unrelated long Global float
+  pairs is routed as its sample goes; a per-pair probe whose proved pairs are simply done
+  (their score kept) would route each right, at the cost of invalidation on `set_params()`.
+- **The band rule is AVX2-only.**  AVX-512, NEON and SSE2 band fields are 0 (unmeasured);
+  SSE4's own kernels win without the band (caps moved instead).  Integer types are not
+  covered by the rule (their int16 groups / int8 tiers have their own caps).
+- **Local small-alphabet score caps are stale** (AVX2, the same sweep on main 7e730dc,
+  untouched here): default / best 0.55-0.64 at float32 affine sq L100 (own fill where the
+  shared kernel wins) and double affine 22 x 1000-3000.  And the own Local / Glocal affine
+  score fill slows ~1.4-1.6x between L700-1500 and L1000-2000 (double / float32) while the
+  shared kernel does not: a per-pair kernel switching form at a row length, not routing.
+- AVX2 Glocal float32 linear 22 x 1000-3000 stays shared at 0.68-0.73 of its own fill (the
+  200000-cell cap); Glocal affine double sq L300-500 likewise (0.82-0.93).
+
 ## Gate follow-ups from the 2026-12-16 round (AGENTS.md, "The gates after 0.8.0")
 
 - **A narrowed Scores walk: done on branch `perf/narrow-scores-walk` (2026-12-24), timed on
@@ -412,14 +429,21 @@ Tracks landed on branch `tracks` (2026-10-11; see AGENTS.md, "Tracks").  Deferre
   kernels, the inter-pair hard, score-only, banded and soft fills, the scaled soft
   kernels, the row kernels and Hirschberg (2026-11-03), Grid (2026-11-05).
   Then PosimiR's backend can switch from the emulation to `mode="glocal"`.
-- **Tracked linear batches now cost 1.12-1.42x untracked** (was 0.95-1.04 when tracks
-  landed; 2026-11-05, nighthaven and spot alike, AGENTS "Tracked cost"): the untracked
-  walk got faster, the tracked replay did not.  Mostly the tracked code path (tracked1),
-  not K: the per-pair path replay in `weighted_grad` and the tracked walk are the places
-  to look (PosimiR's training step is linear and tracked).
-- **Python track conversion** (`to_tracks` in py_exports.cpp) casts each pair's list
-  separately: ~1-2 µs per pair, seconds for millions.  Accepting one flat int array plus
-  offsets would remove it.
+- **Tracked linear batches cost 1.13-1.28x untracked per step on AVX2 after
+  `perf/tracked-linear`** (2026-12-24, nighthaven, 100k Manakov pairs, K = 25: was
+  1.16-1.43x; cudak sse4 1.04-1.23x, was 1.10-1.32x, double glocal trackedK 1.31
+  unchanged; AGENTS
+  "The tracked linear cost, cut"): the entry replay, the uint16 walk sink, the row
+  compaction and the fused setup.  Left: (1) wg still replays ~2000 instructions a pair
+  against a dense untracked add; (2) double glocal trackedK's profile build (22 distinct
+  rows, K's cost, not the tracked path's); (3) the per-row penalty loads in the fills and
+  `tracked_lanes_`; (4) tracked AFFINE steps read 1.01-1.03 of main's time on AVX2 after
+  the branch (the uint16 walk sink or `scale_counts_`, which serve affine too): not traced.
+  Not yet timed on AVX-512 / NEON (solace, spot).
+- **Python track lists** are now read into one flat buffer (exact ints directly; 2026-12-24,
+  cudak: construction 55-57 -> 44-46 ms per 100k pairs, flat `uint16` arrays 28, untracked
+  26).  The flat input (since 2026-10-12) remains the fast path; what is left of the list
+  form is Python's per-element int reads.
 - **Track storage is per pair** (2 B per residue, both tracks).  PosimiR's tracks are a
   function of the miRNA's length (0, 1, 2, ...): interning identical tracks would make
   them free.  Not needed yet (≈ 90 B per Manakov pair).

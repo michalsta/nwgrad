@@ -506,3 +506,134 @@ def test_flat_track_array_validation():
     # a 2-D array is still one row per pair (all of A's lengths equal)
     b = make(["AC", "GT"], tracks=np.array([[0, 1], [2, 2]]))
     assert b[1].track == [2, 2]
+
+
+@pytest.mark.parametrize("case", [c for c in CASES if c[0] == "linear"])
+@pytest.mark.parametrize("prec", ["_double", ""])
+def test_linear_replay_windows_and_rows(case, prec):
+    """The linear replay visits a stored path's row entries 32 moves at a time (the moves
+    that are not gaps in A), the gaps in A between them counted by distance: paths of
+    every length mod 32, starting at every offset mod 4 of their slot (len A + len B mod
+    4), runs of gaps in A across window edges, local paths that start with gaps in A in
+    their first row, the empty path and empty sequences — each pair's own gradient, and
+    the weighted sum the dense one."""
+    rng = np.random.default_rng(101)
+    K = 5
+    A, B = [], []
+    for la in range(0, 12):
+        for lb in list(range(0, 9)) + [31, 32, 33, 63, 64, 65, 97]:
+            A.append("".join(rng.choice(list(ALPHA), size=la)))
+            B.append("".join(rng.choice(list(ALPHA), size=lb)))
+    for _ in range(60):   # long runs of gaps in A (B much longer) and of gaps in B
+        la, lb = int(rng.integers(1, 8)), int(rng.integers(40, 140))
+        if rng.integers(0, 2):
+            la, lb = lb, la
+        A.append("".join(rng.choice(list(ALPHA), size=la)))
+        B.append("".join(rng.choice(list(ALPHA), size=lb)))
+    mats = rng.normal(0, 1.5, size=(K, N, N))
+    gaps = rng.uniform(0.05, 0.6, size=(K, 4))   # cheap gaps: long gap runs
+    tracks = [list(rng.integers(0, K, size=len(a))) for a in A]
+    gtracks = [list(rng.integers(0, K, size=len(a) + 1)) for a in A]
+    P = to_params(mats, gaps)
+    batch = make_batch(case, prec, A, B, P, tracks, gtracks)
+    batch.score_and_grad()
+    gm, gg = batch.grads()
+    ref = per_pair(case, prec, A, B, P, tracks, gtracks)
+    for k, (s, m_, g_) in enumerate(ref):
+        assert batch.scores()[k] == s, k
+        np.testing.assert_array_equal(gm[k], m_)
+        np.testing.assert_array_equal(gg[k], g_)
+    w = rng.normal(size=len(A))
+    G = batch.weighted_grad(w)
+    acc_m, acc_g = np.zeros(gm.shape[1:]), np.zeros(gg.shape[1:])
+    for k in range(len(A)):
+        acc_m += w[k] * gm[k]
+        acc_g += w[k] * gg[k]
+    np.testing.assert_array_equal(G.matrices, acc_m)
+    np.testing.assert_array_equal(G.gaps, acc_g)
+
+
+@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize("fill", ["striped", "rowwise"])
+@pytest.mark.parametrize("spread", ["narrow", "wide"])
+def test_compact_profile_rows(case, fill, spread):
+    """The striped / row-wise fills build one query-profile row per DISTINCT stacked row
+    (set * n + letter), found by marks over their range when it is short and by sorting
+    when the rows are spread over many sets (K = 60, tracks on sets 0 and 59): both give
+    the inter-pair fill's results (no profile there), and with equal sets the untracked
+    batch's."""
+    rng = np.random.default_rng(7 if spread == "narrow" else 8)
+    K = 60
+    A, B, mats, gaps, _, _ = random_problem(rng, 150, K, maxlen=14)
+    if spread == "narrow":
+        tracks = [list(rng.integers(20, 23, size=len(a))) for a in A]
+    else:
+        tracks = [list(rng.choice([0, K - 1], size=len(a))) for a in A]
+    for equal in (False, True):
+        if equal:
+            mats[:] = mats[0]
+            gaps[:] = gaps[0]
+        P = to_params(mats, gaps)
+        got = make_batch(case, "_double", A, B, P, tracks, None, fill=fill)
+        ref = make_batch(case, "_double", A, B, P, tracks, None, fill="interpair")
+        for b in (got, ref):
+            b.score_and_grad()
+        np.testing.assert_array_equal(got.scores(), ref.scores())
+        for x, y in zip(got.grads(), ref.grads()):
+            np.testing.assert_array_equal(x, y)
+        if equal:
+            u = BATCH["_double"](A, B, to_params(mats[:1], gaps[:1]), n_threads=4, gap_model=case[0],
+                                 mode=case[1])
+            u.fill = fill
+            u.score_and_grad()
+            np.testing.assert_array_equal(got.scores(), u.scores())
+
+
+def test_track_lists_every_form():
+    """Per-pair tracks as lists or tuples of ints (read directly into one flat buffer),
+    lists of numpy integers, numpy arrays per pair, None entries (the pair's default),
+    or one flat array: the same batch.  Bad entries are refused with the same messages
+    whatever the container, and tracks of only None still make a tracked batch."""
+    rng = np.random.default_rng(13)
+    K = 4
+    A, B, mats, gaps, tracks, gtracks = random_problem(rng, 60, K)
+    P = to_params(mats, gaps)
+    ints = [[int(v) for v in t] for t in tracks]
+    forms = {
+        "ints": ints,
+        "tuples": [tuple(t) for t in ints],
+        "np scalars": [list(np.asarray(t, dtype=np.int64)) for t in ints],
+        "arrays": [np.asarray(t, dtype=np.int32) for t in ints],
+        "mixed": [t if k % 3 else np.asarray(t) for k, t in enumerate(ints)],
+        "flat": np.concatenate([np.asarray(t, dtype=np.int64) for t in ints]),
+    }
+    ref = None
+    for name, tk in forms.items():
+        b = make_batch(("linear", "global"), "_double", A, B, P, tk, None)
+        b.score_and_grad()
+        got = (b.scores(),) + tuple(b.grads())
+        if ref is None:
+            ref = got
+        for x, y in zip(got, ref):
+            np.testing.assert_array_equal(x, y, err_msg=name)
+        assert [b[k].track for k in range(len(A))] == ints, name
+    # None entries: the pair's default (all zeros), and a batch of only None is tracked
+    with_none = [None if k % 2 else t for k, t in enumerate(ints)]
+    b = make_batch(("linear", "global"), "_double", A, B, P, with_none, None)
+    assert [b[k].track for k in range(len(A))] == [[0] * len(a) if k % 2 else ints[k]
+                                                    for k, a in enumerate(A)]
+    P1 = to_params(mats[:1], gaps[:1])
+    b1 = nwgrad.SeqPairBatchDouble(["AC", "G"], ["AC", "GA"], P1, n_threads=2, gap_model="linear",
+                                   mode="global", tracks=[None, None])
+    assert b1.tracked
+    kw = dict(n_threads=2, gap_model="linear", mode="global")
+    P3 = to_params(np.zeros((3, N, N)), np.ones((3, 4)))
+    assert nwgrad.SeqPairBatchDouble(["AC"], ["AC"], P3, tracks=[[0, True]], **kw)[0].track == [0, 1]
+    for bad, msg in [([[0, -1]], r"tracks\[1\] = -1 is not a parameter set index"),
+                     ([(0, 2**70)], r"tracks\[1\] = 1180591620717411303424 is not a parameter set index"),
+                     ([[0, 70000]], r"tracks\[1\] = 70000 is not a parameter set index"),
+                     ([[0, 1.0]], "must be a sequence of integers"),
+                     ([[0, "1"]], "must be a sequence of integers"),
+                     ([[0, 3]], "is not a parameter set")]:
+        with pytest.raises((ValueError, TypeError), match=msg):
+            nwgrad.SeqPairBatchDouble(["AC"], ["AC"], P3, tracks=bad, **kw)

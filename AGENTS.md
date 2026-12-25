@@ -462,6 +462,121 @@ tracked / untracked per step, paths -> stored counts: linear global 1.39-1.45 ->
 1.28-1.37 (12); affine local 1.11-1.16 (1), 1.07-1.11 -> 1.11-1.17 (12). Tracked sg is
 then +11-15% over the one-walk untracked sg (fill, lane setup, `setup_tracks_`).
 
+**The tracked linear cost, cut (branch `perf/tracked-linear`, 2026-12-24).** Measured first
+on cudak (Westmere, sse4, 1 thread: not a target), then on nighthaven's AVX2 (the table at
+the end of this entry); AVX-512 / NEON not yet timed.
+100k random miRNA 22 x 50 pairs, linear gaps, global and glocal; tracked1 = one set and a
+constant track, trackedK = K = 25, each against the same batch untracked; one step =
+`set_params` + `score_and_grad` (sg) + `scores` + `weighted_grad` (wg); release-wheel
+flags, the components timed in alternating processes, best of 4 x 3 rounds, a second main
+arm as the control (within 1 %). Where main's extra went (perf, RelWithDebInfo):
+- **wg replays every pair**: 24-40 ms against 2.5 untracked, ~1900 (tracked1) / 2550
+  (trackedK) instructions and ~15 mispredicted branches a pair -- the run loop branches
+  on every move, and a linear miRNA path is runs of 1-2.
+- **The walk** (`path_walk_ool_` in `hard_path_packed`) was 25-35 % over the untracked
+  walk: `put` OR-ed a byte into the packed path at every step, and a `uint8_t` store
+  aliases every `Aligner` member, so the walk reloaded them all at each step.
+- **Per-problem setup**: `fill_track_job_` compacted the profile rows by a sort, a
+  unique and a binary search per row (8-10 % of double glocal tracked1 sg: the per-pair
+  striped fill with a profile); `setup_tracks_` filled each per-row array in its own pass
+  and reassigned `tzero_` (4-7 %).
+- What is K's, not the tracked path's: double glocal trackedK builds a profile row per
+  distinct stacked row (22 against 4; 4212 vs 984 samples).
+Changes, every one bit-identical (results below):
+1. **`tpath_grad_linear_`**: a linear path enters each DP row once (a diagonal or a gap
+   in B), then stays for h >= 0 gaps in A, so the replay visits the entries -- found 32
+   moves at a time as set bits of the packed window -- and a row's gaps in A are the
+   distance between two entries; each key is selected arithmetically, no branch on the
+   move. Microbenchmark (synthetic global paths, 100k pairs): 2441 -> 2289 instructions,
+   2231 -> 1875 cycles, 16.9 -> 5.1 mispredicts a pair. On glocal it costs more
+   instructions than the run loop (2063 vs 1303 in the microbenchmark) but on the real
+   batch less time (wg 23.7 -> 21.3 ms): a gate sending diagonal paths to the runs
+   measured 23.1 and was reverted.
+2. **`scale_counts_`**: the weighted sum turns a pair's counts into weighted values
+   straight from the slot table (signs, scaling and slot reset in one out-of-line pass),
+   for every stored path, linear or affine.
+3. **`PackSink`**: the walk's moves accumulate in a register, a `uint16_t` word stored per
+   8 moves into a scratch buffer (`pk_`) that the slot gets by `memcpy`; the sink is a
+   local copy inside `path_walk_ool_`, so nothing it stores aliases the aligner.
+4. **`compact_rows_`**: profile rows compacted by marks over [min, max] of the stacked
+   rows when that range is short (<= 4 m + 64: PosimiR's K = 25 spans < 100), O(m +
+   range); else the old sort.
+5. **`setup_rows_fused_`**: the batch's per-row arrays (`rs_`, the four penalty rows,
+   the column-0 border) in one pass, the same run-of-equal-extends arithmetic;
+   `tzero_` only grown.
+6. **Track lists** (`TracksArg`): a list form is read into one flat buffer and offsets
+   (exact Python ints directly; anything else per pair, as before, with the same errors),
+   so lists and flat arrays share one view.
+Instructions per call (10^6, tracked minus untracked sg; main -> after 4 -> after all):
+double global tracked1 +182 -> +181 -> +101, trackedK +194 -> +166 -> +101; double
+glocal tracked1 +359 -> +253 -> +196, trackedK +1024 -> +999 -> +939; float global
+tracked1 +179 -> +179 -> +95, trackedK +142 -> +147 -> +78; float glocal tracked1 +142
+-> +142 -> +94, trackedK +142 -> +115 -> +87. wg instructions: global 191.5 -> 184,
+glocal 132.6 -> 181 (change 1; the time falls).
+Time (ms, the quiet run at load 2-4; ratio = tracked / the same build's untracked):
+
+| arm | sg | wg | step ratio | construct (lists) |
+|---|---|---|---|---|
+| double global tracked1 | 335.9 -> 323.4 (1.01 -> 0.98) | 31.5 -> 22.2 | 1.10 -> 1.04 | 55.7 -> 43.6 |
+| double global trackedK | 330.1 -> 323.7 (1.00 -> 0.98) | 38.8 -> 29.6 | 1.10 -> 1.06 | 57.1 -> 45.6 |
+| double glocal tracked1 | 395.7 -> 342.3 (1.16 -> 1.03) | 22.8 -> 20.5 | 1.21 -> 1.08 | 55.9 -> 44.8 |
+| double glocal trackedK | 419.2 -> 416.7 (1.23 -> 1.25) | 27.4 -> 25.2 | 1.30 -> 1.31 | 57.0 -> 45.6 |
+| float global tracked1 | 199.9 -> 192.0 (1.12 -> 1.08) | 33.8 -> 23.8 | 1.29 -> 1.19 | 55.6 -> 45.5 |
+| float global trackedK | 198.2 -> 191.2 (1.11 -> 1.07) | 41.6 -> 31.8 | 1.32 -> 1.23 | 56.9 -> 44.8 |
+| float glocal tracked1 | 168.6 -> 162.6 (1.11 -> 1.07) | 24.5 -> 22.1 | 1.25 -> 1.19 | 55.5 -> 45.0 |
+| float glocal trackedK | 167.3 -> 161.8 (1.10 -> 1.06) | 29.5 -> 27.1 | 1.27 -> 1.22 | 56.8 -> 45.2 |
+
+wg cycles per call (perf stat, quiet): global tracked1 117 -> 84 M, trackedK 144 -> 110 M;
+glocal tracked1 85 -> 77 M, trackedK 102 -> 94 M (instructions +37 % there).
+Untracked arms 0.98-1.00 of main (code unchanged). Construction with flat `uint16` tracks:
+28 ms on both (untracked 26); with lists main 55-57, now 44-46. Left: double glocal trackedK's profile
+build (K's, above); wg is still ~2000 instructions a pair against a dense untracked add
+(`track_storage="counts"` reads stored counts instead); sg's remaining tracked cost is the
+per-row penalty loads in the fills and `tracked_lanes_`.
+Bit-identity: a hasher (scores, `weighted_grad`, `compute_grad`, per-pair gradients,
+cigars with `keep_paths`, `banded_grad`; tracked and untracked, both stores, every fill,
+both precisions, global / local / glocal, linear and affine; 672 configurations) equal to
+main's (0 of 672 differ); the Python suite (7240 passed); `tools/fuzz_ab.py` against
+main (300 seeds, 0 differ), `tools/fuzz_fill.py` (300 seeds, 150 glocal: 0 failures),
+`tools/stress_tracks.py` (2 x 15 min, 65k rounds, 6.5M pairs: OK). New tests: `test_linear_replay_windows_and_rows`,
+`test_compact_profile_rows`, `test_track_lists_every_form` (test_tracks_batch.py).
+
+**AVX2** (nighthaven, 2026-12-24, quiet, release-wheel flags, `tools/bench_tracks.py`, 100k
+Manakov pairs, K = 25, best of 5; main `8317921` -> this branch; the tool's control arm
+0.98-1.02). Tracked / untracked per step, 1 / 6 threads:
+
+| | main tracked1 | branch tracked1 | main trackedK | branch trackedK | trackedK time, branch / main |
+|---|---|---|---|---|---|
+| double linear local | 1.16 / 1.14 | 1.13 / 1.14 | 1.20 / 1.16 | 1.17 / 1.14 | 0.96 / 0.97 |
+| double linear global | 1.31 / 1.30 | 1.14 / 1.16 | 1.37 / 1.35 | 1.21 / 1.19 | 0.89 / 0.89 |
+| double linear glocal | 1.28 / 1.26 | 1.18 / 1.18 | 1.34 / 1.31 | 1.24 / 1.23 | 0.92 / 0.93 |
+| float linear local | 1.27 / 1.23 | 1.19 / 1.17 | 1.29 / 1.24 | 1.21 / 1.18 | 0.94 / 0.95 |
+| float linear global | 1.39 / 1.36 | 1.21 / 1.19 | 1.43 / 1.39 | 1.25 / 1.21 | 0.86 / 0.86 |
+| float linear glocal | 1.36 / 1.32 | 1.25 / 1.27 | 1.39 / 1.34 | 1.28 / 1.25 | 0.91 / 0.92 |
+
+Tracked affine (the walk sink and `scale_counts_` serve it too) is 1.01-1.03 of main's
+time (trackedK, branch / main: double global 1.02 / 1.01, glocal 1.02 / 1.01, local 1.01 /
+1.01; float global 0.99 / 1.01, glocal 1.03 / 1.03, local 1.01 / 1.01): a small cost, not
+traced. Memory 32 -> 28 MB (1 thread), 33 -> 30 (6). Untracked, branch / main: 0.96-1.01,
+except float affine glocal 1.030 / 1.015, at identical instructions (0.9621 vs 0.9630 G a
+step, `perf stat`): placement, by the rule of "Code placement" unproven either way (main on
+a second layout, `NWGRAD_PLACEMENT_SHIFT=1536` at `mid`, read 0.0608 and 0.0634 s itself;
+the branch 0.0630-0.0652 on three builds).
+**What the first build of the branch did cost, and the pin.** Untracked affine batches ran
++52 instructions a pair in `score_and_grad` (float global 10151 -> 10205, double 14767 ->
+14820; float affine global +2.5 % time), with no untracked source changed. Not the two new
+`Aligner` members (moved after `sg_`: no change) and not the new helpers' inlining
+(`noinline` on the three: no change). A symbolized profile (`-O3 -g1`) showed it: on main
+gcc keeps `with_path_<run_interleaved_'s lambda>` out of line with `fill_guide_gaps` and
+`store_grad_` inlined in it; on the branch it inlined `with_path_` into the inter-pair
+worker and put those two out of line. `with_path_` is now `[[gnu::noinline]]`: instructions
+a step, main / before / pinned, float affine global 1.0272 / 1.0325 / 1.0275 G, local
+0.9436 / 0.9480 / 0.9419, double affine global 1.4890 / 1.4934 / 1.4864, local 1.5212 /
+1.5255 / 1.5189, double linear local 1.0374 / 1.0387 / 1.0339, float linear 0.8651 /
+0.8645 / 0.8640 (global), 0.7350 / 0.7368 / 0.7350 (local). After the pin, cudak again:
+the suite 7274 passed, the tracks tests 1230, `fuzz_ab.py` against main 300 float and 300
+integer seeds 0 differ, `fuzz_fill.py` 300, `stress_tracks.py` 6 min (12916 rounds) OK.
+
 ### Vectorization: the faster hard-gradient kernels (prototyped, measured on 3 machines)
 
 This is the record of a long investigation into speeding up the **hard-gradient** DP past the shipped `viterbi_affine_simd`. Every number below was measured on an AMD Opteron 6380 (SSE2, 60 threads), an Intel i5-12500 (AVX2, 12 threads), and an Apple M1 (NEON, 8 threads). Prototypes live in the scratchpad, not the tree — this section is the map so the next person does not re-derive it.
@@ -2931,7 +3046,9 @@ slower than the better arm, up to 2.65x. What the data said, gate by gate:
   everywhere (striped 1.08-1.50 at L300-700, 1.12-1.40 at L2000-3000; L1000 alone 0.92-0.97).
   spot with the cap: L300 1.000, L500 linear 0.755 / affine 0.925. So the cap is per gap model
   (`f32_small_global_lin` for linear, `score_small_global` affine): SSE 200000 / 10^6 cells,
-  AVX2 200000 / none, NEON 250000 / 250000, AVX-512 4 x 10^7 / 4 x 10^7.
+  AVX2 200000 / none, NEON 250000 / 250000, AVX-512 4 x 10^7 / 4 x 10^7.  (Since 2026-12-24
+  the adaptive band decides long Global pairs on AVX2, and SSE4 float32 caps are 70000 /
+  8000: "Global DNA float score-only and the adaptive band" below.)
 - **The linear hard gather caps (`inter_linear_*_gather_cells`, `inter_global_linear_*`).**
   The integer caps (15000 / 6000 cells) were too high: int16 and int32 cross at L60-80
   (4000 cells) on every x86 level, int64 at L40-60 on AVX2 (2500; solace's avx2 run has
@@ -3224,6 +3341,95 @@ before writing "placement".
 path, perf): `bound_on_stores` 2-5 % of cycles at 22 x 50, 11-17 % at L40, 22-36 % at
 L60-L100, 35-48 % at L130-L300; `inter_fill_affine<float>` holds 78 % of the cycles, 99.5 %
 of the store-bound ones and 86 % of the RFO misses.
+
+### Global DNA float score-only and the adaptive band (branch `perf/float-score-gate`, 2026-12-24)
+
+**Found** by the fleet rebench of main `7e730dc` (nighthaven AVX2, dna_L1000, 1 thread):
+the default score-only route of Global DNA float pairs ran 1.5-2.6x slower than its own
+`fill="striped"`.  The default sent them to the shared inter-pair score kernel (AVX2
+float32 affine and double, linear and affine, have no small-alphabet Global cap); the own
+fill wins because it runs the adaptive band (`Aligner::band_score_`), which the shared
+kernel never reaches.  With the band off the own fill LOSES to the shared one on the same
+pairs (float32 affine 0.87 / 0.96 at 1 / 6 threads, double affine 0.65 / 0.70; double
+linear still wins 1.38 / 2.13).  So the crossover is the band's, and depends on how
+similar the pairs are, not only on their length.
+
+**Measured** (`gate_sweep_dna.py`-style, arms inter / own / default in one process, the
+band predictor reset per configuration; DNA score only, Global, the fleet and alt
+problems, +-10 % L x L, 22 x L, a mixed batch; related = 10 % substitutions + 3 %
+indels, unrelated = independent; 1 / 6 threads; own / shared speed):
+
+| AVX2 | related sq | unrelated sq | 22 x L |
+|---|---|---|---|
+| float32 affine | L300 0.58-0.68, L500 0.88-1.01, L700 1.29-1.64, L1000-5000 1.65-2.83 | wins L500-1500 (1.02-1.41), loses L2000-10000 (0.69-0.82) | shared at every L to 3000 (0.33-0.66) |
+| double affine | L300 0.84-1.02, L400 0.95-1.18, L500-3000 1.07-2.49 | wins L300-700 (1.10-1.38), loses L1000-10000 (0.66-0.80) | shared to 3000 (0.55-0.85) |
+| float32 linear | L300 1.03-1.45, L400+ 1.34-6.3 | L300 0.93-0.99, L400+ 1.05-1.61 | 1.03-1.13 from L1000 (1 thread), 0.95-1.02 at 6 |
+| double linear | L150 0.98-1.02, L200 1.09-1.12, L300+ 1.33-5.2 | L150 0.94-0.98, L200+ 1.05-1.61 | 0.97-1.20 from L400 (shared to 22 x 1300) |
+
+A cell count cannot separate 22 x 3000 (69000 cells, shared wins) from 300 x 300 (90000,
+own wins): only a pair with min(len A, len B) >= band_min_len (300) reaches the band.
+**The rule** (`band_score_own`, simd_levels.hpp; checked per pair in `inter_eligible_`
+for score-only plans, and in `stream_inter_`): a Global pair over <= 8 letters in a
+floating type, in a batch the band can serve (untracked, every gap parameter >= 0, band
+mode on), takes its own fill from min(len A, len B) >= `score_small_band` (affine) /
+`score_small_band_lin` (linear), new per-type fields, 0 = never; band mode 1 also needs
+band_min_len.  AVX2: float32 affine 600, linear 300; double affine 350.  Double linear
+gets a cell cap instead (`score_small_global_lin` 30000: sq L150 stays shared, L200
+leaves; the own fill wins there without the band).  The band gates and the params' gap
+signs are part of the score-only plans' key (`band_plan_key_`: `band_global` /
+`band_min_len` move no gate epoch, and `set_params()` can make a gap negative).  An
+`inter_score_small_cells` override switches the rule off (the sweeps' inter / own arms
+keep their meaning).  Global only: Glocal has no band.  The other levels' band fields are
+0 (unmeasured).  The first form applied the rule to every such pair, and unrelated long
+affine pairs, which the band declines, then ran 0.66-0.78 of the shared kernel's speed
+(double from L1000, float32 from L2000).
+
+**The plan asks the band (`BatchEngine::band_probe_`, 2026-12-25).**  I had written that
+nothing at plan time tells the two kinds apart; the band itself does.  Before the rule is
+applied, a few of the pairs it would move (1 per 32, at most 4, evenly spaced; none when
+there are 8 or fewer: the rule then simply applies) go through `band_try` under the mode's
+own policy with `BandReq::probe` set, so that the process-wide predictor is neither read
+nor moved, and the rule applies only if at least half are taken.  The verdict lives in the
+plan (score-only plans: rebuilt with `band_plan_key_`, not on every `set_params()`:
+relatedness is the sequences'); the streaming `align()` asks on every call (it caches
+nothing).  A probe is one pair's band fill, so a first call pays at most 1 / 32 of a pass
+more.  nighthaven (AVX2, main 2b257f8 against the branch, `fg_ab.py`: 48+ pairs of +-10 %
+L x L, default route, best of 7 after 0.4 s, two alternations, 1 / 6 threads; speed
+branch / main; every sum equal): related (10 % substitutions, 3 % indels) float32 affine
+L300-500 1.00, L700 1.55 / 1.72, L1000 1.66 / 1.86, L2000 2.35 / 2.70, L3000 2.46 / 2.83;
+double affine L500 1.16 / 1.57, L700 1.72 / 1.80, L1000 1.51 / 1.55, L2000-3000
+2.27-2.47; double linear (its cell cap; mismatch -3, not the unit-cost tier's problem)
+L300 1.54, L500-3000 2.87-4.20; float32 linear L300 1.19 / 1.63, longer 0.97-1.01.
+**Unrelated** pairs: float32 and double affine 1.00-1.01 at every length and thread count
+(the probe declines, they stay shared), float32 linear 1.00, double linear 1.24-1.71 (the
+own fill wins there without the band).  main's own spread between the two alternations:
+0.94.  Tests: `test_band_score_route.py::test_unrelated_pairs_keep_the_shared_kernel`.
+
+**SSE4** (nighthaven, `NWGRAD_ISA=sse4`, the same sweep): there the own striped kernels win
+without the band, related and unrelated alike -- float32 affine from L300 (related
+0.96-1.45, unrelated 1.11-1.12; 22 x L shared to 3000, own 0.59-0.92), float32 linear
+from L150 (1.09-1.11; 22 x L from B 200-300) -- so `kGateCapsSse4` takes float32 caps
+70000 cells (affine, was 10^6) and 8000 (linear, was 200000).  Double was already capped
+(1200 cells).  SSE2 shares `kGateCapsSse` and was not measured: unchanged.  Glocal
+shares the Global caps (`inter_score_ok`'s `local` is false for it): measured on main,
+SSE4 float32 Glocal own wins from L300 (affine) and L100 (linear), AVX2 double linear
+Glocal from L150-200, so the new caps only move winners.
+
+**Verified** (the sweep rerun on the branch, default / better arm, median / worst; 1 and 6
+threads): AVX2 Global related 0.990 / 0.150 -> 1.001 / 0.715 (the worst: `mix` batches
+whose long pairs fall under 600, and the band predictor's state carried between arms);
+unrelated 0.998 / 0.623 -> 1.000 / 0.665 (the long unrelated affine cells above); SSE4
+related 0.999 / 0.283 -> 1.000 / 0.883, unrelated 1.000 / 0.732 -> 1.000 / 0.962; Glocal
+AVX2 0.999 / 0.648 -> 1.000 / 0.684 (float32 linear 22 x 2000-3000, untouched), SSE4
+0.944 / 0.709 -> 1.000 / 0.765; Local 1.000 / 0.548 -> 1.000 / 0.546 (the same cells:
+Local's caps are stale too, see TODO.md).  Scores equal across arms in all 1432 records.
+The evidence cells, branch / main, alternated processes, best of 5 (fleet dna_L1000):
+1 thread double linear 3.75, double affine 2.00, float32 affine 2.12; 6 threads 3.95 /
+1.78 / 2.02.  Controls (DNA L100, miRNA Local, protein L1000, DNA L1000 Local and int32)
+1.00-1.01; DNA L1000 float32 linear Global read 0.95 once and is bimodal across processes
+in both builds (19.3k / 20.4k Mcell/s), same route.  `tests/Python/test_band_score_route.py`
+(routing at AVX2, scores on every route and level, the key, streaming) fails 4 of 11 on
+main.
 
 ### Score-only integer kernel: two segments a trip (branch `perf/int-unroll`, 2026-10-31)
 

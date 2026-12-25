@@ -232,7 +232,9 @@ flat 1-D integer numpy array**: every pair's entries concatenated in pair order
 then has a track). A C-contiguous `uint16` array is read in place; other integer
 dtypes and strided views are converted once. Measured on 20k miRNA pairs (8 threads):
 a tracked streaming `align()` takes 26 ms with flat `uint16` arrays, 46 ms with lists,
-24 ms with the default tracks.
+24 ms with the default tracks. Lists of plain Python ints are read straight into one flat
+buffer (2026-12-24); constructing a 100k-pair batch (cudak, 1 thread) takes 28 ms with
+flat `uint16` arrays, 44-46 ms with lists (56 before), 26 ms untracked.
 
 ```python
 lens = np.array([len(a) for a in seqs_a])
