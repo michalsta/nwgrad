@@ -64,9 +64,24 @@ dm = np.where(np.eye(4, dtype=bool), 2.0, -4.0)
 P = nwgrad.AlignParams(nwgrad.SubstMatrix(dm, alphabet="ACGT"), 4.0, 2.0, 4.0, 2.0)
 out = {"isa": nwgrad.simd_isa(), "cpus": os.cpu_count(), "aff": len(os.sched_getaffinity(0)),
        "env": {k: v for k, v in os.environ.items() if k.startswith("NWGRAD")}}
+try:
+    out["cc"] = nwgrad.compiled_with()
+    out["cpu"] = [l.split(":")[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")][0]
+    out["levels"] = list(nwgrad.available_isa_levels())
+except Exception as e:
+    out["err"] = repr(e)
+for lv in ("sse2", "sse4", "avx2", "avx512"):
+    for dt, c in (("double", nwgrad.SeqPairBatchDouble), ("float32", nwgrad.SeqPairBatch)):
+        try:
+            A = ["".join(S[rng.integers(0, 4, 40)]) for _ in range(16)]
+            with _tuning.override(inter_min_fill=0, band_global=0):
+                b = c(A, A, P, n_threads=1, gap_model="affine", mode="global", grad_mode="hard", kernel=lv)
+                out["w %s %s" % (lv, dt)] = [len(g) if hasattr(g, "__len__") else g for g in list(b._inter_plan())]
+        except Exception as e:
+            out["w %s %s" % (lv, dt)] = repr(e)[:60]
 for name, gates in (("default", {}), ("nobytes", {"inter_group_bytes": None}), ("nogrid", {"grid_float_min_rows": None})):
     for lv in ("sse4", "sse2"):
-        for L in (100, 150, 200, 250, 300):
+        for L in (250, 300):
             A = ["".join(S[rng.integers(0, 4, L)]) for _ in range(16)]
             with _tuning.override(inter_min_fill=0, band_global=0, **gates):
                 b = cls(A, A, P, n_threads=1, gap_model="affine", mode="global", grad_mode="hard", kernel=lv)
