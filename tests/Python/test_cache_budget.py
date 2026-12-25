@@ -51,6 +51,38 @@ def _child(dtype, L, level, half_kb):
     return json.loads(r.stdout.strip().splitlines()[-1])
 
 
+DIAG = r"""
+import json, os, sys
+import numpy as np
+import nwgrad
+from nwgrad import _tuning
+dtype = sys.argv[1]
+cls = {"float32": nwgrad.SeqPairBatch, "double": nwgrad.SeqPairBatchDouble}[dtype]
+rng = np.random.default_rng(1)
+S = np.array(list("ACGT"))
+dm = np.where(np.eye(4, dtype=bool), 2.0, -4.0)
+P = nwgrad.AlignParams(nwgrad.SubstMatrix(dm, alphabet="ACGT"), 4.0, 2.0, 4.0, 2.0)
+out = {"isa": nwgrad.simd_isa(), "cpus": os.cpu_count(), "aff": len(os.sched_getaffinity(0)),
+       "env": {k: v for k, v in os.environ.items() if k.startswith("NWGRAD")}}
+for name, gates in (("default", {}), ("nobytes", {"inter_group_bytes": None}), ("nogrid", {"grid_float_min_rows": None})):
+    for lv in ("sse4", "sse2"):
+        for L in (100, 150, 200, 250, 300):
+            A = ["".join(S[rng.integers(0, 4, L)]) for _ in range(16)]
+            with _tuning.override(inter_min_fill=0, band_global=0, **gates):
+                b = cls(A, A, P, n_threads=1, gap_model="affine", mode="global", grad_mode="hard", kernel=lv)
+                out["%s %s %d" % (name, lv, L)] = list(b._inter_plan())[:2]
+print(json.dumps(out))
+"""
+
+
+def _diag(dtype):
+    env = dict(os.environ)
+    env.pop("NWGRAD_FORCE_KERNEL", None)
+    env["NWGRAD_CACHE_HALF_KB"] = "16384"
+    r = subprocess.run([sys.executable, "-c", DIAG, dtype], env=env, capture_output=True, text=True, timeout=600)
+    return (r.stdout.strip().splitlines() or ["?"])[-1] + " " + r.stderr[-600:]
+
+
 def _level(name):
     try:
         nwgrad.SeqPairBatch(["A"], ["A"], nwgrad.AlignParams(nwgrad.matrices.BLOSUM62, 1.0, 1.0, 1.0, 1.0),
@@ -72,7 +104,8 @@ def test_sse_one_thread_float_budget_follows_the_cache(dtype):
     for mode in ("global", "local"):
         assert small[mode][0][0] == 0, (mode, small[mode][0])
         assert small[mode][1:] == large[mode][1:], mode
-    assert large["global"][0][0] == 16 or large["local"][0][0] == 16, large
+    if not (large["global"][0][0] == 16 or large["local"][0][0] == 16):
+        raise AssertionError(_diag(dtype))
     # Well inside either: shared.
     short = _child(dtype, 100, "sse4", 3584)
     assert short["global"][0][0] == 16 and short["local"][0][0] == 16
