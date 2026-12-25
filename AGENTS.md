@@ -3445,6 +3445,62 @@ in both builds (19.3k / 20.4k Mcell/s), same route.  `tests/Python/test_band_sco
 (routing at AVX2, scores on every route and level, the key, streaming) fails 4 of 11 on
 main.
 
+### Shared-fill budgets by thread count: int16 over small alphabets, int64 (branch `perf/thread-routing`, 2026-12-25)
+
+**Found** while asking whether `n_threads=0` should mean logical cores (it should not,
+yet: below).  Timing 12 threads against 6 on nighthaven showed cells that were SLOWER
+with more threads, and taking them apart (`smt3.py`-style sweep: hard affine, 20 %-mutated
+pairs of L +-10 %, the default against the own fill and against the shared fill with its
+byte budget lifted; 1, 6 and 12 threads) found two routing faults that are not about 12
+threads at all.  Both fixes are routing only (a lane of a shared fill is the pair's own
+table), AVX2 only (the other levels are unmeasured), and leave every result bit for bit.
+
+1. **int16 groups over alphabets of up to 8 letters stopped at protein's crossover.**
+   `i16.group_kb` (1280 KiB, ~L116 at 16 lanes) was set on 2026-12-16 where the PROTEIN
+   shared fill stops paying; DNA's blends its scores and needs no gather, and wins much
+   further.  An int32 batch's groups are these too (narrowed).  Shared / own: 6 threads
+   Local L120 0.62-0.64, L140 0.68-0.73, L160 0.76-0.77, L200 2.1; Global L140 0.89-0.93,
+   L160 1.00-1.05; 12 threads (two a core) Local L100 0.63-0.67, L120 0.88-0.90, L140 1.7-1.9;
+   Global L100 0.74-0.79, L120 1.02-1.08.  Now `kSmallI16GroupKb` = 2560 KiB with several
+   threads (L164; 9/16 of it with two threads a core, L122).  The default against the better
+   route, before -> after: 6 threads L120-L160 1.13-1.45 -> 0.87-1.04 (one cell 1.12); 12
+   threads L100 1.24-1.59 -> 0.85-1.01 (9/16 of the protein budget had ended at L87).
+2. **The same groups with ONE thread, Global: the 16 MiB floor was stale.**
+   `group_small_kb_1` dates from 2026-11-04, before path fills narrowed (11-10) and before
+   int16 `auto` took the Scores fill (12-16).  Shared / own, one thread: Global L140
+   0.90-0.98, L200 1.14-1.18, L300 1.28-1.32, L400 1.11-1.14; Local L200 0.78-0.80, L300
+   0.93-0.96, L400 1.02.  Global / Glocal int16 groups now take the 2560 KiB there too
+   (default / best L200-L400 1.09-1.33 -> 0.99-1.02); Local keeps the 16 MiB.
+   `inter_pair_fits` has a `global_mode` argument for it.
+3. **An int64 batch's narrow groups run at int32 lanes; its own fills at int16.**
+   `narrow_viterbi_` chains (int64 -> int32 -> int16), so wherever int16 holds the pair the
+   group is the half-width route.  Group / own: 6 threads DNA Global L100 1.05, L120 1.26,
+   L160 1.73; protein Global L80 1.14, L120 1.52, L160 2.23; one thread DNA Global L140 1.70,
+   L300 2.29; 12 threads protein Global L120 1.93.  The default ran the group through L160
+   (6 threads), L140 (12) and, for DNA, L400 (one thread).  Now `kInt64NarrowGroupKb` =
+   800 KiB of the group's int32 tables (L90 at 8 lanes; 9/16 with two threads a core), for
+   pairs int16 holds and whose own fill narrows (`BatchEngine::narrow_eligible_`; an
+   explicit `inter_group_bytes` is taken as given).  Default / best before -> after: 6
+   threads up to 1.90 -> 0.97-1.07 (protein Global L80 1.16: DNA still wins there, 0.84), 12
+   threads up to 1.73 -> 1.00-1.14, one thread up to 2.29 -> 0.98-1.14.
+- Protein int16 / int32 and every float cell: unchanged, within one length step of their
+  crossovers (6 threads protein int16 Global L100-L120 shares at 1.09-1.20, Local 0.89-1.00:
+  one budget for both modes; left).
+- **A harness trap, for the next sweep.** The first version of that sweep entered
+  `_tuning.override(...)` around every timed call to interleave its arms.  Each entry and
+  exit bumps the gate epoch and the batch rebuilds its plan when the epoch moves, so every
+  timed call of the planned arms paid a re-sort of thousands of pairs and the unplanned arm
+  (`fill="striped"`) paid nothing: DNA int16 L100 read 0.96-1.20 where the truth is
+  0.67-0.79.  Time an arm INSIDE one override, after a warm-up call; cycle the arms.
+- **What 12 threads still lose to 6, and it is not routing** (same route at both counts,
+  own fills, two threads a core): protein L500 Global int32 hard 7.1 -> 12.1 ms, soft
+  protein L300 double 110 -> 191 ms, soft L500 float32 76 -> 150 ms, DNA L1000 float32 Local
+  score 7.7 -> 10.2 ms.  Only running fewer workers than asked would help: a behaviour
+  change, the owner's call (TODO.md).  The other way round, 12 threads beat 6 by 5-25 % on
+  most short cells (miRNA hard 0.78-0.92, protein L100 score 0.71-0.82, protein L200 every
+  output 0.76-0.94): the per-call thread-count heuristic of TODO.md would pay, once it can
+  tell these apart.
+
 ### Score-only integer kernel: two segments a trip (branch `perf/int-unroll`, 2026-10-31)
 
 **Why.** The gcc-vs-clang residue on the integer striped kernels (clang 4-20 % faster on

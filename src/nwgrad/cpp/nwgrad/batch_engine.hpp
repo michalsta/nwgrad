@@ -1135,7 +1135,7 @@ private:
                 (!rows &&   // the score kernel keeps rows, not tables
                  !inter_pair_fits<T>(la, lb, GM == GapModel::Affine, soft, inter_w_(K), K.d.inter_w, s_.n_threads == 1, backend,
                                     params.matrix.size() <= 8, threads_share_cores(s_.n_threads),
-                                    grid_own_(la, lb, params, st.any(), soft, K.level)))) {
+                                    grid_own_(la, lb, params, st.any(), soft, K.level), AM != AlignMode::Local))) {
                 other.push_back(i); continue;
             }
             if constexpr (nw_sat<T>)
@@ -2700,7 +2700,8 @@ private:
             !inter_pair_fits<T>(len_a(i), len_b(i), GM == GapModel::Affine,
                                 grad_mode_ == GradMode::Soft, inter_w_(K), K.d.inter_w, s_.n_threads == 1, K.level,
                                 alpha_->size() <= 8, threads_share_cores(s_.n_threads),
-                                grid_own_(len_a(i), len_b(i), params_->p, tracked_, grad_mode_ == GradMode::Soft, K.level)))
+                                grid_own_(len_a(i), len_b(i), params_->p, tracked_, grad_mode_ == GradMode::Soft, K.level),
+                                AM != AlignMode::Local))
             return false;
         // Linear hard fill: the shared fill gathers per lane-cell over 8 letters (the own
         // striped kernel reads a profile row) and blends on masks up to 8; its cell cap per
@@ -2868,14 +2869,32 @@ private:
         return la != 0 && lb != 0 &&
                nw_int_bound_check<NI, AM == AlignMode::Local, false>(params_->nib, static_cast<int>(la), static_cast<int>(lb)) >= 0;
     }
-    bool narrow_eligible_(size_t i, const LevelKernels& K, bool rows) const {
+    // own_narrows: a pair left out runs its own fill, narrowed (ensure_plan_'s rule).
+    bool narrow_eligible_(size_t i, const LevelKernels& K, bool rows, bool own_narrows = false) const {
         const size_t la = len_a(i), lb = len_b(i);
         if (!narrow_holds_(i)) return false;
         const int Wn = K.template of<NI>().inter_w;
         if (!rows &&
             !inter_pair_fits<NI>(la, lb, GM == GapModel::Affine, false, Wn, K.d.inter_w, s_.n_threads == 1,
-                                 K.level, alpha_->size() <= 8, threads_share_cores(s_.n_threads)))
+                                 K.level, alpha_->size() <= 8, threads_share_cores(s_.n_threads), false,
+                                 AM != AlignMode::Local))
             return false;
+        // int64: the group runs at int32 lanes, the pair's own fill at int16 lanes where
+        // int16 holds it (kInt64NarrowGroupKb, simd_levels.hpp).
+        if constexpr (std::is_same_v<T, std::int64_t> && GM == GapModel::Affine) {
+            if (!rows && own_narrows && int64_narrow_group_capped(K.level) &&
+                gate_override(Gate::InterGroupBytes) < 0) {
+                size_t kb = kInt64NarrowGroupKb;
+                if (s_.n_threads != 1 && threads_share_cores(s_.n_threads)) kb = kb * kInterSmtBudget16 / 16;
+                NwIntBound<std::int16_t> b16;
+                if ((la + 1) * (lb + 1) * static_cast<size_t>(Wn) * 3 * sizeof(NI) > (kb << 10) &&
+                    nw_int_bound_narrow(params_->nib, b16) &&
+                    nw_int_bound_check<std::int16_t, AM == AlignMode::Local, false>(b16, static_cast<int>(la), static_cast<int>(lb)) >= 0)
+                    return false;
+            }
+        } else {
+            (void)own_narrows;
+        }
         if constexpr (GM == GapModel::Linear)
             if ((la + 1) * (lb + 1) > inter_linear_cap<NI, AM != AlignMode::Local>(alpha_->size(), K.level))
                 return false;
@@ -2978,7 +2997,7 @@ private:
                                      s_.traceback != TracebackMode::Scores;
             for (size_t i = 0; i < N; ++i) {
                 if (unit_pair(i)) P.other.push_back(i);
-                else if (narrow_eligible_(i, KN, rows)) nkeys.push_back({len_b(i), len_a(i), i});
+                else if (narrow_eligible_(i, KN, rows, own_narrows)) nkeys.push_back({len_b(i), len_a(i), i});
                 else if (own_narrows && own_narrow_holds_(i)) P.other.push_back(i);
                 else rest.push_back(i);
             }

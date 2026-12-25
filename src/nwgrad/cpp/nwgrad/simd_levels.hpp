@@ -1632,14 +1632,69 @@ inline size_t inter_linear_cap(size_t nalpha, int level) noexcept {
 // would cost int32 its 0.89x win at L120).  Linear hard fills, under their cell caps, and
 // DNA up to 22 x 200 did not move.  The override is taken as given.
 inline constexpr size_t kInterSmtBudget16 = 9;
+// int16 groups over alphabets of up to 8 letters (an int32 batch's narrow groups are these
+// too), AVX2: their shared fill blends its scores and needs no gather, so it outlasts
+// protein's, whose crossover is where i16.group_kb sits (~L116).  nighthaven, 2026-12-25,
+// hard affine, 20 %-mutated DNA pairs of L +-10 %, shared with no budget / own fill:
+//   6 threads   Local  L120 0.62-0.64  L140 0.68-0.73  L160 0.76-0.77  L200 2.09-2.10
+//               Global L120 0.74-0.79  L140 0.89-0.93  L160 1.00-1.05  L200 2.82-2.88
+//   12 threads  Local  L100 0.63-0.67  L120 0.88-0.90  L140 1.72-1.88
+//               Global L100 0.74-0.79  L120 1.02-1.08  L140 2.42-2.51
+//   1 thread    Local  L200 0.78-0.80  L300 0.93-0.96  L400 1.02
+//               Global L140 0.90-0.98  L200 1.14-1.18  L250 1.18-1.24  L300 1.28-1.32
+// So with several threads the budget is kSmallI16GroupKb (2560 KiB: L164 at 16 lanes; with
+// two threads a core 9/16 of it, L122), where the default lost 1.16-1.45 (6 threads, L120-
+// L160) and 1.24-1.59 (12 threads, L100: 9/16 of the protein budget ended at L87).  With one
+// thread a Global / Glocal group takes the same budget in place of group_small_kb_1's 16 MiB
+// (measured 2026-11-04, before the own fills narrowed and took the Scores route: the default
+// lost 1.09-1.33 at L200-L400); Local keeps the 16 MiB.  Protein int16 is unchanged
+// (shared / own 6 threads L100 0.89-1.09, L120 1.00-1.20).  Other levels: unmeasured, off.
+inline constexpr uint32_t kSmallI16GroupKb = 2560;
+// An int64 batch's narrow groups run at int32 lanes, but an int64 pair's OWN fill narrows
+// twice (Aligner::narrow_viterbi_, chained) and runs at int16 lanes wherever int16 holds the
+// pair: there the group loses early.  nighthaven AVX2, 2026-12-25, hard affine, narrow group
+// (no budget) / own fill:
+//   6 threads   DNA Global L80 0.85  L100 1.05  L120 1.26  L160 1.73; Local L100 0.87  L120 1.04
+//               L160 1.34; protein Global L60 1.01  L80 1.14  L120 1.52  L160 2.23; Local L80 1.03
+//               L120 1.27  L160 1.73
+//   12 threads  DNA Global L80 0.96  L100 1.22  L120 1.59; protein Global L60 0.99  L80 1.18  L120 1.93
+//   1 thread    DNA Global L100 1.04  L140 1.70  L300 2.29; Local L100 0.87  L140 1.15  L400 1.92;
+//               protein Global L80 1.12  L140 1.88; Local L100 1.07  L140 1.35
+// and the default ran the group through L160 (6 threads; int32's budget), L140 (12) and L400
+// (1 thread, DNA): default / best up to 1.90, 1.73 and 2.29.  The cap: kInt64NarrowGroupKb
+// of the group's int32 tables (800 KiB: L90 at 8 lanes; 9/16 of it with two threads a core),
+// for pairs int16 holds and whose own fill narrows (BatchEngine::narrow_eligible_).  AVX2
+// only: the other levels are unmeasured.
+inline constexpr uint32_t kInt64NarrowGroupKb = 800;
+inline bool int64_narrow_group_capped(int level) noexcept {
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    return level == static_cast<int>(SimdLevel::Avx2);
+#else
+    (void)level;
+    return false;
+#endif
+}
+template <class T> constexpr bool small_i16_group_level(int level) noexcept {
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    return std::is_same_v<T, std::int16_t> && level == static_cast<int>(SimdLevel::Avx2);
+#else
+    (void)level;
+    return false;
+#endif
+}
 template <class T>
 inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W, int Ws,
                             bool single, int level, bool small_alpha = false,
-                            bool shared_core = false, bool grid_own = false) noexcept {
+                            bool shared_core = false, bool grid_own = false,
+                            bool global_mode = false) noexcept {
     const size_t cells = (la + 1) * (lb + 1);
     const GateLevelCaps& lc = gate_caps(level);
     const GateTypeCaps& tc = lc.template of<T>();
     size_t kb = single ? std::max(tc.group_kb_1, small_alpha ? lc.group_small_kb_1 : 0u) : tc.group_kb;
+    if (small_alpha && affine && small_i16_group_level<T>(level)) {
+        if (!single) kb = std::max<size_t>(kb, kSmallI16GroupKb);
+        else if (global_mode) kb = kSmallI16GroupKb;
+    }
     if (shared_core && !single) kb = kb * kInterSmtBudget16 / 16;
     // A double pair whose own fill is Grid (grid_float_min_rows; the caller says so), one
     // thread: the own fill crosses the shared one earlier than against Pointers.  nighthaven

@@ -544,3 +544,27 @@ Open before it can go in:
   float pairs of 150-512 rows now on Grid, double DNA at 6 threads loses on the shared fill
   from about L250 (0.64-0.93 ns per cell against 0.52-0.58) where the caps still share;
   float32 DNA still wins shared (0.21).  Re-sweep `inter_linear_*` for double.
+
+## Thread counts above the physical cores (2026-12-25; AGENTS.md "Shared-fill budgets by thread count")
+
+- **Cells that are slower at 12 threads than at 6 on nighthaven with the same route**: own
+  fills of protein L500 integer hard / path (1.25-1.46x), soft protein L300 double (1.56x)
+  and L500 float32 (1.91x), protein L500 double score (1.18x), DNA L1000 float32 Local score
+  (1.24x).  Two threads share a core's L1 / L2 and the fill is cache-bound.  A user passing
+  `n_threads=os.cpu_count()` gets these.  Options, all the owner's to choose: run at most
+  one worker a physical core for calls whose pairs are past some working-set size (an
+  explicit count would then be a ceiling, not a promise); or only document it.
+- **The default (`n_threads=0`) could take logical cores for cache-resident batches**: 12
+  threads / 6 on the same build, 0.76-0.95 on miRNA, protein L100-L300 hard / path / score
+  and DNA L100 score.  The heuristic above in this file ("Default thread count") still
+  describes it; the losses in the previous item are what it must avoid.
+- **The shared-fill budgets of this branch are AVX2's**: `kSmallI16GroupKb`,
+  `kInt64NarrowGroupKb` and the one-thread Global floor are off on SSE, AVX-512 and NEON.
+  The int64 mechanism (group at int32 lanes, own fill at int16) holds at every level.
+- **Piledriver, one thread, float pairs of L300-L500: the shared fill loses 1.4-2.0x to the
+  own (Grid) fill** (wloczykij sse4, 2026-12-25: default / own DNA double L250 0.73, L300
+  1.96, L400 1.90; float32 L300 1.44-1.56, L500 1.65-1.74; protein float32 L500 1.44-1.53).
+  The cliff sits where W pairs' tables pass ~4 MB: that core's L2 (2 MB a module) and its
+  share of L3.  The SSE table's one-thread budget (12 MiB) was fitted on Intel hosts forced
+  to sse4.  A budget from the machine's real cache sizes would fix it, and must survive VMs
+  that lie about them (skynet reports a 960 MiB L3).
