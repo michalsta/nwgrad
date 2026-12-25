@@ -99,7 +99,11 @@ def test_double_one_thread_budget_follows_the_floor():
     out = {}
     for floor in ("default", 0):
         with _tuning.override(grid_float_min_rows=floor, inter_min_fill=0):
-            b = nwgrad.SeqPairBatchDouble(A, B, P, n_threads=1, gap_model="affine", mode="global", grad_mode="hard")
+            # kernel=lv: the lengths above are sized for the default level; the suite's
+            # backend sweep would otherwise run this batch at another one (an AVX2-only
+            # machine swept to sse2 failed the plan assertion below, Windows CI 2026-12-25).
+            b = nwgrad.SeqPairBatchDouble(A, B, P, n_threads=1, gap_model="affine", mode="global", grad_mode="hard",
+                                          kernel=lv)
             b.score_and_grad(keep_paths=True)
             out[floor] = (b._inter_plan()[:2], np.asarray(b.scores()).tobytes(),
                           [b[i].aligned() for i in range(8)], [np.asarray(x).tobytes() for x in b.grads()])

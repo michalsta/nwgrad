@@ -86,7 +86,28 @@ template <class V>
 #endif
 }
 
-template <class T, bool Linear, bool Codes, int Sub, bool Sat>
+// The code store.  NT (x86-64, BandJob::nt, 8 lanes or more): non-temporal, 8 bytes at a time -- one
+// sequential stream along the anti-diagonal's row, so the write-combining buffers fill whole
+// lines and the table is written without being read first (no RFO).  For tables past the
+// cache with several workers, where the fill is bound by memory bandwidth (band_run).
+template <class T, int W, bool NT>
+[[gnu::always_inline]] static inline void band_store_codes(const stdx::native_simd<T>& c, unsigned char* dst) {
+#if defined(__x86_64__) && defined(__SSE2__)
+    if constexpr (NT && W >= 8 && W % 8 == 0) {
+        alignas(64) unsigned char tmp[W];
+        store_codes<T, W>(c, tmp);
+        for (int k = 0; k < W; k += 8) {
+            long long v;
+            std::memcpy(&v, tmp + k, 8);
+            _mm_stream_si64(reinterpret_cast<long long*>(dst + k), v);
+        }
+        return;
+    }
+#endif
+    store_codes<T, W>(c, dst);
+}
+
+template <class T, bool Linear, bool Codes, int Sub, bool Sat, bool NT = false>
 static void band_antidiag(BandJob<T>& job) {
     using V = stdx::native_simd<T>;
     constexpr int W = static_cast<int>(V::size());
@@ -195,7 +216,7 @@ static void band_antidiag(BandJob<T>& job) {
                     V c = vzero;
                     band_set_lt(c, d0, u, vone);
                     band_set_lt(c, tu, l, vtwo);
-                    store_codes<T, W>(c, crow + e);
+                    band_store_codes<T, W, NT>(c, crow + e);
                 }
             } else if constexpr (!Codes) {
                 const V mv = vadd<Sat>(ld(g[2][0] + e), s);
@@ -222,7 +243,7 @@ static void band_antidiag(BandJob<T>& job) {
                 st(g[0][0] + e, mv);
                 st(g[0][1] + e, x);
                 st(g[0][2] + e, y);
-                store_codes<T, W>(km + kx + ky, crow + e);
+                band_store_codes<T, W, NT>(km + kx + ky, crow + e);
             }
         }
         // The border cells, as the scalar fills write them.
@@ -248,6 +269,9 @@ static void band_antidiag(BandJob<T>& job) {
         }
     }
 
+#if defined(__x86_64__) && defined(__SSE2__)
+    if constexpr (NT) _mm_sfence();
+#endif
     // The cell (m, n), in generation 1 now.
     const int t = m + n, p = (t - lo) & 1;
     const int e = ((n - m) - lo - p) / 2;
@@ -266,6 +290,15 @@ static void band_antidiag(BandJob<T>& job) {
 
 template <class T, bool Sat, bool Linear, bool Codes>
 [[gnu::always_inline]] static inline void band_dispatch_sub(BandJob<T>& job) {
+#if defined(__x86_64__) && defined(__SSE2__)
+    if constexpr (Codes && stdx::native_simd<T>::size() >= 8)
+        if (job.nt) {
+            if (job.sub == 1)      band_antidiag<T, Linear, true, 1, Sat, true>(job);
+            else if (job.sub == 2) band_antidiag<T, Linear, true, 2, Sat, true>(job);
+            else                   band_antidiag<T, Linear, true, 0, Sat, true>(job);
+            return;
+        }
+#endif
     if (job.sub == 1)      band_antidiag<T, Linear, Codes, 1, Sat>(job);
     else if (job.sub == 2) band_antidiag<T, Linear, Codes, 2, Sat>(job);
     else                   band_antidiag<T, Linear, Codes, 0, Sat>(job);

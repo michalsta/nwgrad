@@ -107,13 +107,18 @@ using BVec = std::vector<unsigned char, AlignedAllocator<unsigned char>>;
 // without it row i of the three shares whatever offsets the allocator gave them (above 2 MiB,
 // 2 MiB-aligned: one offset), and a 4-way L1D (Piledriver) thrashed on them.  place(line)
 // takes effect at the next resize(); -1 (the default) is plain placement, no slack.  The
-// contents are preserved across resize() and placement changes, as a vector's are.
+// contents are preserved across resize() and placement changes, as a vector's are --
+// unless the caller passes keep = false, as a fill that overwrites the whole table must:
+// the lines depend on the row stride, so they change from pair to pair, and preserving
+// meant a memmove of the largest size the buffer ever had (after one inter-pair group, W
+// pairs' tables) before every fill.  wloczykij, int16 DNA L185 Scores own fills with 4 % of
+// the batch in shared groups: 1.5-1.7x the time of the same fills with none.
 template <class T>
 class PlacedVec {
 public:
     using value_type = T;
     void place(int line) noexcept { line_ = line; }
-    void resize(std::size_t n) {
+    void resize(std::size_t n, bool keep = true) {
         const std::size_t slack = line_ < 0 ? 0 : 4096 / sizeof(T);
         const std::size_t old_off = off_, old_n = n_;
         if (v_.size() < n + slack) v_.resize(n + slack);
@@ -122,7 +127,7 @@ public:
             const std::size_t at = reinterpret_cast<std::uintptr_t>(v_.data()) % 4096;
             off = ((static_cast<std::size_t>(line_) * 64 + 4096 - at) % 4096) / sizeof(T);
         }
-        if (off != old_off && old_n)
+        if (keep && off != old_off && old_n)
             std::memmove(v_.data() + off, v_.data() + old_off, old_n * sizeof(T));
         off_ = off; n_ = n;
     }

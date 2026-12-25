@@ -1818,6 +1818,9 @@ NB_MODULE(nwgrad_ext, m) {
     // The adaptive band's counters (tests, sweeps): (tried, proved, declined, band fills,
     // band cells, the table cells of the problems tried, the last proved half-width, the
     // problems the unit-cost tier scored).
+    m.def("_band_path_max_frac", [](bool linear, int tclass, int workers, bool shared_core) {
+              return band_path_max_frac(linear, tclass, workers, shared_core);
+          }, nb::arg("linear"), nb::arg("tclass"), nb::arg("workers"), nb::arg("shared_core") = false);
     m.def("_band_stats", [](bool reset, nb::handle count) {
               BandStats& st = band_stats();
               if (!count.is_none()) st.on.store(nb::cast<bool>(count));
