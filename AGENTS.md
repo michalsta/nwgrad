@@ -4657,17 +4657,22 @@ of 3 % of the table, and the integer types, which had no rule, were losing on wi
 
   | 6 workers | L3000 | L6000 | L10000 |
   |---|---|---|---|
-  | affine float32 | 0.06 / 0.10 / 0.19 / 0.36 / 0.51 / 0.92 | 0.04 / 0.12 / 0.30 / 0.56 / 0.67 / 1.01 | 0.03 / 0.13 / 0.26 / 0.53 / 0.75 / 1.00 |
-  | affine double | 0.06 / 0.12 / 0.23 / 0.41 / 0.58 / 0.91 | 0.05 / 0.13 / 0.29 / 0.53 / 0.79 / 1.01 | 0.04 / 0.14 / 0.29 / 0.73 / 0.71 / 1.00 |
-  | affine int32 | 0.16 / 0.20 / 0.37 / 0.62 / 0.86 / 1.01 | 0.03 / 0.09 / 0.27 / 0.34 / 0.43 / 0.56 | 0.03 / 0.12 / 0.21 / 0.30 / 0.41 / 0.75 |
-  | linear float32 | 0.13 / 0.17 / 0.25 / 0.40 / 0.50 / 0.91 | 0.09 / 0.18 / 0.57 / 0.80 / 0.80 / 1.01 | 0.07 / 0.32 / 0.51 / 0.75 / 0.90 / 1.00 |
-  | linear double | 0.09 / 0.15 / 0.24 / 0.37 / 0.46 / 0.72 | 0.06 / 0.14 / 0.35 / 0.56 / 0.67 / 0.91 | 0.06 / 0.18 / 0.30 / 0.49 / 0.61 / 0.86 |
-  | linear int32 | 0.13 / 0.13 / 0.17 / 0.25 / 0.35 / 0.86 | 0.06 / 0.11 / 0.46 / 0.69 / 0.84 / 1.00 | 0.04 / 0.27 / 0.47 / 0.71 / 0.85 / 1.00 |
+  | affine float32 | 0.07 / 0.10 / 0.17 / 0.33 / 0.47 / 0.95 | 0.03 / 0.10 / 0.28 / 0.56 / 0.60 / 0.97 | 0.03 / 0.11 / 0.24 / 0.52 / 0.65 / 0.98 |
+  | affine double | 0.06 / 0.12 / 0.23 / 0.41 / 0.55 / 1.01 | 0.04 / 0.12 / 0.28 / 0.49 / 0.84 / 0.99 | 0.04 / 0.13 / 0.27 / 0.55 / 0.61 / 1.00 |
+  | affine int32 | 0.16 / 0.23 / 0.36 / 0.61 / 0.84 / 1.00 | 0.03 / 0.10 / 0.24 / 0.37 / 0.45 / 0.54 | 0.03 / 0.11 / 0.19 / 0.31 / 0.40 / 0.56 |
+  | linear float32 | 0.13 / 0.17 / 0.26 / 0.40 / 0.53 / 0.87 | 0.08 / 0.16 / 0.55 / 0.84 / 0.85 / 0.93 | 0.06 / 0.26 / 0.47 / 0.71 / 0.85 / 0.99 |
+  | linear double | 0.09 / 0.14 / 0.24 / 0.37 / 0.45 / 0.68 | 0.06 / 0.14 / 0.33 / 0.52 / 0.62 / 0.86 | 0.05 / 0.15 / 0.29 / 0.46 / 0.57 / 0.80 |
+  | linear int32 | 0.11 / 0.12 / 0.16 / 0.22 / 0.34 / 0.84 | 0.06 / 0.10 / 0.41 / 0.65 / 0.81 / 0.97 | 0.04 / 0.22 / 0.43 / 0.64 / 0.85 / 0.99 |
 
   Before (main `2b257f8`, the same run): L10000 affine float32 / double 0.98-1.01 from 2 %
   on and linear float32 / double from 5 % on (declined), L6000 floats 0.93-1.00 from 8 % on;
   linear int32 at 10 % / 15 % 1.03-1.05 / 1.40-1.55; affine int32 L3000 at 15 % 1.39.
-  3 and 4 workers: 0.03-1.04 (the worst an affine int32 L3000 cell at 15 %).
+  4 workers: 0.02-1.02.  12 threads on the 6 cores: 0.04-1.06; under the first version of
+  the caps (one set for 6 workers and up, a 32 MiB threshold) linear paths lost there up to
+  2.08x (float32 L3000 at 30 % of the table) -- hence the caps for workers sharing cores and
+  the 16 MiB threshold.  One thread: no rule; the band wins every cell (0.03-0.87).
+  nighthaven suite 7883 passed, `fuzz_band.py 600` (sse2 / sse4 / avx2) 0 differ.
+
 **Not done / open** (TODO.md): AVX-512 and NEON untimed for the final kernel (spot, M1,
 the first int32-lane form only: linear L10000 1.9x, affine 3.0x, affine L1000 0.79 --
 hence off on AArch64); a batch's float32
