@@ -1090,13 +1090,20 @@ inline double band_path_max_frac(bool linear, int tclass, int workers, bool shar
     const double t = workers >= 6 ? 1.0 : (workers - 3) / 3.0;
     return (kBandPathPct3[k] + t * (kBandPathPct6[k] - kBandPathPct3[k])) / 100.0;
 }
-// Affine integer paths under kBandAffineIntNarrowLong residues, whatever the table's size:
-// the full fill runs in int16 lanes there (the narrowing) and with every core busy the
-// band loses earlier (DNA L3000, 6 workers: 30 % of the table 0.86-0.88, 44 % 1.22-1.36;
-// 3 workers 44 % 0.94; one thread 0.81).  The cap at 6 workers and up, interpolated from
-// none at 3.
+// Affine integer paths of kBandAffineIntNarrowFrom .. kBandAffineIntNarrowLong residues,
+// whatever the table's size: the full fill runs in int16 lanes there (the narrowing) and
+// with every core busy the band loses once it is wide.  nighthaven, DNA, forced band / off,
+// by the band's share of the table (int16 / int32 / int64 alike, sums equal): 6 workers
+// L3000 30 % 0.70-0.71, 38 % 0.89-0.92, 44 % 1.08-1.11; L2500 38 % 0.84-0.86, 44 % 0.96-0.98;
+// 12 threads L3000 44 % 1.03-1.05, L2500 44 % 1.02-1.07; 4 workers never lose (L3000 44 %
+// 0.91-0.97).  Below L2500 the band wins at every share measured, to 48 % (6 workers: L1000
+// 40-47 % 0.68-0.77, L1500 46 % 0.84-0.86, L2000 45 % 0.85-0.86): no cap there.  (The first
+// form capped everything under 4000 residues at 36 %, from L3000 alone, and cost the fleet's
+// DNA L1000 affine path cell at 6 threads 1.38x: 7.7 -> 10.8 ms.)  The cap at 6 workers and
+// up, interpolated from none at 3.
+inline constexpr int kBandAffineIntNarrowFrom = 2500;
 inline constexpr int kBandAffineIntNarrowLong = 4000;
-inline constexpr int kBandAffineIntNarrowPct6 = 36;
+inline constexpr int kBandAffineIntNarrowPct6 = 41;
 inline double band_affine_int_narrow_frac(int workers) noexcept {
     if (workers <= 3) return 1e300;
     const double t = workers >= 6 ? 1.0 : (workers - 3) / 3.0;

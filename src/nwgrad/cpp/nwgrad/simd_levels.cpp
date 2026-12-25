@@ -693,7 +693,7 @@ int band_run(BandReq& q, double& score) {
         if (want_path && mode != 2 &&
             frac(w1) * full_cells * static_cast<double>(std::max(1, q.workers)) > static_cast<double>(kBandCodeCacheBytes))
             lim = std::min(lim, band_path_max_frac(q.linear != 0, std::is_integral_v<T> ? 2 : sizeof(T) == 8 ? 1 : 0, q.workers, q.shared_core != 0));
-        if (want_path && mode != 2 && std::is_integral_v<T> && !q.linear && mn < kBandAffineIntNarrowLong)
+        if (want_path && mode != 2 && std::is_integral_v<T> && !q.linear && mn >= kBandAffineIntNarrowFrom && mn < kBandAffineIntNarrowLong)
             lim = std::min(lim, band_affine_int_narrow_frac(q.workers));
         if (spent + frac(w1) <= lim) { w_final = w1; sfin = fill(w1, want_path); break; }
         // The lower bound may be the probe's fault (a band too narrow for the true path):

@@ -4642,8 +4642,12 @@ of 3 % of the table, and the integer types, which had no rule, were losing on wi
   workers affine float32 / double 33 %, linear float32 / integer 24 %, linear double 33 %,
   affine integer none; at 3 workers 40 / 36 / 33 / 36 %, interpolated between, none at 1-2.
   More workers than physical cores (`BandReq::shared_core`): linear float32 13 %, double
-  18 %, integer 17 %.  Affine integer paths under 4000 residues (the full fill narrows to
-  int16 there): 36 % at 6 workers.
+  18 %, integer 17 %.  Affine integer paths of 2500-4000 residues (the full fill narrows to
+  int16 there): 41 % at 6 workers (L3000 38 % 0.89-0.92, 44 % 1.08-1.11); below L2500 the
+  band wins at every share to 48 % (L1000 40-47 % 0.68-0.77, L2000 45 % 0.85) and has no cap.
+  The first form of this rule capped everything under 4000 residues at 36 %, from L3000
+  alone; the fleet's DNA L1000 affine path cell at 6 threads caught it (7.7 -> 10.8 ms, the
+  band-off time). A cap set at one length is a cap for that length.
 - **Non-temporal code stores** (`band_store_codes`, `BandJob::nt`; x86-64, kernels of 8
   lanes or more): one sequential stream along the anti-diagonal, no read-for-ownership.
   Forced on / off, band time: one thread 1.02-2.0 (never worth it); 6 workers L10000 at
