@@ -185,6 +185,10 @@ M1 (NEON). All builds use release-wheel compiler flags.
   double affine, 8 threads: 2984 → 161 MB). float32 soft pass: 0.78–1.00 on AVX2, and
   0.35–1.01 on SSE4 and NEON. Training loops that never read the guide: 0.68–0.80
   (AVX2) and 0.67–0.75 (M1).
+- **Soft gradients of short pairs** (the shared soft pass, alphabets of up to 8 letters):
+  the per-letter masks are applied with one AND where each cost a compare and a blend, and
+  built several columns at a time on x86. A soft training step on 22 x 50 pairs takes
+  0.87–0.94× the time on AVX2 and 0.94–0.98× at SSE4. Results are bit-identical.
 - **Wheel compiler (gcc) codegen fixes:** over 116 protein cells on AVX2, geometric
   mean speed 1.04×. Integer score-only gained 14–20 %.
 

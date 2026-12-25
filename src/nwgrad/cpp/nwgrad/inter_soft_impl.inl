@@ -57,6 +57,13 @@
 // Outputs (log Z, counts, gaps) stay double.
 #define NWGRAD_IS_LANES using ivd = typename IVT<SF>::v; using ivl = typename IVT<SF>::l; constexpr int IW = IVT<SF>::W; (void)IW
 
+// The letter masks IW columns at a time (below): off on AArch64, where gcc builds the byte
+// transpose lane by lane (as InterCommon's kMaskBlocks).
+#if defined(__ARM_NEON)
+inline constexpr bool kSoftMaskBlocks = false;
+#else
+inline constexpr bool kSoftMaskBlocks = true;
+#endif
 // The flushed products of a FINISHED row, counted from the stored rows and tables (as
 // soft_kernel_impl.inl's sp_count_*, per lane): run by the float32 kernels only, for a
 // row whose worst case (simd_levels.hpp, sp_loss_products_max) could eat into the
@@ -177,13 +184,36 @@ ivl* cokv = eqm + static_cast<size_t>(w2) * 8;
 ivl* endv = cokv + w2;
 ivd* trow = reinterpret_cast<ivd*>(endv + w2);
 (void)trow;
-for (int j = 1; j <= n; ++j)
-    for (int c = 0; c < nm; ++c) {
-        ivl v;
-        for (int l = 0; l < IW; ++l)
-            v[l] = ((!Rag || j <= J.nb[l]) && J.b[l][j - 1] == c) ? -1 : 0;
-        eqm[static_cast<size_t>(j) * na + c] = v;
+{
+    int jb = 1;   // the first column not built yet
+    if constexpr (kSoftMaskBlocks && IW >= 4) {
+        // IW columns at a time: each lane's IW residues in one load, the block transposed in
+        // registers (as InterCommon's bit masks), a compare per letter.  Whole blocks inside
+        // every lane's B only; the rest lane by lane.  (The lane-by-lane build was 3 % of a
+        // 22 x 50 float32 soft step's instructions at AVX2.)
+        typedef unsigned char u8v __attribute__((vector_size(IW)));
+        int nmin = n;
+        if constexpr (Rag) for (int l = 0; l < IW; ++l) nmin = std::min(nmin, J.nb[l]);
+        if (nm > 0)
+        for (; jb + IW - 1 <= nmin; jb += IW) {
+            u8v r[IW];
+            for (int l = 0; l < IW; ++l) std::memcpy(&r[l], J.b[l] + (jb - 1), IW);
+            ivtranspose<u8v, IW>(r);
+            for (int t = 0; t < IW; ++t) {
+                const ivl wv = __builtin_convertvector(r[t], ivl);
+                ivl* e = eqm + static_cast<size_t>(jb + t) * na;
+                for (int c = 0; c < nm; ++c) e[c] = (wv == c);
+            }
+        }
     }
+    for (int j = jb; j <= n; ++j)
+        for (int c = 0; c < nm; ++c) {
+            ivl v;
+            for (int l = 0; l < IW; ++l)
+                v[l] = ((!Rag || j <= J.nb[l]) && J.b[l][j - 1] == c) ? -1 : 0;
+            eqm[static_cast<size_t>(j) * na + c] = v;
+        }
+}
 // Ragged: cok[j] = lanes whose B reaches column j; endc[j] = lanes whose B ends there.
 const ivl* cok = nullptr; const ivl* endc = nullptr;
 if constexpr (Rag) {
@@ -226,7 +256,7 @@ auto fill_E = [&](int i) {
         for (int j = 1; j <= n; ++j) {
             ivd s = z;
             const ivl* mk = eqm + static_cast<size_t>(j) * nn;
-            for (int c = 0; c < nn; ++c) s = ivsel(mk[c], P[c], s);
+            for (int c = 0; c < nn; ++c) s = (ivd)((ivl)s | (ivl)ivand0(mk[c], P[c]));   // one letter a lane
             E[j] = s;
         }
     };
@@ -253,9 +283,9 @@ auto rescale = [&](ivd* r0, ivd* r1, ivd* r2, ivd* tot, ivd mx) -> ivd {
         else if (v > 0.0 && (v > SoftRange<SF>::win || v < SF(1) / SoftRange<SF>::win)) k = std::ilogb(v);
         kv[l] = k;
         any |= (k != 0);
-        sc[l] = isp_ldexp(SF(1), -k);
     }
     if (!any) return mx;
+    for (int l = 0; l < IW; ++l) sc[l] = isp_ldexp(SF(1), -kv[l]);
     for (int j = 0; j <= n; ++j) { r0[j] *= sc; r1[j] *= sc; r2[j] *= sc; }
     if (tot) for (int j = 0; j <= n; ++j) tot[j] *= sc;
     return mx * sc;
@@ -270,7 +300,7 @@ else {
     for (int j = 2; j <= n; ++j) FY[j] = FY[j - 1] * ea;
 }
 if constexpr (Rag)
-    for (int j = 0; j <= n; ++j) { FM[j] = ivsel(cok[j], FM[j], z); FY[j] = ivsel(cok[j], FY[j], z); }
+    for (int j = 0; j <= n; ++j) { FM[j] = ivand0(cok[j], FM[j]); FY[j] = ivand0(cok[j], FY[j]); }
 for (int l = 0; l < IW; ++l) S[l] = 0;
 {
     ivd s = z, mx = z;
@@ -298,7 +328,7 @@ for (int i = 1; i <= M; ++i) {
         ivd mv = tq[j - 1] * E[j] + fr;
         ivd xv = (pM[j] + pY[j]) * ob + pX[j] * eb;
         ivd yv = (lm + lx) * oa + ly * ea;
-        if constexpr (Rag) { mv = ivsel(cok[j], mv, z); xv = ivsel(cok[j], xv, z); yv = ivsel(cok[j], yv, z); }
+        if constexpr (Rag) { mv = ivand0(cok[j], mv); xv = ivand0(cok[j], xv); yv = ivand0(cok[j], yv); }
         rM[j] = mv; rX[j] = xv; rY[j] = yv;
         lm = mv; lx = xv; ly = yv;
         const ivd t = mv + xv + yv;
@@ -392,7 +422,7 @@ for (int i = M; i >= 0; --i) {
         const ivd h = c * oa;
         ivd y = b1 + ea * c;
         ivd mv = b1 + h, xv = b2 + h;
-        if constexpr (Rag) { mv = ivsel(cok[j], mv, z); xv = ivsel(cok[j], xv, z); y = ivsel(cok[j], y, z); }
+        if constexpr (Rag) { mv = ivand0(cok[j], mv); xv = ivand0(cok[j], xv); y = ivand0(cok[j], y); }
         cM[j] = mv; cX[j] = xv; cY[j] = y;
         c = y;
         mx = ivmax(mx, mv + xv + y);
@@ -423,7 +453,7 @@ for (int i = M; i >= 0; --i) {
                 const ivd t = (qM[j - 1] + qX[j - 1] + qY[j - 1]) * Ec[j] * mv;
                 if (big) trow[j] = t;
                 const ivl* mk = eqm + static_cast<size_t>(j) * k;
-                for (int cc = 0; cc < k; ++cc) acc[cc] += ivsel(mk[cc], t, z);
+                for (int cc = 0; cc < k; ++cc) acc[cc] += ivand0(mk[cc], t);
         }
         };
         if (nm == 4) cols(std::integral_constant<int, 4>{});
@@ -572,13 +602,36 @@ ivl* cokv = eqm + static_cast<size_t>(w2) * 8;
 ivl* endv = cokv + w2;
 ivd* trow = reinterpret_cast<ivd*>(endv + w2);
 (void)trow;
-for (int j = 1; j <= n; ++j)
-    for (int c = 0; c < nm; ++c) {
-        ivl v;
-        for (int l = 0; l < IW; ++l)
-            v[l] = ((!Rag || j <= J.nb[l]) && J.b[l][j - 1] == c) ? -1 : 0;
-        eqm[static_cast<size_t>(j) * na + c] = v;
+{
+    int jb = 1;   // the first column not built yet
+    if constexpr (kSoftMaskBlocks && IW >= 4) {
+        // IW columns at a time: each lane's IW residues in one load, the block transposed in
+        // registers (as InterCommon's bit masks), a compare per letter.  Whole blocks inside
+        // every lane's B only; the rest lane by lane.  (The lane-by-lane build was 3 % of a
+        // 22 x 50 float32 soft step's instructions at AVX2.)
+        typedef unsigned char u8v __attribute__((vector_size(IW)));
+        int nmin = n;
+        if constexpr (Rag) for (int l = 0; l < IW; ++l) nmin = std::min(nmin, J.nb[l]);
+        if (nm > 0)
+        for (; jb + IW - 1 <= nmin; jb += IW) {
+            u8v r[IW];
+            for (int l = 0; l < IW; ++l) std::memcpy(&r[l], J.b[l] + (jb - 1), IW);
+            ivtranspose<u8v, IW>(r);
+            for (int t = 0; t < IW; ++t) {
+                const ivl wv = __builtin_convertvector(r[t], ivl);
+                ivl* e = eqm + static_cast<size_t>(jb + t) * na;
+                for (int c = 0; c < nm; ++c) e[c] = (wv == c);
+            }
+        }
     }
+    for (int j = jb; j <= n; ++j)
+        for (int c = 0; c < nm; ++c) {
+            ivl v;
+            for (int l = 0; l < IW; ++l)
+                v[l] = ((!Rag || j <= J.nb[l]) && J.b[l][j - 1] == c) ? -1 : 0;
+            eqm[static_cast<size_t>(j) * na + c] = v;
+        }
+}
 // Ragged: cok[j] = lanes whose B reaches column j; endc[j] = lanes whose B ends there.
 const ivl* cok = nullptr; const ivl* endc = nullptr;
 if constexpr (Rag) {
@@ -617,7 +670,7 @@ auto fill_E = [&](int i) {
         for (int j = 1; j <= n; ++j) {
             ivd sv = z;
             const ivl* mk = eqm + static_cast<size_t>(j) * nn;
-            for (int c = 0; c < nn; ++c) sv = ivsel(mk[c], P[c], sv);
+            for (int c = 0; c < nn; ++c) sv = (ivd)((ivl)sv | (ivl)ivand0(mk[c], P[c]));   // one letter a lane
             E[j] = sv;
         }
     };
@@ -637,9 +690,9 @@ auto rescale = [&](ivd* r, ivd mx) -> ivd {   // mx by value: see the affine ker
         else if (v > 0.0 && (v > SoftRange<SF>::win || v < SF(1) / SoftRange<SF>::win)) k = std::ilogb(v);
         kv[l] = k;
         any |= (k != 0);
-        sc[l] = isp_ldexp(SF(1), -k);
     }
     if (!any) return mx;
+    for (int l = 0; l < IW; ++l) sc[l] = isp_ldexp(SF(1), -kv[l]);
     for (int j = 0; j <= n; ++j) r[j] *= sc;
     return mx * sc;
 };
@@ -647,7 +700,7 @@ auto rescale = [&](ivd* r, ivd mx) -> ivd {   // mx by value: see the affine ker
 // ── Forward ──
 if (local || glocal) { for (int j = 0; j <= n; ++j) F[j] = one; }
 else { F[0] = one; for (int j = 1; j <= n; ++j) F[j] = F[j - 1] * ea; }
-if constexpr (Rag) for (int j = 0; j <= n; ++j) F[j] = ivsel(cok[j], F[j], z);
+if constexpr (Rag) for (int j = 0; j <= n; ++j) F[j] = ivand0(cok[j], F[j]);
 for (int l = 0; l < IW; ++l) S[l] = 0;
 {
     ivd sv = z, mx = z;
@@ -667,7 +720,7 @@ for (int i = 1; i <= M; ++i) {
     ivd sv = lv, mx = lv;
     for (int j = 1; j <= n; ++j) {
         lv = p[j - 1] * E[j] + p[j] * eb + fr + lv * ea;
-        if constexpr (Rag) lv = ivsel(cok[j], lv, z);
+        if constexpr (Rag) lv = ivand0(cok[j], lv);
         r[j] = lv; sv += lv; mx = ivmax(mx, lv);
     }
     mx = rescale(r, mx);
@@ -740,7 +793,7 @@ for (int i = M; i >= 0; --i) {
         ivd b = (En ? En[j + 1] * nxt[j + 1] : z) + nxt[j] * ebn + init + ea * c;
         if constexpr (Rag) {
             if (!local && !glocal) b = ivsel(top & endc[j], one, b);
-            b = ivsel(cok[j], b, z);
+            b = ivand0(cok[j], b);
         } else if (!local && !glocal && j == n) b = ivsel(top, one, b);
         cur[j] = b; c = b;
         mx = ivmax(mx, b);
@@ -757,7 +810,7 @@ for (int i = M; i >= 0; --i) {
                 const ivd t = q[j - 1] * Ec[j] * b;
                 if (big) trow[j] = t;
                 const ivl* mk = eqm + static_cast<size_t>(j) * k;
-                for (int cc = 0; cc < k; ++cc) acc[cc] += ivsel(mk[cc], t, z);
+                for (int cc = 0; cc < k; ++cc) acc[cc] += ivand0(mk[cc], t);
             }
         }
     }
