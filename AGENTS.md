@@ -3512,12 +3512,15 @@ table) and leaves every result bit for bit; items 1-4 are AVX2's, item 5 the SSE
    (8 int16 lanes): wloczykij DNA Global L120 1.06, L160 1.42, L200 2.77, L250 7.08, one
    thread L250 1.73, L400 3.46; nighthaven DNA Global L160 1.32, L250 1.90, protein L160
    1.54; and the default shared at every one of those lengths.  `kInt64NarrowGroupKbSse` =
-   400 KiB (L91).  int16 (`kGateCapsSse4`, `i16.group_kb` 1024 -> 1536 KiB, L147 -> L180):
-   shared / own at L160 wloczykij DNA 0.70-0.81, protein 0.87-1.03; nighthaven DNA
-   0.72-0.76; at L200 wloczykij 1.22-1.78, nighthaven 0.79-1.08 -- so the budget stops
-   between what both win and where Piledriver loses.  SSE2's table is unchanged
-   (unmeasured); so is one thread, where the two hosts disagree (nighthaven's shared int16
-   fill wins to L400, 0.84-0.95; wloczykij's loses from L250-L300).
+   400 KiB (L91).  int16 over small alphabets with several threads at SSE4:
+   `kSmallI16GroupKbSse4` = 1280 KiB (L163; the table's 1024 is L147).  A blanket 1536 KiB
+   was tried first and withdrawn: on wloczykij, once the Scores tables were no longer
+   shifted before each fill (#82; that fault had made every mixed int16 batch there
+   1.5-1.7x slower and hid the real crossover), DNA at 1536 / 1024 read L150 0.79-0.94,
+   L170 0.80-0.95, L185 0.94-1.04, L200 1.03-1.08, but protein Global L150-L185 1.05-1.15
+   -- nighthaven forced to sse4 had every one of those winning.  The two kinds of SSE4
+   host disagree past L165; Piledriver is the one that runs SSE4 by default.  SSE2's table
+   and one thread are unchanged.
 - Protein int16 / int32 and every float cell: unchanged, within one length step of their
   crossovers (6 threads protein int16 Global L100-L120 shares at 1.09-1.20, Local 0.89-1.00:
   one budget for both modes; left).

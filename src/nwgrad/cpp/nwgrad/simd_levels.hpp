@@ -1482,14 +1482,6 @@ inline constexpr GateLevelCaps kGateCapsSse4 = [] {
     // float32 Global over <= 8 letters (2026-12-24, below): the own striped kernels win
     // without the band here, related and unrelated pairs alike.
     c.f32.score_small_global = 70000; c.f32_small_global_lin = 8000;
-    // int16's shared affine fill with several threads (2026-12-25; hard affine, pairs of
-    // L +-10 %, shared / own): wloczykij (Piledriver), 8 threads on one node: DNA L140
-    // 0.67-0.71, L160 0.70-0.81, L200 1.22-1.55; protein L140 0.85-0.97, L160 0.87-1.03,
-    // L200 1.46-1.78.  nighthaven forced to sse4, 6 threads: DNA L160 0.72-0.76, L200
-    // 0.79-0.84, L250 0.92-1.12; protein L160 0.83-1.01, L200 0.92-1.08.  1024 KiB ended
-    // at L147 (default / best 1.11-1.57 at L140-L160 on wloczykij, 1.18-1.36 at L160 on
-    // nighthaven); 1536 KiB is L180, between what both hosts win and where Piledriver loses.
-    c.i16.group_kb = 1536;
     return c;
 }();
 inline constexpr GateLevelCaps kGateCapsSse2 = [] {
@@ -1658,6 +1650,7 @@ inline constexpr size_t kInterSmtBudget16 = 9;
 // lost 1.09-1.33 at L200-L400); Local keeps the 16 MiB.  Protein int16 is unchanged
 // (shared / own 6 threads L100 0.89-1.09, L120 1.00-1.20).  Other levels: unmeasured, off.
 inline constexpr uint32_t kSmallI16GroupKb = 2560;
+inline constexpr uint32_t kSmallI16GroupKbSse4 = 1280;
 // An int64 batch's narrow groups run at int32 lanes, but an int64 pair's OWN fill narrows
 // twice (Aligner::narrow_viterbi_, chained) and runs at int16 lanes wherever int16 holds the
 // pair: there the group loses early.  nighthaven AVX2, 2026-12-25, hard affine, narrow group
@@ -1770,6 +1763,16 @@ inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W,
         if (!single) kb = std::max<size_t>(kb, kSmallI16GroupKb);
         else if (global_mode) kb = kSmallI16GroupKb;
     }
+    // SSE4, int16 over small alphabets, several threads: 1280 KiB (L163 at 8 lanes) for the
+    // table's 1024 (L147).  wloczykij (Piledriver), 8 threads on one node, with the Scores
+    // tables no longer shifted (PlacedVec keep = false), DNA +-10 % batches, default at
+    // 1536 KiB / at 1024: L150 0.79-0.94, L170 0.80-0.95, L185 0.94-1.04, L200 1.03-1.08; so
+    // the win ends near L180 and the budget stops short of it.  nighthaven forced to sse4, 6
+    // threads: shared / own L160 0.72-0.76.  Protein is NOT raised: on wloczykij its Global
+    // shared fill loses already at L150-L185 (1.05-1.15 of own).
+    if (small_alpha && affine && !single && std::is_same_v<T, std::int16_t> &&
+        level == static_cast<int>(SimdLevel::Sse4))
+        kb = std::max<size_t>(kb, kSmallI16GroupKbSse4);
     if (shared_core && !single) kb = kb * kInterSmtBudget16 / 16;
     // A double pair whose own fill is Grid (grid_float_min_rows; the caller says so), one
     // thread: the own fill crosses the shared one earlier than against Pointers.  nighthaven
