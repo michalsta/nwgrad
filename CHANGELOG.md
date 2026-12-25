@@ -15,10 +15,6 @@ under [Changed defaults](#changed-defaults-results-can-differ-from-07).
 
 Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 
-- **CPUs with a narrow L1 cache (AMD Bulldozer / Piledriver, some VMs): the `scores` fill,
-  which int16 `auto` uses for short pairs, no longer moves stale tables before each pair**
-  (results unchanged): about 9 % on such batches, and 1.5-1.7x where a batch also had a
-  few shared groups.
 - **`SeqPairBatch.add_many()` is removed** (deprecated in 0.7.0). Give the pairs to the
   constructor: `SeqPairBatch(seqs_a, seqs_b, params, n_threads=..., gap_model=...,
   mode=..., grad_mode=..., tracks=...)`. A batch can no longer grow, and it holds one
@@ -200,6 +196,10 @@ M1 (NEON). All builds use release-wheel compiler flags.
   Linear gaps likewise for double (from 150-200 rows: 1.1-1.7x) and float32 Local (from
   250). Gate `grid_float_min_rows` (`nwgrad._tuning`); a non-default `hb_cutoff` is
   honoured as before.
+- **CPUs with a narrow L1 cache (AMD Bulldozer / Piledriver, some VMs): the `scores` fill,
+  which int16 `auto` uses for short pairs, no longer moves stale tables before each pair**
+  (results unchanged): about 9 % on such batches, and 1.5-1.7x where a batch also had a
+  few shared groups.
 
 ### Platforms and packaging
 
