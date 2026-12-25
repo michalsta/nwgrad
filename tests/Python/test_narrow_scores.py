@@ -19,6 +19,9 @@ CLS = {"int16": nwgrad.SeqPairBatchInt16, "int32": nwgrad.SeqPairBatchInt32,
 @pytest.fixture(autouse=True)
 def _reset():
     _tuning.reset_gates()
+    # The adaptive band takes a Global problem before the narrowing (NWGRAD_BAND=2: every
+    # one), and the liveness counts below would then stay 0.
+    _tuning.set_gate("band_global", 0)
     E._narrow_scores_stats(reset=True, count=False)
     yield
     _tuning.reset_gates()

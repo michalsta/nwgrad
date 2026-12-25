@@ -104,6 +104,11 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   fill, bit for bit, and a problem the band cannot prove runs as before. Related DNA:
   2-9x on long pairs (L10000 affine score-only 6x on AVX2, 9x on NEON). Gates
   `band_global` / `NWGRAD_BAND` (0 off), `band_min_len`, `band_max_pct`.
+- **Bit-parallel edit distance inside that band tier**: a Global problem with linear gaps
+  whose scores are edit distance up to scale and offset (one match score `M`, one mismatch
+  score `X`, one gap cost `G`, `2 (M - X) == 2 G + M`: 0 / -1 / 1, 2 / -1 / 2, ...) is
+  scored 64 cells a word operation, and its path read from the same kernel. Results are
+  the full fill's bit for bit, ties included. Same gates as the band.
 - **Glocal mode** (`mode="glocal"`): global in A, local in B ("A within B"), e.g. a
   miRNA inside a target site, or a read inside a reference. It works with every
   scalar type, both gap models and the soft path, and comes with `glocal_score`,
