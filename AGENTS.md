@@ -3634,6 +3634,19 @@ threads the affine shared fill loses from L400 for the floats and int16 / int32 
 off); at L250 it shares where L250 +-10 % straddles the budget (1.14-1.22). NEON linear
 int16 / int32 with 4 threads go own at L500 (shared 0.61-0.75; 1.33-1.93 off). TODO.md.
 
+**Also measured on solace that afternoon, nothing changed.** The Grid floor for floats
+(`grid_float_min_rows`, unmeasured at AVX-512 until now): none wanted -- Grid loses to
+Pointers below the cutoff for float32 (1.05-1.55) and for affine double up to L400; only
+linear double crosses (L400 0.84-0.92), left in TODO.md.  The band's path cap (#80,
+`bandpath4.py`, 8 threads, L3000): band / off 0.21-0.41 for int32 / int64 and 0.45-0.84 for
+int16 at 8-15 % substitutions, every result equal.  The unit-cost tier (#73, `bpsweep.py`):
+default within 5 % of the tier forced, 12-40x the tier off at 2 % divergence.  The float
+score gate (#77, `fg_ab.py`, 96 cells): integration tree / week-start main 0.89-0.99, geomean
+0.96.  The competitor cells (164, solace's own losers and slow cells among them): lost 7 ->
+2 against week-start main `7e730dc`, both miRNA Global int16 paths at one thread against
+SeqAn3 (1.22-1.27, as before); nwgrad's own cells geomean 0.90 of week-start time, none
+slower than 1.05, DNA L1000-L10000 unit-cost cells 0.16-0.40.
+
 **Checks.** Routing only (a lane of a shared fill is the pair's own table).
 `test_thread_routing.py::test_avx512_budgets` / `test_neon_budgets` pin the plans.  solace
 (AVX-512, wheel built on cudak with the release flags): the Python suite 8643 passed, and

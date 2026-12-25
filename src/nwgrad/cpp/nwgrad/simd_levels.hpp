@@ -1152,6 +1152,15 @@ inline bool narrow_scores_on() noexcept {
 // Global L300 0.30 / 0.32, L400 0.28 / 0.27, L500 0.26 / 0.24 (a tie: no floor); int32 loses
 // at every length (0.16 / 0.21 at L300: its fill runs in int16 lanes).  6 threads agree.
 // So linear: double Global / Glocal 200, Local 150; float32 Local 250, Global none.
+// AVX-512 measured 2026-12-25 (solace, the same experiment, 1 and 8 threads alike; Grid at a
+// floor of 64 / Pointers, own fills): NO floor there.  Affine float32 1.34-1.55 at L100-L150,
+// 1.19-1.27 at L300, 1.05-1.08 at L500 (Local 0.99-1.01 throughout: it already runs Grid's
+// one pass); affine double 1.15-1.34 at L100-L150, 1.05-1.21 at L250-L300, 0.97-1.11 at L400,
+// 0.92-1.02 at L500.  Linear float32 1.03-1.49 everywhere; int32 1.2-2.3; linear double is the
+// one that crosses below the cutoff: L300 0.91-1.02, L400 0.84-0.92, L500 0.76-0.88 -- a
+// 10-20 % gain on L400-L512 own fills, not taken: with one thread the shared fill still
+// beats that Grid there (0.65-0.74 of Pointers), and the kGridOwnGroupKb1 rule below would
+// send those pairs away from it (TODO.md).
 inline std::atomic<int64_t>& grid_float_gate() noexcept {
     static std::atomic<int64_t> v{kGateUnset};
     return v;
