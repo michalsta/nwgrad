@@ -79,6 +79,10 @@ template <class V> [[gnu::always_inline]] static inline V ivmax(V a, V b) noexce
 // the pair into a max (rb = rb < v ? v : rb) or skip the compare by itself, and forcing the
 // blend there cost the protein (gather) fills 2-6 % on nighthaven (AVX2, 2026-11-05).
 template <class L, class V> [[gnu::always_inline]] static inline V ivsel(L m, V a, V b) noexcept { return m ? a : b; }
+// m ? v : +0 for a mask m of 0 / -1 lanes, as one AND: the same bits.  `m ? v : z` on a
+// mask LOADED FROM MEMORY is a compare against zero and an andn (gcc: m ? a : b means
+// m != 0; see ivblend), which the soft kernels paid per letter and cell.
+template <class L, class V> [[gnu::always_inline]] static inline V ivand0(L m, V v) noexcept { return (V)((L)v & m); }
 template <class L, class V> [[gnu::always_inline]] static inline V ivblend(L m, V a, V b) noexcept {
     static_assert(sizeof(L) == sizeof(V));
     using E [[maybe_unused]] = std::remove_cvref_t<decltype(a[0])>;

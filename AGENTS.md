@@ -4237,6 +4237,41 @@ down, full and banded; `test_temperature_low_limit` runs T = 0.02 in range.
   eligible for interpair grouping only when soft; the plan's group key now includes the
   gap model.
 
+**The shared soft pass's masks (branch `perf/soft-masks`, 2026-12-25).** An instruction
+profile of a soft step on 22 x 50 pairs (untracked local affine float32, 100k Manakov
+pairs, AVX2: 25309 instructions and 7035 cycles a pair, 173 instructions per vector cell,
+IPC 3.6: instruction-bound, not chain-bound) put three things in view, all bit-identical
+to change (1152 hashed configurations on nighthaven at sse2 / sse4 / avx2 and 864 on cudak
+equal to main's):
+- **`ivsel` on a mask loaded from memory** is a compare against zero and an andn
+  (`m ? v : z` means m != 0 to gcc; the hard kernels' `ivblend` note).  The per-letter
+  count sums (`acc[c] += ...`, four a cell), the ragged column masks and the row's weight
+  select now take `ivand0` (one AND with the mask as its memory operand); the weights OR
+  the selected letters (the masks are one letter a lane).
+- **The letter masks** (`eqm`, column x letter) were built lane by lane, 3 % of the step's
+  instructions; on x86 from 4 lanes they are built IW columns at a time (`kSoftMaskBlocks`:
+  the block transposed in registers as `InterCommon`'s `kMaskBlocks`, a compare per letter).
+- **`rescale`** built its per-lane scale vector before knowing that any lane needed one.
+nighthaven, the step (set_params + score_and_grad + scores + weighted_grad), new / main,
+alternated processes, control arm 0.986-1.046 (6 threads) and 0.996-1.003 (1 thread):
+
+| step | AVX2, 1 thread | AVX2, 6 threads | sse4 level, 1 thread |
+|---|---|---|---|
+| untracked local affine float32 | 0.920 | 0.943 | 0.943 |
+| untracked global affine float32 | 0.920 | 0.943 | 0.939 |
+| untracked glocal linear float32 | 0.896 | 0.905 | 0.951 |
+| untracked local linear float32 | 0.916 | 0.923 | 0.957 |
+| untracked local affine double | 0.929 | 0.944 | 0.950 |
+| untracked glocal linear double | 0.871 | 0.879 | 0.980 (2 lanes: no blocks) |
+| tracked glocal linear float32 | 0.936 | 0.947 | 0.972 |
+| tracked local affine float32 | 0.926 | 0.956 | 0.953 |
+
+Local affine float32, a pair: instructions 25309 -> 23705, cycles 7035 -> 6440.  Not timed:
+AVX-512 (16 float32 lanes take the blocks too) and NEON (blocks off, the ANDs apply).
+`tests/Python/test_soft_mask_blocks.py` (every B length around a block edge, uniform and
+ragged groups, tracked, each level, against the pair's own pass); a planted wrong letter
+past the first block fails every case that takes the blocks.
+
 **Measured — Manakov** (`tools/bench_soft.py`, 100k pairs of `manakov_fit_rc.tsv` sampled
 with seed 0, DiscrimAlign's fitted local DNA matrix, affine gaps 1.0/0.5, linear 1.2147,
 double; µs/pair, best of 3; ratio = soft / hard `interpair`+`pointers`; soft also
