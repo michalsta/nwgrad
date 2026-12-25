@@ -1684,6 +1684,14 @@ inline uint32_t int64_narrow_group_kb(int level) noexcept {
 #endif
     return 0;
 }
+inline bool level_is_sse4(int level) noexcept {   // SimdLevel has no SSE levels on AArch64
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    return level == static_cast<int>(SimdLevel::Sse4);
+#else
+    (void)level;
+    return false;
+#endif
+}
 template <class T> constexpr bool small_i16_group_level(int level) noexcept {
 #if !(defined(__aarch64__) || defined(_M_ARM64))
     return std::is_same_v<T, std::int16_t> && level == static_cast<int>(SimdLevel::Avx2);
@@ -1770,8 +1778,7 @@ inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W,
     // the win ends near L180 and the budget stops short of it.  nighthaven forced to sse4, 6
     // threads: shared / own L160 0.72-0.76.  Protein is NOT raised: on wloczykij its Global
     // shared fill loses already at L150-L185 (1.05-1.15 of own).
-    if (small_alpha && affine && !single && std::is_same_v<T, std::int16_t> &&
-        level == static_cast<int>(SimdLevel::Sse4))
+    if (small_alpha && affine && !single && std::is_same_v<T, std::int16_t> && level_is_sse4(level))
         kb = std::max<size_t>(kb, kSmallI16GroupKbSse4);
     if (shared_core && !single) kb = kb * kInterSmtBudget16 / 16;
     // A double pair whose own fill is Grid (grid_float_min_rows; the caller says so), one
