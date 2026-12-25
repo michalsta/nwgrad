@@ -516,3 +516,7 @@ Open before it can go in:
 - **The band's signed zero** (found by fuzz_band, older than the tier): match 0, mismatch -0.0,
   gaps 0, float32 linear, grid: the band returns -0.0 where the full fill returns +0.0
   (seed 202, batch 3021 of the fuzzer at 5ede109).
+- **The shared linear fill's cell caps against the Grid own fill** (2026-12-25): with linear
+  float pairs of 150-512 rows now on Grid, double DNA at 6 threads loses on the shared fill
+  from about L250 (0.64-0.93 ns per cell against 0.52-0.58) where the caps still share;
+  float32 DNA still wins shared (0.21).  Re-sweep `inter_linear_*` for double.

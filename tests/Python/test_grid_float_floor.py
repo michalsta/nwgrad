@@ -34,11 +34,14 @@ def _pairs(rng, kind, n, lo, hi):
     return A, B
 
 
-def _params(kind):
+def _params(kind, gap="affine"):
+    go = 0.0 if gap == "linear" else None
     if kind == "protein":
-        return nwgrad.AlignParams(BLOSUM62, 11.0, 1.0, 11.0, 1.0)
+        return nwgrad.AlignParams(BLOSUM62, 11.0 if go is None else go, 1.0 if go is None else 4.0,
+                                  11.0 if go is None else go, 1.0 if go is None else 4.0)
     m = np.where(np.eye(4, dtype=bool), 2.0, -4.0)      # many ties
-    return nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet="ACGT"), 4.0, 2.0, 4.0, 2.0)
+    return nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet="ACGT"), 4.0 if go is None else go, 2.0,
+                              4.0 if go is None else go, 2.0)
 
 
 def _run(cls, A, B, P, gm, fill, **kw):
@@ -57,14 +60,15 @@ def _run(cls, A, B, P, gm, fill, **kw):
 @pytest.mark.parametrize("dtype", list(CLS))
 @pytest.mark.parametrize("mode", ["global", "local", "glocal"])
 @pytest.mark.parametrize("kind", ["dna", "protein"])
-def test_floor_moves_no_result(dtype, mode, kind):
+@pytest.mark.parametrize("gap", ["affine", "linear"])
+def test_floor_moves_no_result(dtype, mode, kind, gap):
     rng = np.random.default_rng({"dna": 1, "protein": 2}[kind])
     A, B = _pairs(rng, kind, 14, 120, 520)
-    P = _params(kind)
+    P = _params(kind, gap)
     for lv in LEVELS:
         for fill in ("striped", "interpair"):
             for gm in ("hard", "none"):
-                kw = dict(gap_model="affine", mode=mode, kernel=lv, n_threads=2)
+                kw = dict(gap_model=gap, mode=mode, kernel=lv, n_threads=2)
                 ref = None
                 for floor in ("default", 0, 1, 300):
                     with _tuning.override(grid_float_min_rows=floor):

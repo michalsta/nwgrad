@@ -5521,8 +5521,8 @@ private:
         if (m_ <= hb_cutoff_) {
             // The floating types' own floor under the default cutoff (grid_float_min_rows,
             // simd_levels.hpp): rows and columns both, as measured on square pairs.
-            if constexpr (GM == GapModel::Affine && std::is_floating_point_v<T>) {
-                const int f = grid_float_min_rows<T>(K.level);
+            if constexpr (std::is_floating_point_v<T>) {
+                const int f = grid_float_min_rows<T>(K.level, GM == GapModel::Linear, AM == AlignMode::Local);
                 if (f <= 0 || hb_cutoff_ != kHbCutoffDefault || m_ < f || n_ < f) return false;
             } else return false;
         }

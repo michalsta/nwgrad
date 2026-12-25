@@ -1143,23 +1143,35 @@ inline bool narrow_scores_on() noexcept {
 // 200, at the levels measured (AVX2; SSE4 on the same host, see AGENTS.md); 0 = the cutoff
 // alone (AVX-512, NEON: unmeasured).  grid_float_min_rows overrides it for every level and
 // both types (0 / None: the cutoff alone).  A non-default hb_cutoff decides alone.
+// Linear gaps, the same experiment (own fill under `auto`: the H table / Grid): double
+// Global DNA L150 0.58 / 0.59, L200 0.54 / 0.51, L300 0.52 / 0.43, L500 0.47 / 0.36; double
+// Local L100 0.94 / 0.86 (protein 1.05 / 0.99), L150 0.88 / 0.69, L300 0.81 / 0.49; float32
+// Local L200 0.53 / 0.50 (protein 0.57 / 0.58), L250 0.49 / 0.42, L500 0.39 / 0.30; float32
+// Global L300 0.30 / 0.32, L400 0.28 / 0.27, L500 0.26 / 0.24 (a tie: no floor); int32 loses
+// at every length (0.16 / 0.21 at L300: its fill runs in int16 lanes).  6 threads agree.
+// So linear: double Global / Glocal 200, Local 150; float32 Local 250, Global none.
 inline std::atomic<int64_t>& grid_float_gate() noexcept {
     static std::atomic<int64_t> v{kGateUnset};
     return v;
 }
 inline constexpr int kGridFloatMinRowsF64 = 150, kGridFloatMinRowsF32 = 200;
+inline constexpr int kGridLinMinRowsF64 = 200, kGridLinMinRowsF64Local = 150, kGridLinMinRowsF32Local = 250;
 inline constexpr std::size_t kGridOwnGroupKb1 = 8192;   // inter_pair_fits
 template <class T>
-inline int grid_float_min_rows(int level) noexcept {
+inline int grid_float_min_rows(int level, bool linear = false, bool local = false) noexcept {
     const int64_t o = grid_float_gate().load(std::memory_order_relaxed);
     if (o >= 0) return o > (1 << 30) ? 0 : static_cast<int>(o);
 #if defined(__aarch64__) || defined(_M_ARM64)
     (void)level;
 #else
     if (level == static_cast<int>(SimdLevel::Avx2) || level == static_cast<int>(SimdLevel::Sse4) ||
-        level == static_cast<int>(SimdLevel::Baseline))
-        return sizeof(T) == 8 ? kGridFloatMinRowsF64 : kGridFloatMinRowsF32;
+        level == static_cast<int>(SimdLevel::Baseline)) {
+        if (!linear) return sizeof(T) == 8 ? kGridFloatMinRowsF64 : kGridFloatMinRowsF32;
+        if (sizeof(T) == 8) return local ? kGridLinMinRowsF64Local : kGridLinMinRowsF64;
+        return local ? kGridLinMinRowsF32Local : 0;
+    }
 #endif
+    (void)linear; (void)local;
     return 0;
 }
 // Its counter (the tests' liveness check): narrowed runs walked from the int16 Scores

@@ -1618,6 +1618,17 @@ and fill, path and hard; `test_grid.cpp` "floating auto takes Grid below hb_cuto
   0.36-0.58, own 0.58-0.87 through L350).  At 6 threads the existing budget already sits on
   the crossover (shared / own: L180 0.60 / 1.05 float32 DNA, L190 0.88 / 1.00, L200 1.05 /
   0.85; double L180 1.08 / 1.17, L190 1.63 / 1.08): unchanged.
+- **Linear gaps too** (same branch; `grid_float_min_rows<T>(level, linear, local)`): double
+  Global / Glocal from 200 rows and columns, double Local from 150, float32 Local from 250;
+  float32 Global keeps the cutoff (a tie) and the integer types too (their own fills run in
+  int16 lanes and win).  Own fills, 1 thread, ns per cell, `auto` before (the H table) /
+  Grid: double Global DNA L200 0.54 / 0.51, L300 0.52 / 0.43, L500 0.47 / 0.36; double Local
+  L150 0.88 / 0.69, L300 0.81 / 0.49, L500 0.69 / 0.42 (protein 0.94 / 0.77, 0.86 / 0.54,
+  0.71 / 0.44); float32 Local L250 0.49 / 0.42, L500 0.39 / 0.30; float32 Global L300 0.30 /
+  0.32, L500 0.26 / 0.24; int32 Global L300 0.16 / 0.21.  6 threads the same order (double
+  Local L300 1.00 / 0.58).  The shared linear fill and its cell caps are untouched: for DNA
+  it still beats both where it applies (float32 0.21), and for double past L250 at 6
+  threads it no longer does (0.64 against Grid's 0.52) -- not retuned here (TODO.md).
 - Tried on the way and shelved, branch `perf/inter-codes` (`ff49c1d`, unmerged): the inter-pair
   affine fill writing direction bytes over rolling rows instead of three interleaved score
   tables.  The table fill is store-bound (nighthaven, perf: `exe_activity.bound_on_stores`

@@ -670,5 +670,15 @@ TEST_CASE("floating auto takes Grid below hb_cutoff from the level's floor", "[g
         check.template operator()<GD>(kern, A, N, 0, false);     // too few columns
         check.template operator()<GD>(kern, A, B, 400, false);   // a chosen cutoff decides alone
         check.template operator()<GD>(kern, A, B, 100, true);    // (and admits Grid past it, as always)
+        // linear gaps: double from its own floors, float32 Local only
+        using LGD = Aligner<GapModel::Linear, AlignMode::Global, AlignBand::Full, double>;
+        using LLD = Aligner<GapModel::Linear, AlignMode::Local, AlignBand::Full, double>;
+        using LGF = Aligner<GapModel::Linear, AlignMode::Global, AlignBand::Full, float>;
+        using LLF = Aligner<GapModel::Linear, AlignMode::Local, AlignBand::Full, float>;
+        auto lin = [&](bool dbl, bool local) { return dbl ? grid_float_min_rows<double>(kern, true, local) : grid_float_min_rows<float>(kern, true, local); };
+        check.template operator()<LGD>(kern, A, B, 0, lin(true, false) > 0 && lin(true, false) <= 300);
+        check.template operator()<LLD>(kern, A, B, 0, lin(true, true) > 0 && lin(true, true) <= 300);
+        check.template operator()<LGF>(kern, A, B, 0, lin(false, false) > 0 && lin(false, false) <= 300);
+        check.template operator()<LLF>(kern, A, B, 0, lin(false, true) > 0 && lin(false, true) <= 300);
     }
 }

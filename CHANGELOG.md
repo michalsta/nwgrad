@@ -187,8 +187,9 @@ M1 (NEON). All builds use release-wheel compiler flags.
   now runs Grid from 150 rows and columns (double) or 200 (float32) -- the same path and
   score, bit for bit. Own fills on an AVX2 host: double 1.2-1.6x faster at L250-L500,
   float32 1.1-1.2x at L400-L500 (6 threads; at one thread from about L300 for double).
-  Gate `grid_float_min_rows` (`nwgrad._tuning`); a non-default `hb_cutoff` is honoured as
-  before.
+  Linear gaps likewise for double (from 150-200 rows: 1.1-1.7x) and float32 Local (from
+  250). Gate `grid_float_min_rows` (`nwgrad._tuning`); a non-default `hb_cutoff` is
+  honoured as before.
 
 ### Platforms and packaging
 
