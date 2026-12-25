@@ -2272,6 +2272,19 @@ int32 Local median 0.91 (L1020 0.29), Global 0.93 (L1020 0.24), double Local 0.8
 0.64, L1542 0.72); a residual toll on short int32 Scores pairs (medians of 9: Local L322
 1.09, Global L444 1.04, L505 1.01). Pointers' direction tables (bytes, written once a cell)
 are not placed.
+**Fixed 2026-12-25 (branch `perf/placed-noshift`): the placement shifted dead tables before
+every fill.**  `PlacedVec::resize` kept the contents across a placement change by a memmove
+of the vector's previous size, and the Scores kernel resizes to `max(size, needed)`: so the
+size moved was the LARGEST the buffer ever had.  The lines depend on the row stride, so
+they change from pair to pair.  After one inter-pair group on a worker (W pairs'
+interleaved tables) every later Scores own fill there moved about a megabyte first.  The
+fill overwrites all it reads, so it now passes `keep = false`.  Found on wloczykij: int16
+DNA L185 affine batches, 70 of 1728 pairs in shared groups, ran 1.5-1.7x the time of the
+same batch with none (8 threads 16.3 -> 27.6 ms, one thread 65.8 -> 101.0; Pointers and
+`NWGRAD_TABLE_SPREAD=0` unaffected), which made every mixed int16 batch slower than either
+pure route.  nighthaven with the placement forced on (sse4, one thread): few shared 27.5
+-> 16.3 ms, none shared 18.1 -> 16.5 (the same shift at one pair's size).  Results bit for
+bit (only addresses change).
 
 **The integer carry's ramp in registers (2026-10-25).** `int_pmax_carry` read the ramp k*ge_a
 from a row (`hramp`, then a block row) in both of its passes; it is now a lane base
