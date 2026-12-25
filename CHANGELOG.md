@@ -202,6 +202,17 @@ M1 (NEON). All builds use release-wheel compiler flags.
 
 ### Platforms and packaging
 
+- **Integer batches on AVX2 pick the shared or the own fill where each wins** (results
+  unchanged; int64 on the SSE levels too: up to 1.9x at 100-250 residues on an Intel core,
+  more on older AMD ones). DNA-sized alphabets in int16 / int32 lanes share their fill up to ~160
+  residues with several threads (1.1-1.45x at 120-160 residues; 1.2-1.6x at 100 residues
+  with more threads than cores) and, with one thread in global mode, stop sharing past
+  ~160 (1.1-1.3x at 200-400). int64 batches leave the shared fill from ~90 residues, where
+  their own fill runs in int16 lanes (up to 1.9x, 2.3x with one thread). With linear gaps
+  the same alphabets share up to ~300 residues with one thread a core and ~200 with two
+  (integers 1.2-1.8x at 200-300 residues, up to 2.4x with more threads than cores), and
+  double leaves the shared fill where its own Grid fill wins (local: 1.2-1.6x from 200
+  residues).
 - **Python:** `requires-python >= 3.10`. Wheels for CPython 3.10–3.15 and the
   free-threaded 3.14t / 3.15t builds (Linux and macOS).
 - **Wheels:** Linux x86_64 and aarch64 (manylinux_2_28 and musllinux_1_2), macOS arm64
