@@ -9,9 +9,11 @@ import os
 import subprocess
 import sys
 
+import numpy as np
 import pytest
 
 import nwgrad
+from nwgrad import _tuning
 
 
 CHILD = r"""
@@ -107,15 +109,33 @@ def _level(name):
     return True
 
 
+def _lanes(dtype, level):
+    """Pairs a shared group of this build holds at `level` (2 double lanes at SSE under most
+    compilers, but a build whose baseline is wider, e.g. a distro gcc defaulting to
+    x86-64-v3, has more: the byte budget counts what the build really runs)."""
+    cls = {"float32": nwgrad.SeqPairBatch, "double": nwgrad.SeqPairBatchDouble}[dtype]
+    dm = np.where(np.eye(4, dtype=bool), 2.0, -4.0)
+    P = nwgrad.AlignParams(nwgrad.SubstMatrix(dm, alphabet="ACGT"), 4.0, 2.0, 4.0, 2.0)
+    A = ["ACGT" * 10] * 64
+    with _tuning.override(inter_min_fill=0, band_global=0):
+        b = cls(A, A, P, n_threads=1, gap_model="affine", mode="global", grad_mode="hard", kernel=level)
+        shared, _, groups = list(b._inter_plan())[:3]
+    assert shared == 64 and groups
+    return 64 // groups
+
+
 @pytest.mark.parametrize("dtype", ["float32", "double"])
 def test_sse_one_thread_float_budget_follows_the_cache(dtype):
     if not _level("sse4"):
         pytest.skip("needs the sse4 level")
-    # 16 pairs of 300 x 300: W pairs' three tables are 4.35 MB at either type (4 float32 or 2
-    # double lanes).  A cap of 3.5 MiB (Piledriver's) sends them to their own fills; 16 MiB
-    # leaves the level's 12 MiB budget in charge.  Same scores and gradients either way.
-    small = _child(dtype, 300, "sse4", 3584)
-    large = _child(dtype, 300, "sse4", 16384)
+    # 16 pairs whose group's three tables are ~5.5 MiB (L346 at 2 double / 4 float32 lanes):
+    # a cap of 3.5 MiB (Piledriver's) sends them to their own fills; 16 MiB leaves the
+    # level's budgets in charge (12 MiB; 8 MiB for a double pair whose own fill is Grid).
+    # Same scores and gradients either way.
+    w = _lanes(dtype, "sse4")
+    L = int((5.5 * 2 ** 20 / (w * 3 * (8 if dtype == "double" else 4))) ** 0.5) - 1
+    small = _child(dtype, L, "sse4", 3584)
+    large = _child(dtype, L, "sse4", 16384)
     for mode in ("global", "local"):
         assert small[mode][0][0] == 0, (mode, small[mode][0])
         assert small[mode][1:] == large[mode][1:], mode
