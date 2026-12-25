@@ -4254,6 +4254,38 @@ AVX-512 (16 float32 lanes take the blocks too) and NEON (blocks off, the ANDs ap
 ragged groups, tracked, each level, against the pair's own pass); a planted wrong letter
 past the first block fails every case that takes the blocks.
 
+**The shared soft pass's backward loops (branch `perf/soft-loops`, 2026-12-25; moves soft
+results in the last bits at FMA levels).**  The backward column loop tested three things
+that do not change along a row: whether the posterior guide is wanted (`post`), whether
+this is the last column (Global's seed), and whether the alphabet is large (`big`).  The
+guide's three running vectors were therefore live through the loop, and at AVX2's 16
+registers gcc held two of the four per-letter sums on the stack: a load, an add and a
+store per column each (20 stack references in a 75-instruction loop, 5 branches).  They
+are compile-time flags of the cell now (`cellc(j, Pc, Lc)`; linear `col(j, Lc, Zc)` with
+column 0 peeled as well), the column loop instantiated per case.  Every lambda involved is
+`always_inline`: gcc left `cellc` out of line for its cold callers at first, and a closure
+called out of line has its by-reference captures in memory in the hot loop too.
+Results: equal to main's at the SSE levels (cudak, 864 hashed configurations); at AVX2
+480 of 1152 differ in the last bits, because a product that the guide's code and a sum
+shared (`fY[j] * y`) has one use once the guide leaves the loop, and gcc then contracts
+it into the sum's FMA.  Inside the soft path's contract (not bit-exact, tolerance-tested),
+but a change of results, so kept apart from the masks' PR.
+nighthaven, the step, new / main (same harness; with the masks' changes; control 0.985-1.037):
+
+| step | AVX2, 1 thread | AVX2, 6 threads | sse4 level, 1 thread |
+|---|---|---|---|
+| untracked local affine float32 | 0.851 | 0.868 | 0.926 |
+| untracked global affine float32 | 0.843 | 0.874 | 0.921 |
+| untracked glocal linear float32 | 0.804 | 0.817 | 0.950 |
+| untracked local linear float32 | 0.816 | 0.825 | 0.950 |
+| untracked local affine double | 0.838 | 0.833 | 0.954 |
+| untracked glocal linear double | 0.736 | 0.748 | 0.974 |
+| tracked glocal linear float32 | 0.872 | 0.908 | 0.967 |
+| tracked local affine float32 | 0.861 | 0.898 | 0.950 |
+
+Local affine float32, a pair: instructions 25309 (main) -> 23705 (masks) -> 21409, cycles
+7035 -> 6440 -> 5913; glocal linear float32 18298 -> 17036 -> 15669 and 5178 -> 4679 -> 4232.
+
 **Measured — Manakov** (`tools/bench_soft.py`, 100k pairs of `manakov_fit_rc.tsv` sampled
 with seed 0, DiscrimAlign's fitted local DNA matrix, affine gaps 1.0/0.5, linear 1.2147,
 double; µs/pair, best of 3; ratio = soft / hard `interpair`+`pointers`; soft also

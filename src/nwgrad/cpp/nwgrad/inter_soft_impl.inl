@@ -412,13 +412,23 @@ for (int i = M; i >= 0; --i) {
     // right to left, so >= keeps the leftmost (as the per-pair kernel's first >).
     const bool post = J.gpost != nullptr;
     ivd pbv = z - SF(1), pbj = z, pyn = z;   // pyn: the Y posterior at j+1 (exit mass)
-    auto cell = [&](int j) {
+    // The cell, with what is fixed along a row a compile-time flag (Pc: the posterior guide
+    // is wanted; Lc: j == n).  As runtime tests inside the column loop they kept the guide's
+    // running vectors live through it, and gcc then held two of the four letter sums on the
+    // stack (a load, an add and a store per column each, at AVX2's 16 registers).
+    // always_inline, every one of these lambdas: left out of line (gcc did so with cellc, for
+    // its cold callers), a closure's by-reference captures have their addresses taken and
+    // live in memory in the hot loop too.
+    using CT = std::true_type; using CF = std::false_type;
+    auto cellc = [&](int j, auto Pc, auto Lc) __attribute__((always_inline)) {
         const ivd d = (En ? En[j + 1] * nM[j + 1] : z) + init;
         const ivd v = nX[j];
         ivd b1 = d + v * obn, b2 = d + v * ebn;
         if constexpr (Rag) {
             if (!local && !glocal) { const ivl e = top & endc[j]; b1 = ivsel(e, one, b1); b2 = ivsel(e, one, b2); }
-        } else if (!local && !glocal && j == n) { b1 = ivsel(top, one, b1); b2 = ivsel(top, one, b2); }
+        } else if constexpr (decltype(Lc)::value) {
+            if (!local && !glocal) { b1 = ivsel(top, one, b1); b2 = ivsel(top, one, b2); }
+        }
         const ivd h = c * oa;
         ivd y = b1 + ea * c;
         ivd mv = b1 + h, xv = b2 + h;
@@ -426,7 +436,7 @@ for (int i = M; i >= 0; --i) {
         cM[j] = mv; cX[j] = xv; cY[j] = y;
         c = y;
         mx = ivmax(mx, mv + xv + y);
-        if (post) {
+        if constexpr (decltype(Pc)::value) {
             const ivd py = fY[j] * y;
             const ivd pv = fM[j] * mv + fX[j] * xv + py - pyn;
             pyn = py;
@@ -436,28 +446,35 @@ for (int i = M; i >= 0; --i) {
         }
         return std::make_pair(mv, xv);
     };
+    auto cell = [&](int j) __attribute__((always_inline)) {   // the flags at run time: column 0, and row 0's columns
+        if (post) return j == n ? cellc(j, CT{}, CT{}) : cellc(j, CT{}, CF{});
+        return j == n ? cellc(j, CF{}, CT{}) : cellc(j, CF{}, CF{});
+    };
     if (i >= 1) {
         // The per-letter sums at a compile-time trip count for nm = 4 (DNA/RNA), so
         // acc[0..3] can live in registers; with a runtime nm both compilers kept the
         // loop rolled over acc[] in memory, in the hottest loop of the pass.
-        auto cols = [&](auto NMc) {
+        auto cols = [&](auto NMc, auto Pc) __attribute__((always_inline)) {
         constexpr int NM = decltype(NMc)::value;
         const int k = NM >= 0 ? NM : nm;
-        for (int j = n; j >= 1; --j) {
-            const auto [mv, xv] = cell(j);
+        auto col = [&](int j, auto Lc) __attribute__((always_inline)) {
+            const auto [mv, xv] = cellc(j, Pc, Lc);
             const ivd y = c;
                 sx += fX[j] * xv;
                 sy += fY[j] * y;
                 so += (fM[j - 1] + fX[j - 1]) * y;
                 sob += (qM[j] + qY[j]) * xv;
                 const ivd t = (qM[j - 1] + qX[j - 1] + qY[j - 1]) * Ec[j] * mv;
-                if (big) trow[j] = t;
+                if constexpr (NM < 0) { if (big) trow[j] = t; }   // (4 letters: never big)
                 const ivl* mk = eqm + static_cast<size_t>(j) * k;
                 for (int cc = 0; cc < k; ++cc) acc[cc] += ivand0(mk[cc], t);
-        }
         };
-        if (nm == 4) cols(std::integral_constant<int, 4>{});
-        else         cols(std::integral_constant<int, -1>{});
+        if (n >= 1) col(n, CT{});
+        for (int j = n - 1; j >= 1; --j) col(j, CF{});
+        };
+        using N4 = std::integral_constant<int, 4>; using NR = std::integral_constant<int, -1>;
+        if (nm == 4) { if (post) cols(N4{}, CT{}); else cols(N4{}, CF{}); }
+        else         { if (post) cols(NR{}, CT{}); else cols(NR{}, CF{}); }
         const auto [mv0, xv0] = cell(0);
         (void)mv0;
         sx += fX[0] * xv0;
@@ -785,38 +802,52 @@ for (int i = M; i >= 0; --i) {
     for (int cc = 0; cc < nm; ++cc) acc[cc] = z;
     const bool post = J.gpost != nullptr;   // as in inter_soft_affine
     ivd pbv = z - SF(1), pbj = z;
-    auto cols = [&](auto NMc) {   // nm = 4 at a compile-time trip count (see inter_soft_affine)
+    // nm = 4 at a compile-time trip count, and what is fixed along the row a compile-time
+    // flag (Pc: the posterior guide; Lc: j == n; Zc: j == 0): see inter_soft_affine.
+    using CT = std::true_type; using CF = std::false_type;
+    auto cols = [&](auto NMc, auto Pc) __attribute__((always_inline)) {
     constexpr int NM = decltype(NMc)::value;
     const int k = NM >= 0 ? NM : nm;
-    for (int j = n; j >= 0; --j) {
+    auto col = [&](int j, auto Lc, auto Zc) __attribute__((always_inline)) {
+        constexpr bool Z = decltype(Zc)::value;   // column 0: no move into it along the row
         const ivd bn = c;   // B at j+1 (exit mass)
         ivd b = (En ? En[j + 1] * nxt[j + 1] : z) + nxt[j] * ebn + init + ea * c;
         if constexpr (Rag) {
             if (!local && !glocal) b = ivsel(top & endc[j], one, b);
             b = ivand0(cok[j], b);
-        } else if (!local && !glocal && j == n) b = ivsel(top, one, b);
+        } else if constexpr (decltype(Lc)::value) {
+            if (!local && !glocal) b = ivsel(top, one, b);
+        }
         cur[j] = b; c = b;
         mx = ivmax(mx, b);
-        if (post) {
+        if constexpr (decltype(Pc)::value) {
             const ivd pv = f[j] * (b - ea * bn);
             const ivl up = pv >= pbv;
             pbv = ivsel(up, pv, pbv);
             pbj = ivsel(up, z + static_cast<SF>(j), pbj);
         }
-        if (j >= 1) sa += f[j - 1] * b;
+        if constexpr (!Z) sa += f[j - 1] * b;
         if (i >= 1) {
-            if (j >= kmin0) sb += q[j] * b;
-            if (j >= 1) {
+            if constexpr (Z) { if (kmin0 == 0) sb += q[j] * b; }
+            else sb += q[j] * b;   // (kmin0 <= 1 <= j)
+            if constexpr (!Z) {
                 const ivd t = q[j - 1] * Ec[j] * b;
-                if (big) trow[j] = t;
+                if constexpr (NM < 0) { if (big) trow[j] = t; }   // (4 letters: never big)
                 const ivl* mk = eqm + static_cast<size_t>(j) * k;
                 for (int cc = 0; cc < k; ++cc) acc[cc] += ivand0(mk[cc], t);
             }
         }
+    };
+    if (n == 0) col(0, CT{}, CT{});
+    else {
+        col(n, CT{}, CF{});
+        for (int j = n - 1; j >= 1; --j) col(j, CF{}, CF{});
+        col(0, CF{}, CT{});
     }
     };
-    if (nm == 4) cols(std::integral_constant<int, 4>{});
-    else         cols(std::integral_constant<int, -1>{});
+    using N4 = std::integral_constant<int, 4>; using NR = std::integral_constant<int, -1>;
+    if (nm == 4) { if (post) cols(N4{}, CT{}); else cols(N4{}, CF{}); }
+    else         { if (post) cols(NR{}, CT{}); else cols(NR{}, CF{}); }
     // The gradient products' flushes (simd_levels.hpp, sp_loss_products_max): the worst
     // case from this pass's row max, or the exact count from the finished row where that
     // would eat into the tolerance.  In the pre-rescale units with their posterior
