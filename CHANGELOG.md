@@ -196,6 +196,13 @@ M1 (NEON). All builds use release-wheel compiler flags.
   Linear gaps likewise for double (from 150-200 rows: 1.1-1.7x) and float32 Local (from
   250). Gate `grid_float_min_rows` (`nwgrad._tuning`); a non-default `hb_cutoff` is
   honoured as before.
+- **AVX-512: batches of short and medium pairs are routed by measured budgets** (results
+  unchanged). The shared fill's integer budgets there predated the narrowed own fills:
+  int16 / int32 DNA batches of 80-120 residues ran 1.2-2.5x slower than they could with
+  several threads, linear ones of 160-200 residues 1.7-2.7x, int64 batches of 200-300
+  residues 1.3-2.0x with one thread, float32 batches of 400 residues 1.2-1.6x with one
+  thread. On Apple Silicon int64 batches past ~100 residues (1.1-1.9x) and linear-gap float
+  Local batches (1.1-2.2x) leave a shared fill that lost there.
 
 ### Platforms and packaging
 

@@ -3579,6 +3579,60 @@ table) and leaves every result bit for bit; items 1-4 are AVX2's, item 5 the SSE
   output 0.76-0.94): the per-call thread-count heuristic of TODO.md would pay, once it can
   tell these apart.
 
+### AVX-512 and NEON shared-fill budgets (branch `perf/avx512-routing`, 2026-12-25)
+
+**Why.** The thread-routing round above measured AVX2 and SSE4 only. solace (Tiger Lake, 8
+cores / 16 threads, Gentoo, AVX-512) came up for an afternoon and spot (M1, macOS) for half
+an hour; the same sweep (`smt5.py` affine / `smt7.py` linear: +-10 % batches, hard, three
+arms in one process -- shared with no budget, own, default; scores equal) on both. On
+AVX-512 the integer budgets, 1 MiB at every thread count, were wrong in both directions.
+Default / better route before:
+- DNA int16 / int32 affine, 8 threads: L80 1.93-2.48, L100 1.59-2.17, L120 1.18-1.62 (the
+  32-lane int16 group wins to L120: shared / own 0.37-0.85); 16 threads L60 1.76-2.41, L80
+  1.43-1.84; linear L160 2.1-2.7, L200 1.7-2.3.
+- int64 with one thread: L200-L300 1.26-2.01 (it kept a 16-lane int32 group against the
+  int16-lane own fill); with 8 threads it left at L72 where the group wins to L100 (1.10-1.75).
+- Linear with one thread: int32 L500-L700 1.43-1.79, int16 1.10-1.30, float32 Local L700 1.28
+  (the shared fill wins through L700).
+- float32 with one thread: protein L400 1.51-1.57, DNA 1.18-1.20 (the shared fill wins to
+  ~L430 over DNA and past L700 over protein); double protein L400 1.06-1.13.
+
+**What** (simd_levels.hpp; the measurements sit beside each constant):
+- int16 row `group_kb` / `group_kb_1` 1024 -> 1536 KiB (protein: L88); int32 row 1024 -> 2048
+  (an int64 batch's groups; `kInt64NarrowGroupKb512` = 2048 caps them, L102).
+- Small alphabets, affine, int16 lanes: `kSmallI16GroupKb512` 3072 KiB with one thread a
+  core (L126), `kSmallI16GroupKb512Smt` 1536 with two (L88; given outright, after the 9/16
+  scaling -- the first build scaled it twice and lost L80 at 16 threads, 1.40-1.93),
+  `kSmallI16GroupKb512G1` 5632 for a Global / Glocal group with one thread (L170; the 16 MiB
+  floor ran it to L290, 1.05-1.17 at L200-L300).
+- Linear over small alphabets (`linear_small_cells_512`): int16 lanes 49000 cells (L220) with
+  one thread a core, 25000 (L157) with two; one thread: int16 lanes and float32 to 520000
+  (L720, the longest measured).
+- One thread, floats, affine: float32 32 MiB over small alphabets (L413), 64 MiB otherwise
+  (L584); double 24 MiB (L357).
+- NEON (spot; 1 and 4 threads agree): an int64 batch's int32-lane group loses from ~L100
+  (L140 1.08-1.21, L250 1.19-1.43, L300 1.47-1.89 at 4 threads): `kInt64NarrowGroupKbNeon`
+  = 400 KiB (L91), as SSE's 4 lanes. Linear floats over small alphabets
+  (`linear_small_cells_neon`): Local float32 / double lose at every length measured (L160
+  1.01-1.08, L500 1.18-1.31, L700 1.75-2.22): 25000 cells; float32 Global 200000 (L446:
+  L500 1.01-1.03, L700 1.18-1.21). The integers win everywhere to L700 and keep their route.
+
+**After** (solace, default / better route): 8 threads affine 0.93-1.18 in every cell
+(integers <= 1.13), linear 0.96-1.03; 16 threads affine <= 1.12 and linear <= 1.05 but for
+the L80 cells of the double-scaling build, rebuilt and re-run below; one thread integers
+0.96-1.08 except protein Local int16 / int32 L100 1.14-1.23 (a batch the budget cuts in
+two, where the mixed route is worse than either: not chased).
+
+**Seen on spot and NOT acted on** (half an hour was not enough to place a cap): with 4
+threads the affine shared fill loses from L400 for the floats and int16 / int32 over DNA
+(1.14-2.69) and the default already leaves there; at L300 it leaves early for double (0.69-
+0.75 shared / own, default 1.34-1.44 off) and DNA Local int16 / int32 (0.77-0.85, 1.18-1.30
+off); at L250 it shares where L250 +-10 % straddles the budget (1.14-1.22). NEON linear
+int16 / int32 with 4 threads go own at L500 (shared 0.61-0.75; 1.33-1.93 off). TODO.md.
+
+**Checks.** Routing only (a lane of a shared fill is the pair's own table).
+`test_thread_routing.py::test_avx512_budgets` / `test_neon_budgets` pin the plans.
+
 ### Score-only integer kernel: two segments a trip (branch `perf/int-unroll`, 2026-10-31)
 
 **Why.** The gcc-vs-clang residue on the integer striped kernels (clang 4-20 % faster on
