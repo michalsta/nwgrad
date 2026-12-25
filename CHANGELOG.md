@@ -208,6 +208,10 @@ M1 (NEON). All builds use release-wheel compiler flags.
   (results unchanged): about 9 % on such batches, and 1.5-1.7x where a batch also had a
   few shared groups.
 
+- **Older x86 CPUs (the SSE levels), one thread, float32 / double pairs of about 280-500
+  residues** no longer share a fill whose tables overflow the cache: the limit now follows
+  the machine's L2 + L3 sizes. On an AMD Piledriver, 1.2-2.5x faster there. Same results.
+
 ### Platforms and packaging
 
 - **Integer batches on AVX2 pick the shared or the own fill where each wins** (results

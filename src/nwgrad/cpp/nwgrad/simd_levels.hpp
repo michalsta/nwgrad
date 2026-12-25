@@ -33,6 +33,9 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+#if __has_include(<unistd.h>)
+#  include <unistd.h>   // sysconf: cache_half_kb
+#endif
 
 template <class T> struct DpBufferT;   // defined in dp_buffer.hpp; referenced by pointer
 using DpBuffer = DpBufferT<double>;    // ViterbiJob carries the double buffer for now
@@ -1825,6 +1828,40 @@ inline bool linear_small_caps_level(int level) noexcept {
     return false;
 #endif
 }
+// 7/16 of the cache one core reaches, (L2 + L3) * 7 / 16 in KiB, as the C library reports it;
+// 0 = unknown (no glibc, a VM that reports none).  NWGRAD_CACHE_HALF_KB overrides (tests,
+// A/B).  It caps the SSE levels' ONE-THREAD budget for float32 / double below: that budget
+// (12 MiB) was fitted on Intel hosts forced to sse4, whose caches are far larger than those
+// of the machines that run SSE by default.  Hard affine, one thread, shared with no budget /
+// own, by the bytes of W pairs' tables:
+//   wloczykij (Piledriver, 2 MiB L2 + 6 MiB L3): 3.0 MB (L250) 0.58-0.84; 4.3 MB (L300) DNA
+//     1.57-2.06, protein 1.00-1.99; 7.7 MB (L400) 1.05-2.54 -- and the default shared at all
+//     of them.  With +-10 % batches and the cap forced: 4 MiB left L300 at 1.11-1.43 of the
+//     better route (pairs under L295 still shared), 3 MiB put L250 at 1.05-1.26 (pairs past
+//     L255 left a fill that wins), so the cliff is near 3.7 MB; 7/16 gives 3.5 MiB (L276).
+//   cudak (Westmere, 256 KiB + 12 MiB: 5.4 MiB): 4.3 MB 0.62-0.86, 7.7 MB 0.68-0.95.
+//   nighthaven forced to sse4 (1.25 + 18 MiB: 8.4 MiB): wins through 7.7 MB.
+// Never below 2 MiB.  skynet, a guest of wloczykij, reports 512 KiB + 16 MiB: its cap is
+// 7.2 MiB, wrong for the Piledriver underneath but no worse than the 12 MiB it had.
+inline size_t cache_half_kb() noexcept {
+    static const size_t kb = []() -> size_t {
+        if (const char* e = std::getenv("NWGRAD_CACHE_HALF_KB")) return static_cast<size_t>(std::strtoull(e, nullptr, 10));
+#if defined(_SC_LEVEL2_CACHE_SIZE) && defined(_SC_LEVEL3_CACHE_SIZE)
+        const long l2 = sysconf(_SC_LEVEL2_CACHE_SIZE), l3 = sysconf(_SC_LEVEL3_CACHE_SIZE);
+        if (l2 > 0 && l3 > 0) return (static_cast<size_t>(l2 + l3) * 7 / 16) >> 10;
+#endif
+        return 0;
+    }();
+    return kb;
+}
+inline bool level_is_sse(int level) noexcept {   // SimdLevel has no SSE levels on AArch64
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    return level == static_cast<int>(SimdLevel::Sse4) || level == static_cast<int>(SimdLevel::Baseline);
+#else
+    (void)level;
+    return false;
+#endif
+}
 template <class T>
 inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W, int Ws,
                             bool single, int level, bool small_alpha = false,
@@ -1862,6 +1899,8 @@ inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W,
     // keeps its budget (shared 0.36-0.58 / own 0.58-0.87 through L350), and so does every
     // thread count above one (the crossover there, ~L185, is where the budget already is).
     if (single && grid_own && std::is_same_v<T, double>) kb = std::min<size_t>(kb, kGridOwnGroupKb1);
+    if (single && std::is_floating_point_v<T> && level_is_sse(level))
+        if (const size_t half = cache_half_kb()) kb = std::min<size_t>(kb, std::max<size_t>(half, 2048));
     const size_t cap = gate_cap(Gate::InterGroupBytes, kb << 10);
     if (cells * static_cast<size_t>(W) * (affine ? 3 : 1) * sizeof(T) > cap) return false;
     if (!soft) return true;
