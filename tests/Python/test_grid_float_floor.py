@@ -75,7 +75,7 @@ def test_floor_moves_no_result(dtype, mode, kind):
 
 def test_gate_surface():
     d = _tuning.defaults()["grid_float_min_rows"]
-    assert d in (0, 200)
+    assert d in (None, 0, 200)        # None: no floor at this level (AVX-512, AArch64)
     assert _tuning.get_gate("grid_float_min_rows") == "default"
 
 
@@ -83,7 +83,7 @@ def test_double_one_thread_budget_follows_the_floor():
     # One thread, double: pairs whose own fill is Grid leave the shared fill at 8 MiB of
     # tables; with the floor off they stay (the level's budget).  Same results either way.
     lv = nwgrad.get_isa_level()
-    if _tuning.defaults()["grid_float_min_rows"] == 0:
+    if not _tuning.defaults()["grid_float_min_rows"]:
         pytest.skip("no floor at this level")
     rng = np.random.default_rng(5)
     al = list("ACGT")
