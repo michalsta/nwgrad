@@ -1716,7 +1716,14 @@ private:
     // Pair i's hard gradient from its stored path, sparse into `t`: every field of the
     // flat K-set layout it touches — the matrix stack first (set*n*n + a*n + b), then the
     // gaps (K*n*n + 4*set + field) — with the walk gradient's counts (gap fields negative).
-    void tpath_grad_(size_t i, Touched& t) const {
+    // `counts_only`: leave the counts in t.slot (t.keys / t.n listing them) for the caller
+    // to turn into values (the weighted sum's scale_counts_), else t.vals.
+    // Linear paths are replayed by row entries (tpath_grad_linear_).  On glocal miRNA
+    // pairs (mostly diagonal paths) that costs more instructions than the runs below but
+    // less time: weighted_grad 23.7 -> 21.3 ms per 100k pairs (cudak), the mispredicts
+    // being the cost; a gate sending such paths to the runs measured 23.1.
+    void tpath_grad_(size_t i, Touched& t, bool counts_only = false) const {
+        if constexpr (GM == GapModel::Linear) { tpath_grad_linear_(i, t, counts_only); return; }
         const auto ca = codes_a(i), cb = codes_b(i);
         const auto tk = track(i), gk = gap_track(i);
         const size_t na = static_cast<size_t>(alpha_->size());
@@ -1763,7 +1770,81 @@ private:
             k += run;
         }
         t.n = n;
-        t.end_counts(static_cast<uint32_t>(gbase));
+        if (!counts_only) t.end_counts(static_cast<uint32_t>(gbase));
+    }
+    // tpath_grad_ for linear gaps, by DP ROWS instead of runs: a linear path enters each
+    // row it crosses exactly once, by a diagonal (one matrix key) or a gap in B (the row's
+    // extend_b key), and then stays in it for h >= 0 gaps in A (one key, gap_track's
+    // extend_a of that row, count h).  So the replay visits the ENTRIES — the moves that
+    // are not a gap in A, found 32 at a time as set bits of the 64-bit window — and the
+    // gaps in A between two entries are the distance between them.  No branch on the
+    // move (the run replay mispredicted ~15 times a pair, miRNA 22 x 50); each entry's key
+    // is selected arithmetically, and a row's gap-in-A key is added even when h = 0
+    // (count 0, not listed unless h > 0).  The counts are the run replay's, field for
+    // field (only the order in which fields are first listed differs, and every consumer
+    // adds each listed field once), so the sums are bit-identical.
+    // (counts_only: as tpath_grad_'s)
+    void tpath_grad_linear_(size_t i, Touched& t, bool counts_only = false) const {
+        const uint32_t na = static_cast<uint32_t>(alpha_->size());
+        const uint32_t gbase = static_cast<uint32_t>(static_cast<size_t>(nsets_) * nn_);
+        const int steps = tps_[i][2], off = tps_[i][3];
+        const size_t r0 = static_cast<size_t>(tps_[i][0]);
+        // row r's residue, set and gap-in-A set at *ca, *tk, *gk, advanced by one an entry
+        const uint8_t*  ca = ca_.data() + oa_[i] + r0;
+        const uint16_t* tk = tk_.data() + oa_[i] + r0;
+        const uint16_t* gk = gk_.data() + oa_[i] + i + r0;
+        static const uint8_t zero_code[1] = {0};
+        const uint8_t* cb = len_b(i) ? cb_.data() + ob_[i] : zero_code;   // (read, ignored, by a gap in B)
+        size_t c = static_cast<size_t>(tps_[i][1]);
+        t.begin(kstride_(), 2 * static_cast<size_t>(steps) + 1);
+        uint32_t* const keys = t.keys.data();
+        uint32_t* kp = keys;   // the next listed key
+        uint32_t* slot = t.slot.data();
+        // h gaps in A in the current row (perhaps none): counted on its gap_track key
+        auto gaps_a = [&](uint32_t h) {
+            const uint32_t ka = gbase + 4 * static_cast<uint32_t>(*gk) + AlignParams::kExtendA;
+            const uint32_t old = slot[ka];
+            *kp = ka;
+            kp += (old == 0) & (h != 0);
+            slot[ka] = old + h;
+        };
+        static_assert(std::endian::native == std::endian::little, "the window reads move k at bit 2k");
+        const uint8_t* d = tp_.data() + tpo_[i];
+        const int end = off + steps;
+        int last = off;   // the first move not yet counted
+        // windows of 32 moves from byte off / 4 on (tp_'s 8 bytes of padding cover the last)
+        for (int base = off & ~3; base < end; base += 32) {
+            uint64_t wd;
+            std::memcpy(&wd, d + (base >> 2), sizeof wd);
+            const int lo = std::max(off - base, 0), hi = std::min(end - base, 32);
+            const uint64_t vm = (hi == 32 ? ~0ull : (1ull << (2 * hi)) - 1) & ~((1ull << (2 * lo)) - 1);
+            // a move is an entry iff it is not 2 (10b): x's field is nonzero
+            const uint64_t x = wd ^ 0xAAAAAAAAAAAAAAAAull;
+            uint64_t e = (x | (x >> 1)) & 0x5555555555555555ull & vm;
+            while (e) {
+                const int bit = std::countr_zero(e);
+                const int p = base + (bit >> 1);
+                const uint32_t h = static_cast<uint32_t>(p - last);   // the row's gaps in A
+                gaps_a(h);
+                c += h;   // (each gap in A advances along B)
+                const uint32_t bg = static_cast<uint32_t>(wd >> bit) & 1u;   // 0 diagonal, 1 gap in B
+                const uint32_t set = *tk;
+                const uint32_t km = (set * na + *ca) * na + cb[c & (size_t(0) - static_cast<size_t>(1u - bg))];
+                const uint32_t kb = gbase + 4 * set + AlignParams::kExtendB;
+                const uint32_t key = km + ((kb - km) & (0u - bg));
+                const uint32_t old = slot[key];
+                *kp = key;
+                kp += old == 0;
+                slot[key] = old + 1;
+                c += 1u - bg;
+                ++ca; ++tk; ++gk;
+                last = p + 1;
+                e &= e - 1;
+            }
+        }
+        if (steps > 0) gaps_a(static_cast<uint32_t>(end - last));
+        t.n = static_cast<size_t>(kp - keys);
+        if (!counts_only) t.end_counts(gbase);
     }
     // Pair i's stored hard gradient, sparse into `t`: its fields of the flat K-set layout
     // — the matrix stack first (set*n*n + a*n + b), then the gaps (K*n*n + 4*set +
@@ -1821,6 +1902,18 @@ private:
     // dst[k] = s * src[k].  Out of line on purpose (see weighted_grad).
     [[gnu::noinline]] static void scale_into_(double* dst, const double* src, size_t n, double s) {
         for (size_t k = 0; k < n; ++k) dst[k] = src[k] * s;
+    }
+    // dst[q] = s * (the count in slot[keys[q]], negative from key `neg` on: Touched::
+    // end_counts' value), and the slot zeroed: end_counts and scale_into_ in one pass, the
+    // same products.  Out of line for the same reason.
+    [[gnu::noinline]] static void scale_counts_(double* dst, const uint32_t* keys, uint32_t* slot, size_t n,
+                                                uint32_t neg, double s) {
+        for (size_t q = 0; q < n; ++q) {
+            const uint32_t k = keys[q];
+            const double c = static_cast<double>(slot[k]);
+            dst[q] = std::bit_cast<double>(std::bit_cast<uint64_t>(c) | (static_cast<uint64_t>(k >= neg) << 63)) * s;
+            slot[k] = 0;
+        }
     }
     // dst row r = w[r] * src row r, for cnt rows of gs.  Out of line for the same reason.
     static constexpr size_t SUM_CHUNK = 64;
@@ -1899,6 +1992,8 @@ private:
         std::vector<double> partial(nblocks * gs, 0.0);
         std::atomic<size_t> next{0};
         const bool counts = grad_mode_ != GradMode::Soft && s_.track_counts;
+        const bool paths = grad_mode_ == GradMode::Hard && !s_.track_counts;
+        const uint32_t gbase = static_cast<uint32_t>(static_cast<size_t>(nsets_) * nn_);
         auto worker = [&]() {
             std::vector<double> scaled;
             Touched t;
@@ -1910,6 +2005,14 @@ private:
                         const TRef& r = tcp_[i + kTcAhead];
                         const uint32_t* d = tcw_[r.w].data() + r.off;
                         for (uint32_t q = 0; q < r.n; q += 16) __builtin_prefetch(d + q);
+                    }
+                    if (paths && weights) {   // the counts scaled straight from the slots
+                        tpath_grad_(i, t, true);
+                        const size_t nk = t.n;
+                        if (scaled.size() < nk) scaled.resize(nk);
+                        scale_counts_(scaled.data(), t.keys.data(), t.slot.data(), nk, gbase, weights[i]);
+                        for (size_t q = 0; q < nk; ++q) acc[t.keys[q]] += scaled[q];
+                        continue;
                     }
                     pair_grad_(i, t);
                     const size_t nk = t.n;
@@ -2138,8 +2241,11 @@ private:
     // fn(mv) runs the one traceback walk of pair i; with keep, mv is an OpsSink into
     // path_[i] (and the end cell and kStored are recorded), else NoMoves.  A path has at
     // most len_a + len_b moves, so at most that many runs.
+    // Out of line: where gcc inlined it into the inter-pair worker instead (it did once the
+    // tracked replay grew, 2026-12-24), fill_guide_gaps and store_grad_ went out of line in
+    // its place and untracked affine batches ran +52 instructions a pair (nighthaven, AVX2).
     template<class Al, class Fn>
-    void with_path_(size_t i, const Al& al, bool keep, Fn&& fn) {
+    [[gnu::noinline]] void with_path_(size_t i, const Al& al, bool keep, Fn&& fn) {
         if (!keep) { fn(NoMoves{}); return; }
         auto& ops = path_[i];
         const size_t cap = len_a(i) + len_b(i);

@@ -462,6 +462,121 @@ tracked / untracked per step, paths -> stored counts: linear global 1.39-1.45 ->
 1.28-1.37 (12); affine local 1.11-1.16 (1), 1.07-1.11 -> 1.11-1.17 (12). Tracked sg is
 then +11-15% over the one-walk untracked sg (fill, lane setup, `setup_tracks_`).
 
+**The tracked linear cost, cut (branch `perf/tracked-linear`, 2026-12-24).** Measured first
+on cudak (Westmere, sse4, 1 thread: not a target), then on nighthaven's AVX2 (the table at
+the end of this entry); AVX-512 / NEON not yet timed.
+100k random miRNA 22 x 50 pairs, linear gaps, global and glocal; tracked1 = one set and a
+constant track, trackedK = K = 25, each against the same batch untracked; one step =
+`set_params` + `score_and_grad` (sg) + `scores` + `weighted_grad` (wg); release-wheel
+flags, the components timed in alternating processes, best of 4 x 3 rounds, a second main
+arm as the control (within 1 %). Where main's extra went (perf, RelWithDebInfo):
+- **wg replays every pair**: 24-40 ms against 2.5 untracked, ~1900 (tracked1) / 2550
+  (trackedK) instructions and ~15 mispredicted branches a pair -- the run loop branches
+  on every move, and a linear miRNA path is runs of 1-2.
+- **The walk** (`path_walk_ool_` in `hard_path_packed`) was 25-35 % over the untracked
+  walk: `put` OR-ed a byte into the packed path at every step, and a `uint8_t` store
+  aliases every `Aligner` member, so the walk reloaded them all at each step.
+- **Per-problem setup**: `fill_track_job_` compacted the profile rows by a sort, a
+  unique and a binary search per row (8-10 % of double glocal tracked1 sg: the per-pair
+  striped fill with a profile); `setup_tracks_` filled each per-row array in its own pass
+  and reassigned `tzero_` (4-7 %).
+- What is K's, not the tracked path's: double glocal trackedK builds a profile row per
+  distinct stacked row (22 against 4; 4212 vs 984 samples).
+Changes, every one bit-identical (results below):
+1. **`tpath_grad_linear_`**: a linear path enters each DP row once (a diagonal or a gap
+   in B), then stays for h >= 0 gaps in A, so the replay visits the entries -- found 32
+   moves at a time as set bits of the packed window -- and a row's gaps in A are the
+   distance between two entries; each key is selected arithmetically, no branch on the
+   move. Microbenchmark (synthetic global paths, 100k pairs): 2441 -> 2289 instructions,
+   2231 -> 1875 cycles, 16.9 -> 5.1 mispredicts a pair. On glocal it costs more
+   instructions than the run loop (2063 vs 1303 in the microbenchmark) but on the real
+   batch less time (wg 23.7 -> 21.3 ms): a gate sending diagonal paths to the runs
+   measured 23.1 and was reverted.
+2. **`scale_counts_`**: the weighted sum turns a pair's counts into weighted values
+   straight from the slot table (signs, scaling and slot reset in one out-of-line pass),
+   for every stored path, linear or affine.
+3. **`PackSink`**: the walk's moves accumulate in a register, a `uint16_t` word stored per
+   8 moves into a scratch buffer (`pk_`) that the slot gets by `memcpy`; the sink is a
+   local copy inside `path_walk_ool_`, so nothing it stores aliases the aligner.
+4. **`compact_rows_`**: profile rows compacted by marks over [min, max] of the stacked
+   rows when that range is short (<= 4 m + 64: PosimiR's K = 25 spans < 100), O(m +
+   range); else the old sort.
+5. **`setup_rows_fused_`**: the batch's per-row arrays (`rs_`, the four penalty rows,
+   the column-0 border) in one pass, the same run-of-equal-extends arithmetic;
+   `tzero_` only grown.
+6. **Track lists** (`TracksArg`): a list form is read into one flat buffer and offsets
+   (exact Python ints directly; anything else per pair, as before, with the same errors),
+   so lists and flat arrays share one view.
+Instructions per call (10^6, tracked minus untracked sg; main -> after 4 -> after all):
+double global tracked1 +182 -> +181 -> +101, trackedK +194 -> +166 -> +101; double
+glocal tracked1 +359 -> +253 -> +196, trackedK +1024 -> +999 -> +939; float global
+tracked1 +179 -> +179 -> +95, trackedK +142 -> +147 -> +78; float glocal tracked1 +142
+-> +142 -> +94, trackedK +142 -> +115 -> +87. wg instructions: global 191.5 -> 184,
+glocal 132.6 -> 181 (change 1; the time falls).
+Time (ms, the quiet run at load 2-4; ratio = tracked / the same build's untracked):
+
+| arm | sg | wg | step ratio | construct (lists) |
+|---|---|---|---|---|
+| double global tracked1 | 335.9 -> 323.4 (1.01 -> 0.98) | 31.5 -> 22.2 | 1.10 -> 1.04 | 55.7 -> 43.6 |
+| double global trackedK | 330.1 -> 323.7 (1.00 -> 0.98) | 38.8 -> 29.6 | 1.10 -> 1.06 | 57.1 -> 45.6 |
+| double glocal tracked1 | 395.7 -> 342.3 (1.16 -> 1.03) | 22.8 -> 20.5 | 1.21 -> 1.08 | 55.9 -> 44.8 |
+| double glocal trackedK | 419.2 -> 416.7 (1.23 -> 1.25) | 27.4 -> 25.2 | 1.30 -> 1.31 | 57.0 -> 45.6 |
+| float global tracked1 | 199.9 -> 192.0 (1.12 -> 1.08) | 33.8 -> 23.8 | 1.29 -> 1.19 | 55.6 -> 45.5 |
+| float global trackedK | 198.2 -> 191.2 (1.11 -> 1.07) | 41.6 -> 31.8 | 1.32 -> 1.23 | 56.9 -> 44.8 |
+| float glocal tracked1 | 168.6 -> 162.6 (1.11 -> 1.07) | 24.5 -> 22.1 | 1.25 -> 1.19 | 55.5 -> 45.0 |
+| float glocal trackedK | 167.3 -> 161.8 (1.10 -> 1.06) | 29.5 -> 27.1 | 1.27 -> 1.22 | 56.8 -> 45.2 |
+
+wg cycles per call (perf stat, quiet): global tracked1 117 -> 84 M, trackedK 144 -> 110 M;
+glocal tracked1 85 -> 77 M, trackedK 102 -> 94 M (instructions +37 % there).
+Untracked arms 0.98-1.00 of main (code unchanged). Construction with flat `uint16` tracks:
+28 ms on both (untracked 26); with lists main 55-57, now 44-46. Left: double glocal trackedK's profile
+build (K's, above); wg is still ~2000 instructions a pair against a dense untracked add
+(`track_storage="counts"` reads stored counts instead); sg's remaining tracked cost is the
+per-row penalty loads in the fills and `tracked_lanes_`.
+Bit-identity: a hasher (scores, `weighted_grad`, `compute_grad`, per-pair gradients,
+cigars with `keep_paths`, `banded_grad`; tracked and untracked, both stores, every fill,
+both precisions, global / local / glocal, linear and affine; 672 configurations) equal to
+main's (0 of 672 differ); the Python suite (7240 passed); `tools/fuzz_ab.py` against
+main (300 seeds, 0 differ), `tools/fuzz_fill.py` (300 seeds, 150 glocal: 0 failures),
+`tools/stress_tracks.py` (2 x 15 min, 65k rounds, 6.5M pairs: OK). New tests: `test_linear_replay_windows_and_rows`,
+`test_compact_profile_rows`, `test_track_lists_every_form` (test_tracks_batch.py).
+
+**AVX2** (nighthaven, 2026-12-24, quiet, release-wheel flags, `tools/bench_tracks.py`, 100k
+Manakov pairs, K = 25, best of 5; main `8317921` -> this branch; the tool's control arm
+0.98-1.02). Tracked / untracked per step, 1 / 6 threads:
+
+| | main tracked1 | branch tracked1 | main trackedK | branch trackedK | trackedK time, branch / main |
+|---|---|---|---|---|---|
+| double linear local | 1.16 / 1.14 | 1.13 / 1.14 | 1.20 / 1.16 | 1.17 / 1.14 | 0.96 / 0.97 |
+| double linear global | 1.31 / 1.30 | 1.14 / 1.16 | 1.37 / 1.35 | 1.21 / 1.19 | 0.89 / 0.89 |
+| double linear glocal | 1.28 / 1.26 | 1.18 / 1.18 | 1.34 / 1.31 | 1.24 / 1.23 | 0.92 / 0.93 |
+| float linear local | 1.27 / 1.23 | 1.19 / 1.17 | 1.29 / 1.24 | 1.21 / 1.18 | 0.94 / 0.95 |
+| float linear global | 1.39 / 1.36 | 1.21 / 1.19 | 1.43 / 1.39 | 1.25 / 1.21 | 0.86 / 0.86 |
+| float linear glocal | 1.36 / 1.32 | 1.25 / 1.27 | 1.39 / 1.34 | 1.28 / 1.25 | 0.91 / 0.92 |
+
+Tracked affine (the walk sink and `scale_counts_` serve it too) is 1.01-1.03 of main's
+time (trackedK, branch / main: double global 1.02 / 1.01, glocal 1.02 / 1.01, local 1.01 /
+1.01; float global 0.99 / 1.01, glocal 1.03 / 1.03, local 1.01 / 1.01): a small cost, not
+traced. Memory 32 -> 28 MB (1 thread), 33 -> 30 (6). Untracked, branch / main: 0.96-1.01,
+except float affine glocal 1.030 / 1.015, at identical instructions (0.9621 vs 0.9630 G a
+step, `perf stat`): placement, by the rule of "Code placement" unproven either way (main on
+a second layout, `NWGRAD_PLACEMENT_SHIFT=1536` at `mid`, read 0.0608 and 0.0634 s itself;
+the branch 0.0630-0.0652 on three builds).
+**What the first build of the branch did cost, and the pin.** Untracked affine batches ran
++52 instructions a pair in `score_and_grad` (float global 10151 -> 10205, double 14767 ->
+14820; float affine global +2.5 % time), with no untracked source changed. Not the two new
+`Aligner` members (moved after `sg_`: no change) and not the new helpers' inlining
+(`noinline` on the three: no change). A symbolized profile (`-O3 -g1`) showed it: on main
+gcc keeps `with_path_<run_interleaved_'s lambda>` out of line with `fill_guide_gaps` and
+`store_grad_` inlined in it; on the branch it inlined `with_path_` into the inter-pair
+worker and put those two out of line. `with_path_` is now `[[gnu::noinline]]`: instructions
+a step, main / before / pinned, float affine global 1.0272 / 1.0325 / 1.0275 G, local
+0.9436 / 0.9480 / 0.9419, double affine global 1.4890 / 1.4934 / 1.4864, local 1.5212 /
+1.5255 / 1.5189, double linear local 1.0374 / 1.0387 / 1.0339, float linear 0.8651 /
+0.8645 / 0.8640 (global), 0.7350 / 0.7368 / 0.7350 (local). After the pin, cudak again:
+the suite 7274 passed, the tracks tests 1230, `fuzz_ab.py` against main 300 float and 300
+integer seeds 0 differ, `fuzz_fill.py` 300, `stress_tracks.py` 6 min (12916 rounds) OK.
+
 ### Vectorization: the faster hard-gradient kernels (prototyped, measured on 3 machines)
 
 This is the record of a long investigation into speeding up the **hard-gradient** DP past the shipped `viterbi_affine_simd`. Every number below was measured on an AMD Opteron 6380 (SSE2, 60 threads), an Intel i5-12500 (AVX2, 12 threads), and an Apple M1 (NEON, 8 threads). Prototypes live in the scratchpad, not the tree — this section is the map so the next person does not re-derive it.
