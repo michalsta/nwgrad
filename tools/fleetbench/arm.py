@@ -7,7 +7,8 @@
 
 Protocol, shared with the C/C++ drivers:
   - setup (reading, encoding, building objects) is untimed;
-  - one warm-up pass, then --reps timed passes; the best pass is reported;
+  - warm-up passes for at least --warmup-min seconds (one at least), then --reps timed
+    passes; the best pass is reported;
   - --deadline bounds one pass: per-pair tools stop at the first pair past it and report
     "timeout"; one-call batch tools cannot stop, the parent's wall-clock kill covers them;
   - status: ok | timeout | unsupported (no such operation in this tool) | error.
@@ -18,6 +19,11 @@ import json
 import os
 import sys
 import time
+
+# numpy's OpenBLAS workers busy-wait for ~0.5 s after import, on the sibling hyperthreads:
+# a few-ms pass timed inside that window ran up to 1.7x slow (README, "Warm-up").  Before
+# anything imports numpy.  Not OMP_NUM_THREADS: tools that thread with OpenMP need theirs.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from problems import problem, read_pairs, nwgrad_params  # noqa: E402
@@ -249,16 +255,20 @@ def time_arm(a, A, B, arm):
     times = []
     status = "ok"
     sc = None
+    w0 = time.perf_counter()      # warm-up passes repeat until warmup_min seconds have gone by
     if arm["kind"] == "batch":
-        for rep in range(a.reps + 1):
+        rep = 0
+        while rep <= a.reps:
             arm["prep"]()
             t0 = time.perf_counter(); arm["run"](); dt = time.perf_counter() - t0
             if rep: times.append(dt)
             if dt > (deadline if rep else warm_deadline): status = "timeout"; break
+            if rep or time.perf_counter() - w0 >= a.warmup_min: rep += 1
         sc = arm["scores"]()
     elif a.threads == 1:
         f = arm["f"]
-        for rep in range(a.reps + 1):
+        rep = 0
+        while rep <= a.reps:
             out = []
             t0 = time.perf_counter()
             lim = deadline if rep else warm_deadline
@@ -270,6 +280,7 @@ def time_arm(a, A, B, arm):
             if status != "ok": times.append(dt); break
             if rep: times.append(dt)
             sc = out
+            if rep or time.perf_counter() - w0 >= a.warmup_min: rep += 1
     else:
         # harness-parallel: the tool has no threads of its own; split the pairs over
         # forked worker processes (pool started before timing)
@@ -281,7 +292,8 @@ def time_arm(a, A, B, arm):
                   for i in range(k)]
         with mp.get_context("fork").Pool(a.threads) as pool:
             pool.map(_pool_work, [[c[0]] for c in chunks if c])          # spin-up
-            for rep in range(a.reps + 1):
+            rep = 0
+            while rep <= a.reps:
                 t0 = time.perf_counter()
                 r = pool.map_async(_pool_work, chunks, chunksize=1)
                 lim = deadline if rep else warm_deadline
@@ -292,6 +304,7 @@ def time_arm(a, A, B, arm):
                 dt = time.perf_counter() - t0
                 if rep: times.append(dt)
                 sc = [s for part in res for s in part]
+                if rep or time.perf_counter() - w0 >= a.warmup_min: rep += 1
             if status != "ok": pool.terminate()
         arm["info"]["harness_parallel"] = True
     return status, times, sc
@@ -306,6 +319,7 @@ def main():
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--deadline", type=float, default=0)
     ap.add_argument("--warmup-slack", dest="warmup_slack", type=float, default=3.0)
+    ap.add_argument("--warmup-min", dest="warmup_min", type=float, default=0.6)
     a = ap.parse_args()
     res = {"status": "error"}
     try:

@@ -4,7 +4,7 @@
 //          --out score|path|hard|soft --dtype int16|... --threads N --reps R
 //          --deadline S --scores-out file --variant V
 //
-// Setup is untimed; one warm-up pass, then R timed passes, best reported.  A per-pair
+// Setup is untimed; warm-up passes for at least --warmup-min seconds (one at least), then R timed passes, best reported.  A per-pair
 // tool stops a pass at the first pair past --deadline ("timeout").  With --threads > 1
 // and no threading of its own, pairs are handed out to N std::threads in chunks from an
 // atomic counter ("harness_parallel").  Prints one JSON line.
@@ -44,6 +44,7 @@ struct Args {
     int threads = 1, reps = 3;
     double deadline = 0;
     double warmup_slack = 3.0;   // the warm-up pass's allowance for one-time costs
+    double warmup_min = 0.6;     // warm-up passes repeat until this many seconds have gone by (README, "Warm-up")
     bool affine() const { return gap == "affine"; }
     bool global() const { return mode == "global"; }
 };
@@ -63,6 +64,7 @@ inline Args parse_args(int argc, char** argv) {
     a.reps = std::stoi(a.get("reps", "3"));
     a.deadline = std::stod(a.get("deadline", "0"));
     a.warmup_slack = std::stod(a.get("warmup-slack", "3"));
+    a.warmup_min = std::stod(a.get("warmup-min", "0.6"));
     return a;
 }
 
@@ -149,7 +151,8 @@ Result time_pairs(const Args& a, size_t n, F&& f) {
     Result r;
     std::vector<double> sc(n);
     double deadline_timed = a.deadline > 0 ? a.deadline : 1e300;
-    for (int rep = 0; rep <= a.reps; ++rep) {
+    const double w0 = now();
+    for (int rep = 0; rep <= a.reps; ) {
         double deadline = rep ? deadline_timed : deadline_timed + a.warmup_slack;
         double t0 = now();
         bool late = false;
@@ -179,6 +182,7 @@ Result time_pairs(const Args& a, size_t n, F&& f) {
         double dt = now() - t0;
         if (late) { r.status = "timeout"; r.times.push_back(dt); return r; }
         if (rep) r.times.push_back(dt);
+        if (rep || now() - w0 >= a.warmup_min) ++rep;   // warm-up passes repeat for warmup_min seconds
     }
     r.scores = sc;
     return r;
@@ -190,7 +194,8 @@ template<class F>
 Result time_batch(const Args& a, F&& run) {
     Result r;
     double deadline_timed = a.deadline > 0 ? a.deadline : 1e300;
-    for (int rep = 0; rep <= a.reps; ++rep) {
+    const double w0 = now();
+    for (int rep = 0; rep <= a.reps; ) {
         double deadline = rep ? deadline_timed : deadline_timed + a.warmup_slack;
         double t0 = now();
         auto sc = run();
@@ -198,6 +203,7 @@ Result time_batch(const Args& a, F&& run) {
         if (rep) r.times.push_back(dt);
         r.scores = std::move(sc);
         if (dt > deadline) { r.status = "timeout"; if (!rep) r.times.push_back(dt); return r; }
+        if (rep || now() - w0 >= a.warmup_min) ++rep;
     }
     return r;
 }
