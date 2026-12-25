@@ -45,7 +45,10 @@ the tests' setting; ``NWGRAD_BAND`` is its environment fallback), ``band_min_len
 ``band_max_pct`` (the band's cells as a percentage of the table's above which mode 1
 declines).  ``narrow_scores`` never moves results either: 1 (the default) lets an int32 /
 int64 pair narrowed onto int16 run int16 ``auto``'s Scores fill and walk it, 0 keeps the
-Pointers codes (``NWGRAD_NARROW_SCORES`` is its environment fallback).  A batch regroups its
+Pointers codes (``NWGRAD_NARROW_SCORES`` is its environment fallback).  Nor does
+``grid_float_min_rows``: the rows and columns from which an affine float32 / double pair
+below ``hb_cutoff`` runs Grid instead of the Pointers fill (the same result; the default is
+per level and type, 0 / None the cutoff alone).  A batch regroups its
 cached inter-pair plan on the next call after any change.  Not thread-safe to change
 while work is in flight.
 """

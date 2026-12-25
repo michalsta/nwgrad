@@ -30,7 +30,8 @@ OWN = dict(inter_group_bytes=0, inter_soft_bytes=0, inter_score_gather_cells=0,
            inter_profile_bytes=0,   # (the protein lookup's form: gathered, not the profile)
            inter_group_tiles=1,
            band_global=0, band_min_len=0, band_max_pct=0,   # (the adaptive band: never)
-           narrow_scores=0)   # (narrowed int16 runs adopt Pointers' codes)
+           narrow_scores=0,   # (narrowed int16 runs adopt Pointers' codes)
+           grid_float_min_rows=0)   # (Grid from hb_cutoff only)
 # Every gate off: the shared fill wherever it can run, the striped linear kernel always.
 OFF = {g: None for g in OWN}
 

@@ -195,6 +195,14 @@ M1 (NEON). All builds use release-wheel compiler flags.
   2 % / 5 % / 10 %: float32 affine 0.13 / 0.26 / 0.75 of the time, double affine 0.14 /
   0.29 / 0.71, float32 linear 0.32 / 0.51 / 0.90. Integer paths, which had no rule and
   lost up to 1.6x on wide bands with every core busy, are capped too. Same results.
+- **float32 / double affine pairs of 150-512 residues: the Grid traceback.** `auto` (and
+  `traceback="grid"`) ran the Pointers fill below `hb_cutoff` (512 rows); on SSE / AVX2 it
+  now runs Grid from 150 rows and columns (double) or 200 (float32) -- the same path and
+  score, bit for bit. Own fills on an AVX2 host: double 1.2-1.6x faster at L250-L500,
+  float32 1.1-1.2x at L400-L500 (6 threads; at one thread from about L300 for double).
+  Linear gaps likewise for double (from 150-200 rows: 1.1-1.7x) and float32 Local (from
+  250). Gate `grid_float_min_rows` (`nwgrad._tuning`); a non-default `hb_cutoff` is
+  honoured as before.
 
 ### Platforms and packaging
 

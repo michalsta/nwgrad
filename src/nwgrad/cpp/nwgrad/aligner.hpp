@@ -2330,7 +2330,8 @@ private:
     // the exact Pointers fill at full speed (0.99-1.04x pointers, bit-exact); longer
     // pairs split and win 1.4-2.7x at high thread counts by staying out of the memory
     // wall.  A much larger cutoff (2048) re-enters that wall on long pairs.
-    int         hb_cutoff_ = 512;
+    static constexpr int kHbCutoffDefault = 512;
+    int         hb_cutoff_ = kHbCutoffDefault;
     // The Aligner's OWN default, resolved at compile time from the template case: the
     // affine+global+full specialization is the one Hirschberg implements, so it defaults
     // there; every other case keeps Pointers (which the linear/banded paths ignore
@@ -5628,7 +5629,15 @@ private:
     };
 
     bool grid_ok_(const LevelKernels& K) const noexcept {
-        if (!K.template of<T>().grid_fwd || tr_ || m_ <= hb_cutoff_ || n_ == 0) return false;
+        if (!K.template of<T>().grid_fwd || tr_ || n_ == 0) return false;
+        if (m_ <= hb_cutoff_) {
+            // The floating types' own floor under the default cutoff (grid_float_min_rows,
+            // simd_levels.hpp): rows and columns both, as measured on square pairs.
+            if constexpr (std::is_floating_point_v<T>) {
+                const int f = grid_float_min_rows<T>(K.level, GM == GapModel::Linear, AM == AlignMode::Local);
+                if (f <= 0 || hb_cutoff_ != kHbCutoffDefault || m_ < f || n_ < f) return false;
+            } else return false;
+        }
         if constexpr (GM == GapModel::Linear) {
             // Linear (viterbi_linear_grid): no opens.  Local needs both extends >= 0 (NaN:
             // false), the one-pass end cell's condition (grid_linear_fwd_impl); a Local run
