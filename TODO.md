@@ -555,10 +555,11 @@ Open before it can go in:
   threads / 6 on the same build, 0.76-0.95 on miRNA, protein L100-L300 hard / path / score
   and DNA L100 score.  The heuristic above in this file ("Default thread count") still
   describes it; the losses in the previous item are what it must avoid.
-- **The shared-fill budgets of this branch are AVX2's**: `kSmallI16GroupKb`,
-  `kInt64NarrowGroupKb`, the one-thread Global floor and the linear cell caps
-  (`linear_small_cells`) are off on SSE, AVX-512 and NEON.
-  The int64 mechanism (group at int32 lanes, own fill at int16) holds at every level.
+- **Most of that branch's budgets are AVX2's**: `kSmallI16GroupKb`, the one-thread Global
+  floor and the linear cell caps (`linear_small_cells`) are off on SSE, AVX-512 and NEON;
+  the int64 narrow-group cap exists for AVX2 and SSE only.  The int64 mechanism (group at
+  int32 lanes, own fill at int16) holds at every level, so AVX-512 and NEON very likely
+  share the fault: measure on solace and spot.
 - **Piledriver, one thread, float pairs of L300-L500: the shared fill loses 1.4-2.0x to the
   own (Grid) fill** (wloczykij sse4, 2026-12-25: default / own DNA double L250 0.73, L300
   1.96, L400 1.90; float32 L300 1.44-1.56, L500 1.65-1.74; protein float32 L500 1.44-1.53).

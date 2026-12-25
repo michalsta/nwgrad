@@ -200,7 +200,8 @@ M1 (NEON). All builds use release-wheel compiler flags.
 ### Platforms and packaging
 
 - **Integer batches on AVX2 pick the shared or the own fill where each wins** (results
-  unchanged). DNA-sized alphabets in int16 / int32 lanes share their fill up to ~160
+  unchanged; int64 on the SSE levels too: up to 1.9x at 100-250 residues on an Intel core,
+  more on older AMD ones). DNA-sized alphabets in int16 / int32 lanes share their fill up to ~160
   residues with several threads (1.1-1.45x at 120-160 residues; 1.2-1.6x at 100 residues
   with more threads than cores) and, with one thread in global mode, stop sharing past
   ~160 (1.1-1.3x at 200-400). int64 batches leave the shared fill from ~90 residues, where

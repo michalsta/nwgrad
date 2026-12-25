@@ -2884,9 +2884,9 @@ private:
         // int64: the group runs at int32 lanes, the pair's own fill at int16 lanes where
         // int16 holds it (kInt64NarrowGroupKb, simd_levels.hpp).
         if constexpr (std::is_same_v<T, std::int64_t> && GM == GapModel::Affine) {
-            if (!rows && own_narrows && int64_narrow_group_capped(K.level) &&
+            if (!rows && own_narrows && int64_narrow_group_kb(K.level) != 0 &&
                 gate_override(Gate::InterGroupBytes) < 0) {
-                size_t kb = kInt64NarrowGroupKb;
+                size_t kb = int64_narrow_group_kb(K.level);
                 if (s_.n_threads != 1 && threads_share_cores(s_.n_threads)) kb = kb * kInterSmtBudget16 / 16;
                 NwIntBound<std::int16_t> b16;
                 if ((la + 1) * (lb + 1) * static_cast<size_t>(Wn) * 3 * sizeof(NI) > (kb << 10) &&

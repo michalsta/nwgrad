@@ -78,12 +78,12 @@ def test_every_route_gives_the_same_results(dtype, mode, threads, gap):
             assert out == ref, (lv, ov)
 
 
-def _plan(dtype, kind, L, mode, threads, n=32, gap="affine", **ov):
+def _plan(dtype, kind, L, mode, threads, n=32, gap="affine", kernel="avx2", **ov):
     rng = np.random.default_rng(L)
     A, B = _pairs(rng, kind, n, L, L)
     with _tuning.override(**ov):
         b = CLS[dtype](A, B, _params(kind, gap), n_threads=threads, gap_model=gap, mode=mode,
-                       grad_mode="hard", kernel="avx2")
+                       grad_mode="hard", kernel=kernel)
         return list(b._inter_plan())[:2]
 
 
@@ -162,3 +162,16 @@ def test_linear_double_follows_its_grid_own_fill():
     if (os.cpu_count() or 1) >= 4:
         assert _plan("double", "dna", 200, "local", 2, gap="linear")[0] == 0
         assert _plan("double", "dna", 200, "global", 2, gap="linear") == [32, 0]
+
+
+@pytest.mark.skipif("sse4" not in LEVELS, reason="needs the sse4 level")
+@pytest.mark.parametrize("mode", ["global", "local"])
+@pytest.mark.parametrize("threads", [1, 2])
+def test_int64_narrow_groups_at_sse4(mode, threads):
+    if threads > 1 and (os.cpu_count() or 1) < 4:
+        pytest.skip("two threads must not share a core")
+    # 4 int32 lanes, 12 B a cell, 400 KiB: 61 x 61 (179 KB) shares, 121 x 121 (703 KB) runs
+    # its own fill, at int16 lanes.
+    assert _plan("int64", "dna", 60, mode, threads, kernel="sse4") == [32, 0]
+    assert _plan("int64", "dna", 120, mode, threads, kernel="sse4")[0] == 0
+    assert _plan("int64", "dna", 120, mode, threads, kernel="sse4", inter_group_bytes=None) == [32, 0]

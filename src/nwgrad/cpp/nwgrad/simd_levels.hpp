@@ -1482,6 +1482,14 @@ inline constexpr GateLevelCaps kGateCapsSse4 = [] {
     // float32 Global over <= 8 letters (2026-12-24, below): the own striped kernels win
     // without the band here, related and unrelated pairs alike.
     c.f32.score_small_global = 70000; c.f32_small_global_lin = 8000;
+    // int16's shared affine fill with several threads (2026-12-25; hard affine, pairs of
+    // L +-10 %, shared / own): wloczykij (Piledriver), 8 threads on one node: DNA L140
+    // 0.67-0.71, L160 0.70-0.81, L200 1.22-1.55; protein L140 0.85-0.97, L160 0.87-1.03,
+    // L200 1.46-1.78.  nighthaven forced to sse4, 6 threads: DNA L160 0.72-0.76, L200
+    // 0.79-0.84, L250 0.92-1.12; protein L160 0.83-1.01, L200 0.92-1.08.  1024 KiB ended
+    // at L147 (default / best 1.11-1.57 at L140-L160 on wloczykij, 1.18-1.36 at L160 on
+    // nighthaven); 1536 KiB is L180, between what both hosts win and where Piledriver loses.
+    c.i16.group_kb = 1536;
     return c;
 }();
 inline constexpr GateLevelCaps kGateCapsSse2 = [] {
@@ -1663,16 +1671,25 @@ inline constexpr uint32_t kSmallI16GroupKb = 2560;
 // and the default ran the group through L160 (6 threads; int32's budget), L140 (12) and L400
 // (1 thread, DNA): default / best up to 1.90, 1.73 and 2.29.  The cap: kInt64NarrowGroupKb
 // of the group's int32 tables (800 KiB: L90 at 8 lanes; 9/16 of it with two threads a core),
-// for pairs int16 holds and whose own fill narrows (BatchEngine::narrow_eligible_).  AVX2
-// only: the other levels are unmeasured.
-inline constexpr uint32_t kInt64NarrowGroupKb = 800;
-inline bool int64_narrow_group_capped(int level) noexcept {
+// for pairs int16 holds and whose own fill narrows (BatchEngine::narrow_eligible_).
+// The SSE levels (4 int32 lanes against 8 int16): the same fault, larger.  Group / own,
+// wloczykij (Piledriver sse4), 8 threads on one node: DNA Global L100 0.97, L120 1.06, L160
+// 1.42, L200 2.77, L250 7.08; protein Global L60 1.02, L80 1.09, L120 1.32, L200 3.08; one
+// thread DNA Global L140 1.06, L250 1.73, L400 3.46; protein L100 1.13, L250 2.01.
+// nighthaven forced to sse4, 6 threads: DNA Global L100 1.03, L160 1.32, L250 1.90; protein
+// L80 1.15, L160 1.54; one thread DNA L140 1.35, L300 1.71; protein L100 1.25, L300 1.81.
+// The default ran the group at every one of those lengths.  kInt64NarrowGroupKbSse = 400
+// KiB (L91 at 4 lanes).  AVX-512 and NEON: unmeasured, no cap.
+inline constexpr uint32_t kInt64NarrowGroupKb = 800, kInt64NarrowGroupKbSse = 400;
+inline uint32_t int64_narrow_group_kb(int level) noexcept {
 #if !(defined(__aarch64__) || defined(_M_ARM64))
-    return level == static_cast<int>(SimdLevel::Avx2);
+    if (level == static_cast<int>(SimdLevel::Avx2)) return kInt64NarrowGroupKb;
+    if (level == static_cast<int>(SimdLevel::Sse4) || level == static_cast<int>(SimdLevel::Baseline))
+        return kInt64NarrowGroupKbSse;
 #else
     (void)level;
-    return false;
 #endif
+    return 0;
 }
 template <class T> constexpr bool small_i16_group_level(int level) noexcept {
 #if !(defined(__aarch64__) || defined(_M_ARM64))

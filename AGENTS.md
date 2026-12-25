@@ -3451,9 +3451,10 @@ main.
 yet: below).  Timing 12 threads against 6 on nighthaven showed cells that were SLOWER
 with more threads, and taking them apart (`smt3.py`-style sweep: hard affine, 20 %-mutated
 pairs of L +-10 %, the default against the own fill and against the shared fill with its
-byte budget lifted; 1, 6 and 12 threads) found two routing faults that are not about 12
-threads at all.  Both fixes are routing only (a lane of a shared fill is the pair's own
-table), AVX2 only (the other levels are unmeasured), and leave every result bit for bit.
+byte budget lifted; 1, 6 and 12 threads) found routing faults that are not about 12
+threads at all.  Every fix is routing only (a lane of a shared fill is the pair's own
+table) and leaves every result bit for bit; items 1-4 are AVX2's, item 5 the SSE levels'
+(AVX-512 and NEON: unmeasured, unchanged).
 
 1. **int16 groups over alphabets of up to 8 letters stopped at protein's crossover.**
    `i16.group_kb` (1280 KiB, ~L116 at 16 lanes) was set on 2026-12-16 where the PROTEIN
@@ -3505,6 +3506,18 @@ table), AVX2 only (the other levels are unmeasured), and leave every result bit 
    int16's cap, L291, but an int32 pair's own linear fill is slower than int16's, so its
    crossover is ~L335); the integers at L700 with one thread 1.13-1.30 (the 16 MiB floor
    ends at L723 and the shared fill still wins 0.45-0.67 there; nothing longer measured).
+5. **The SSE levels have the int64 fault too, larger, and a short int16 budget.**  Measured
+   on both kinds of SSE4 host (wloczykij, Piledriver, 8 threads on one node and 1 thread;
+   nighthaven with `NWGRAD_ISA=sse4`, 6 threads and 1).  int64 group (4 int32 lanes) / own
+   (8 int16 lanes): wloczykij DNA Global L120 1.06, L160 1.42, L200 2.77, L250 7.08, one
+   thread L250 1.73, L400 3.46; nighthaven DNA Global L160 1.32, L250 1.90, protein L160
+   1.54; and the default shared at every one of those lengths.  `kInt64NarrowGroupKbSse` =
+   400 KiB (L91).  int16 (`kGateCapsSse4`, `i16.group_kb` 1024 -> 1536 KiB, L147 -> L180):
+   shared / own at L160 wloczykij DNA 0.70-0.81, protein 0.87-1.03; nighthaven DNA
+   0.72-0.76; at L200 wloczykij 1.22-1.78, nighthaven 0.79-1.08 -- so the budget stops
+   between what both win and where Piledriver loses.  SSE2's table is unchanged
+   (unmeasured); so is one thread, where the two hosts disagree (nighthaven's shared int16
+   fill wins to L400, 0.84-0.95; wloczykij's loses from L250-L300).
 - Protein int16 / int32 and every float cell: unchanged, within one length step of their
   crossovers (6 threads protein int16 Global L100-L120 shares at 1.09-1.20, Local 0.89-1.00:
   one budget for both modes; left).
