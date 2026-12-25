@@ -3617,11 +3617,15 @@ Default / better route before:
   1.01-1.08, L500 1.18-1.31, L700 1.75-2.22): 25000 cells; float32 Global 200000 (L446:
   L500 1.01-1.03, L700 1.18-1.21). The integers win everywhere to L700 and keep their route.
 
-**After** (solace, default / better route): 8 threads affine 0.93-1.18 in every cell
-(integers <= 1.13), linear 0.96-1.03; 16 threads affine <= 1.12 and linear <= 1.05 but for
-the L80 cells of the double-scaling build, rebuilt and re-run below; one thread integers
-0.96-1.08 except protein Local int16 / int32 L100 1.14-1.23 (a batch the budget cuts in
-two, where the mixed route is worse than either: not chased).
+**After** (solace, the final build, default / better route): 8 threads affine 0.93-1.18 in
+every cell (integers <= 1.13), linear 0.96-1.03; 16 threads affine 0.95-1.17 (DNA int16 /
+int32 L80 1.00-1.04, where the double-scaling build read 1.40-1.93), linear 0.93-1.05; one
+thread affine integers <= 1.15, floats 0.97-1.11 through L500 with protein float32 L700 at
+1.14-1.26 (its 64 MiB stops at L584 and the shared fill still wins there, 0.79-0.88: nothing
+longer was measured, so the cap stays), linear 0.99-1.02 through L500 and 1.08-1.22 for the
+integers at L700 (a +-10 % batch across the L720 cap; before: 1.43-1.79).  A batch that a
+budget cuts in two can run worse than either route (protein Local int16 / int32 L100, one
+thread, 1.14-1.23 on the first build): not chased.
 
 **Seen on spot and NOT acted on** (half an hour was not enough to place a cap): with 4
 threads the affine shared fill loses from L400 for the floats and int16 / int32 over DNA
@@ -3631,7 +3635,12 @@ off); at L250 it shares where L250 +-10 % straddles the budget (1.14-1.22). NEON
 int16 / int32 with 4 threads go own at L500 (shared 0.61-0.75; 1.33-1.93 off). TODO.md.
 
 **Checks.** Routing only (a lane of a shared fill is the pair's own table).
-`test_thread_routing.py::test_avx512_budgets` / `test_neon_budgets` pin the plans.
+`test_thread_routing.py::test_avx512_budgets` / `test_neon_budgets` pin the plans.  solace
+(AVX-512, wheel built on cudak with the release flags): the Python suite 8643 passed, and
+again under `NWGRAD_FORCE_KERNEL=simd`; `tools/fuzz_ab.py` against main `f10778d` 300 seeds
+at avx512 and 300 at avx2, 0 differ.  The NEON budgets were set from spot's sweeps and NOT
+re-run there (the machine was gone): their plans are pinned by the test, which CI's ARM64
+job runs; the default / better-route check on an M1 is owed (TODO.md).
 
 ### Score-only integer kernel: two segments a trip (branch `perf/int-unroll`, 2026-10-31)
 
