@@ -176,7 +176,19 @@ def test_dna_alone_keeps_a_wider_byte_budget():
     one = nwgrad.SeqPairBatchInt16(A, A, p, n_threads=1)
     two = nwgrad.SeqPairBatchInt16(A, A, p, n_threads=2)
     assert one._inter_plan()[:2] == [64, 0]
-    assert two._inter_plan()[:2] == [0, 64]
+    if level != "avx2":
+        assert two._inter_plan()[:2] == [0, 64]
+        return
+    # AVX2 (2026-12-25): int16 groups over small alphabets have a budget of their own with
+    # several threads (2560 KiB: L150 shares, L260 does not), and with one thread a Global
+    # group takes it in place of the 16 MiB, which Local keeps (test_thread_routing.py).
+    if (os.cpu_count() or 1) >= 4:
+        assert two._inter_plan()[:2] == [64, 0]
+    L = ["".join(rng.choice(list("ACGT"), 260)) for _ in range(64)]
+    kw = dict(gap_model="affine", grad_mode="hard")
+    assert nwgrad.SeqPairBatchInt16(L, L, p, n_threads=2, mode="local", **kw)._inter_plan()[:2] == [0, 64]
+    assert nwgrad.SeqPairBatchInt16(L, L, p, n_threads=1, mode="local", **kw)._inter_plan()[:2] == [64, 0]
+    assert nwgrad.SeqPairBatchInt16(L, L, p, n_threads=1, mode="global", **kw)._inter_plan()[:2] == [0, 64]
 
 
 def test_mostly_empty_groups_run_their_own_fill():
