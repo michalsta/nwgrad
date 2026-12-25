@@ -2265,6 +2265,19 @@ private:
             if (len) *--w = static_cast<uint32_t>(t << 30 | len);
             return w;
         }
+        // The same sink without the branch (walk_linear_global_h_): between bf_begin() and
+        // bf_end() `len` is the run's whole op (type << 30 | length), stored at every move,
+        // a new run a slot down.  A walk uses one form throughout; after bf_end() finish()
+        // has nothing left to write.
+        void bf_begin() noexcept { len = uint64_t{3} << 30; }   // no run: every move starts one
+        [[gnu::always_inline]] void bf(uint8_t k) noexcept {
+            const uint64_t same = (len >> 30) == k;
+            w += same; --w;
+            const uint64_t grown = len + 1, fresh = (uint64_t{k} << 30) + 1;
+            len = fresh ^ ((fresh ^ grown) & (uint64_t{0} - same));
+            *w = static_cast<uint32_t>(len);
+        }
+        void bf_end() noexcept { len = 0; }
     };
     // fn(mv) runs the one traceback walk of pair i; with keep, mv is an OpsSink into
     // path_[i] (and the end cell and kStored are recorded), else NoMoves.  A path has at

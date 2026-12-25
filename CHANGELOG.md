@@ -177,6 +177,10 @@ M1 (NEON). All builds use release-wheel compiler flags.
   pairs 0.75–0.81, L1000 0.59 (AVX2). int8 on a set of unrelated-pair cells:
   geometric mean 0.41 on AVX2. On AVX-512: DNA L1000 Local int16 0.46–0.47, and protein L1000 affine int16
   0.75.
+- **Paths of short linear-gap Global pairs.** The traceback of a linear Global pair of up
+  to 255 residues a side no longer branches on the move it finds: 0.81–0.83× the time of
+  a path call on 22 x 50 pairs in int16 / int32 and 0.90× in float32 (AVX2 and AVX-512,
+  one thread; 0.85 / 0.93 with eight). Same paths, ties included.
 - **Small integers in general** (int16, protein L200, 1 thread, hard gradient /
   score-only): AVX2 0.92 / 0.86, AVX-512 0.84 / 0.81, M1 0.88 / 0.87.
 - **Soft (forward-backward).** Double with flush-to-zero: 0.42–0.71 at 1 thread from
