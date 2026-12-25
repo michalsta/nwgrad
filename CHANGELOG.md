@@ -166,10 +166,9 @@ M1 (NEON). All builds use release-wheel compiler flags.
   table-lookup substitution scores in the inter-pair kernels. On AVX-512, int8 lanes
   bring miRNA score-only to 0.81 for int16 and 0.47 for int32 (1 thread).
 - **Short pairs with learned parameters.** The shared fill builds its B-residue masks
-  several columns at a time in registers on x86 (float32 / int32 at AVX2 and SSE, double
-  / int64 at AVX2 and AVX-512). A training step on 22 x 50 pairs with real-valued or
-  tracked parameters takes 0.94–0.99× the time on AVX2 and 0.96–0.98× at SSE4. Results are
-  bit-identical.
+  several columns at a time in registers on x86. A training step on 22 x 50 pairs with
+  real-valued or tracked parameters takes 0.94–0.99× the time on AVX2, 0.96–0.98× at SSE4
+  and 0.93–0.97× on AVX-512. Results are bit-identical.
 - **Long Global DNA score-only batches in float32 / double** now take the per-pair route
   where the adaptive band serves it, instead of the inter-pair kernel that bypassed the
   band. Related DNA L1000 pairs on AVX2: 0.25–0.56 of the time (1 and 6 threads); on SSE4

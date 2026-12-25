@@ -275,8 +275,12 @@ struct InterCommon {
     static constexpr bool kMaskTranspose = IW >= 16;
     static constexpr bool kMaskBlocks = false;   // gcc builds the byte transpose lane by lane there
 #else
-    static constexpr bool kMaskTranspose = IW >= 16 || (IW >= 8 && sizeof(T) == 2);
-    static constexpr bool kMaskBlocks = IW >= 4;   // where kMaskTranspose is not taken
+    // x86: the blocks at every lane count from 4.  They replaced the two-loop transposition
+    // where it had been taken (16 lanes and up, int16 at 8): 0.96-0.98 of it on the integer
+    // tree cells at AVX2 / SSE4 / SSE2 (nighthaven), float32 at AVX-512's 16 lanes 0.96-0.97
+    // of the whole 22 x 50 step, int16 at 32 lanes 0.99-1.00 (solace), 2026-12-25.
+    static constexpr bool kMaskTranspose = false;
+    static constexpr bool kMaskBlocks = IW >= 4;
 #endif
     const InterJobT<T>& J;
     static constexpr int levels = Lv;
@@ -401,22 +405,26 @@ struct InterCommon {
                 // then widened and shifted.  No insert per lane and bit, and no store for a
                 // wide load to wait on (the stall the form above avoids by its two loops).
                 // The lane-by-lane build was 5 % of a 22 x 50 float32 linear step on AVX2
-                // (nighthaven, perf, 2026-12-25).  Whole blocks inside every lane's B only:
-                // the loads stay within the sequences.
+                // (nighthaven, perf, 2026-12-25).  Blocks inside every lane's B only: the loads
+                // stay within the sequences.
                 using E = std::remove_cvref_t<decltype(ivl{}[0])>;
                 typedef unsigned char u8v __attribute__((vector_size(IW)));
                 constexpr int EB = 8 * sizeof(E);
                 int nmin = n;
                 if (J.nb) for (int l = 0; l < IW; ++l) nmin = std::min(nmin, J.nb[l]);
-                for (; jb + IW - 1 <= nmin; jb += IW) {
+                // The last block is moved back to end at nmin (some columns built twice, the
+                // same values), so a B of at least IW residues leaves no column over.
+                while (jb <= nmin && nmin >= IW) {
+                    const int j0 = std::min(jb, nmin - IW + 1);
                     u8v r[IW];
-                    for (int l = 0; l < IW; ++l) std::memcpy(&r[l], J.b[l] + (jb - 1), IW);
+                    for (int l = 0; l < IW; ++l) std::memcpy(&r[l], J.b[l] + (j0 - 1), IW);
                     ivtranspose<u8v, IW>(r);
                     for (int t = 0; t < IW; ++t) {
                         const ivl wv = __builtin_convertvector(r[t], ivl);
                         for (int k = 0; k < levels; ++k)
-                            bits[Lv * (jb + t) + k] = (wv << (EB - 1 - k)) >> (EB - 1);   // bit k, as 0 / -1
+                            bits[Lv * (j0 + t) + k] = (wv << (EB - 1 - k)) >> (EB - 1);   // bit k, as 0 / -1
                     }
+                    jb = j0 + IW;
                 }
             }
             for (int j = jb; j <= n; ++j)
