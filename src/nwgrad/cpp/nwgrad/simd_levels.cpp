@@ -644,10 +644,13 @@ int band_run(BandReq& q, double& score) {
             const std::size_t wd = static_cast<std::size_t>((job.hi - job.lo) / 2 + 1);
             job.cstride = wd + kPad;
             const std::size_t need = (static_cast<std::size_t>(m) + n + 1) * job.cstride + kPad;
-            if (std::is_floating_point_v<T> && mode != 2 &&
-                need * static_cast<std::size_t>(std::max(1, q.workers)) > kBandFloatCodeBytes * (q.workers > 1 ? 1 : 4)) return -1e300;
+            if (std::is_floating_point_v<T> && mode != 2 && q.workers <= 1 && need > kBandFloatCodeBytes * 4) return -1e300;
             if (sc.codes.size() < need) sc.codes.resize(need);
             job.codes = sc.codes.data();
+            const int ntm = band_nt_mode();
+            job.nt = ntm >= 0 ? ntm
+                              : (q.workers >= 3 && job.cstride >= kBandNtMinRow &&
+                                 need * static_cast<std::size_t>(q.workers) > kBandNtBytes);
         } else {
             job.codes = nullptr; job.cstride = 0;
         }
@@ -684,7 +687,15 @@ int band_run(BandReq& q, double& score) {
         const int w1 = width_for(s);
         if (w1 <= w) { w_final = w1; if (want_path) sfin = fill(w1, true); break; }
         if (w1 >= wcap && mode != 2) return decline();
-        if (spent + frac(w1) <= max_frac) { w_final = w1; sfin = fill(w1, want_path); break; }
+        // A path's code table past the cache with several workers: the band's share is capped
+        // by what still wins there (band_path_max_frac, simd_levels.hpp).
+        double lim = max_frac;
+        if (want_path && mode != 2 &&
+            frac(w1) * full_cells * static_cast<double>(std::max(1, q.workers)) > static_cast<double>(kBandCodeCacheBytes))
+            lim = std::min(lim, band_path_max_frac(q.linear != 0, std::is_integral_v<T> ? 2 : sizeof(T) == 8 ? 1 : 0, q.workers, q.shared_core != 0));
+        if (want_path && mode != 2 && std::is_integral_v<T> && !q.linear && mn < kBandAffineIntNarrowLong)
+            lim = std::min(lim, band_affine_int_narrow_frac(q.workers));
+        if (spent + frac(w1) <= lim) { w_final = w1; sfin = fill(w1, want_path); break; }
         // The lower bound may be the probe's fault (a band too narrow for the true path):
         // one wider probe, if it is still cheap; otherwise the full fill.
         if (4 * w < w1 && spent + frac(4 * w) <= 0.25 * max_frac) { w *= 4; continue; }
