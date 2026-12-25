@@ -378,6 +378,8 @@ struct BandReq {
     int workers = 1;                        // the call's concurrent workers (nw_concurrent_workers)
     std::vector<unsigned char>* hops = nullptr;
     int unit_only = 0;                      // under band_min_len: the unit-cost tier or nothing
+    int probe = 0;                          // a planner's question (BatchEngine::band_probe_): the policy of `mode`,
+                                            // the predictor neither read nor moved
 };
 using band_try_fn = int (*)(BandReq&, double& score);
 
@@ -1293,6 +1295,27 @@ inline constexpr bool kSoftCkptByDefault = false;
 // SSE linear 200000 cells (L500 on) / affine 10^6 (L1000 on, where its counts stop losing);
 // AVX2 linear 200000 / affine none; NEON 250000 for both (L500 on); AVX-512 its measured
 // 40000000 for both.
+// Since the adaptive band (2026-12-17) a long Global pair's own fill runs the band, which
+// the shared score kernel never reaches (2026-12-24, nighthaven AVX2, main 7e730dc, DNA
+// score only, +-10 % L x L, 1 / 6 threads, own / shared speed): related pairs (10 % subst.,
+// 3 % indels) float32 affine L300 0.58-0.68, L500 0.88-1.01, L700 1.29-1.64, L1000-5000
+// 1.65-2.83; double affine L300 0.84-1.02, L400 0.95-1.18, L500-3000 1.07-2.49; float32
+// linear L300 1.03-1.45.  Unrelated pairs (the band mostly declines): affine own wins
+// L300-700 (double) / L500-1500 (float32) and LOSES from L1000 / L2000 (0.69-0.82); double
+// linear own wins from L200 (1.05-1.61) with or without the band.  22 x L pairs never
+// reach the band (min 22 < band_min_len): there the shared kernel wins affine at every
+// length to 22 x 3000 (own 0.33-0.85).  A cell cap cannot tell 22 x 3000 (69000 cells,
+// shared) from 300 x 300 (90000, own), so pairs the band can take leave by length:
+// score_small_band (_lin), min(len A, len B) -- AVX2 float32 affine 600, linear 300,
+// double affine 350 -- and double linear gets a cell cap, score_small_global_lin 30000
+// (sq L150 0.94-1.02 stays shared, L200 1.05-1.12 leaves; 22 x L1000 1.08-1.14 still
+// shared).  The cost, stated: unrelated long affine pairs lose 0.69-0.73 of the shared
+// speed (double from L1000, float32 from L2000), where related ones gain 1.5-2.8x.
+// SSE4 (the same sweep, NWGRAD_ISA=sse4): there the own striped kernels win without the
+// band, related and unrelated alike -- float32 affine from L300 (1.07-1.45 related,
+// 1.11-1.12 unrelated; 22 x L shared to 3000, own 0.59-0.92), linear from L150 (1.09-1.11;
+// 22 x L from B 200-300) -- so float32 caps 70000 (affine) / 8000 (linear) at SSE4; SSE2
+// unmeasured, unchanged.
 // One thread, alphabets of up to 8 letters (2026-11-04): the integers' small one-thread
 // budgets above come from protein, whose shared fill gathers; DNA's mask-blend fill wins
 // alone through L400 on AVX2 (15 MB of affine tables; L600, 34 MB, loses) and L300 on
@@ -1316,6 +1339,10 @@ struct GateTypeCaps {
     uint32_t score_affine_g, score_linear_g;   // as score_affine / score_linear, Global mode
     uint32_t score_affine_1, score_affine_g1;  // score_affine / score_affine_g when n_threads == 1
     uint32_t score_small_global_lin = 0;       // score_small_global for LINEAR gaps (0: the same cap)
+    // Global score only, alphabets <= 8: min(len A, len B) from which a pair the adaptive
+    // band can run takes its own fill whatever the cell cap (0 = never), affine / linear
+    // gaps (band_score_own below).
+    uint32_t score_small_band = 0, score_small_band_lin = 0;
 };
 // A float32 batch's soft pass runs in float32 from these cells (M+1)(n+1) on; below, in
 // double (0 = always float32).  bench_soft_f32 on nighthaven, solace and the M1, 1 thread
@@ -1356,8 +1383,8 @@ inline constexpr GateLevelCaps kGateCapsSse    { {       6600,     1700,      20
                                                  {          0,     1700,          0,     3072,      12288,          0,          0,          0,          0,       1700,       3800,       3800 },   // int64
                                                  3072, 8192, 33000,
                                                  { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0, 200000 };
-inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20000,     3072,      12288,       4700, kGateNoCap, kGateNoCap,      31000,      10300,      31000,      31000 },
-                                                 {       6600,     1700,      20000,     3072,      12288,       1900, kGateNoCap, kGateNoCap,       6600,       6600,       6600,       6600 },
+inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20000,     3072,      12288,       4700, kGateNoCap, kGateNoCap,      31000,      10300,      31000,      31000,          0, 600, 300 },   // float32 (band: 2026-12-24, below)
+                                                 {       6600,     1700,      20000,     3072,      12288,       1900, kGateNoCap, kGateNoCap,       6600,       6600,       6600,       6600,      30000, 350,   0 },   // double (small_glob_lin, band: 2026-12-24)
                                                  {       1700,     1700,       4000,     1280,       1536,      41000,     400000, kGateNoCap,       1700,       1700,       1700,       1700,    1600000 },   // int16 (2026-12-16, below)
                                                  {       1700,     3800,       4000,     2560,       2048,       1900,       1900, kGateNoCap,       1700,       3800,       1700,       1700 },
                                                  {       3800,     1700,       2500,     3072,      12288,       2800,       1900, kGateNoCap,       3800,       1700,       3800,       3800 },
@@ -1452,6 +1479,9 @@ inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8
 inline constexpr GateLevelCaps kGateCapsSse4 = [] {
     GateLevelCaps c = kGateCapsSse;
     c.i16.score_small_local = 41000; c.i16.score_small_global = 41000;
+    // float32 Global over <= 8 letters (2026-12-24, below): the own striped kernels win
+    // without the band here, related and unrelated pairs alike.
+    c.f32.score_small_global = 70000; c.f32_small_global_lin = 8000;
     return c;
 }();
 inline constexpr GateLevelCaps kGateCapsSse2 = [] {
@@ -1548,6 +1578,24 @@ inline bool inter_score_ok(size_t nalpha, int M, int n, bool affine, bool local,
                                    : gate_cap(Gate::InterScoreGatherCells,
                                               affine ? aff : (local ? c.score_linear : c.score_linear_g));
     return static_cast<size_t>(M + 1) * static_cast<size_t>(n + 1) <= cap;
+}
+// Global score only, alphabets <= 8: the pair's own fill runs the adaptive band
+// (Aligner::band_score_), which the shared score kernel never reaches, so a pair the band
+// can take leaves the shared kernel from min(len A, len B) >= score_small_band (_lin) on,
+// whatever inter_score_ok's cell cap says.  The caller checks what the band needs of the
+// batch (Global, untracked, every gap parameter >= 0, a vector backend).  Off with the band
+// (band_global 0), under band_min_len in band mode 1, and while inter_score_small_cells is
+// overridden (that override then decides alone, as the sweeps expect).
+template <class T>
+inline bool band_score_own(size_t nalpha, size_t la, size_t lb, bool affine, int level) noexcept {
+    if (nalpha > 8 || gate_override(Gate::InterScoreSmallCells) >= 0) return false;
+    const int bm = band_mode();
+    if (bm == 0) return false;
+    const GateTypeCaps& c = gate_caps(level).of<T>();
+    const uint32_t from = affine ? c.score_small_band : c.score_small_band_lin;
+    const size_t mn = std::min(la, lb);
+    if (from == 0 || mn < from) return false;
+    return bm == 2 || mn >= static_cast<size_t>(band_min_len());
 }
 // The cell cap for a linear hard pair of T: over 8 letters the level's per-type gather
 // cap (0: never) under the overrides that apply (the type's, Global's); up to 8 letters

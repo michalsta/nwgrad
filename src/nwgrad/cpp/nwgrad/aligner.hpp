@@ -615,10 +615,41 @@ struct Aligner {
             if (gj) *gj = guide_j_affine_hb();
             return off;
         }
-        int pos = cap;
-        path_walk_(buf, [&](uint8_t k) { put(--pos, k); mv(k); }, i0, j0, gj);
-        return pos;
+        // The walk's moves go to pk_ through a PackSink (8 to a uint16_t word), then into
+        // dst at once: a byte store in the walk (the old put(), an OR into dst) may alias
+        // every member of this Aligner, so gcc reloaded the walk's members (rs_, tgeb_,
+        // the stride, pointers_ ...) and the sink's position at every step: the tracked
+        // walk ran ~35 % longer than the untracked one, which stores doubles (perf, float
+        // linear global, miRNA 22 x 50, cudak).  A uint16_t store aliases none of them.
+        pk_.resize(static_cast<size_t>(cap) / 8 + 1);
+        PackSink<std::remove_reference_t<Mv>> sink{pk_.data(), static_cast<int64_t>(cap) - 1, 0, &mv};
+        path_walk_(buf, sink, i0, j0, gj);
+        const int off = static_cast<int>(sink.p + 1);
+        if (off & 7) pk_[static_cast<size_t>(off) >> 3] = static_cast<uint16_t>(sink.acc << (2 * (off & 7)));
+        const size_t from = 2 * (static_cast<size_t>(off) >> 3), to = (static_cast<size_t>(cap) + 3) / 4;
+        static_assert(std::endian::native == std::endian::little, "pk_'s words are the packed bytes");
+        if (to > from) std::memcpy(dst + from, reinterpret_cast<const uint8_t*>(pk_.data()) + from, to - from);
+        return off;
     }
+    // hard_path_packed's move sink: the move at position p (cap-1 first, then down) shifted
+    // into acc; when p is a multiple of 8 the word of positions p..p+7 is complete (p's
+    // move in its low bits: the packed layout) and goes to w[p / 8].  kLocalCopy: the
+    // out-of-line walk (path_walk_ool_) runs on a copy of it, so its state stays in
+    // registers rather than in the caller's frame.
+    template <class Mv>
+    struct PackSink {
+        static constexpr bool kLocalCopy = true;
+        uint16_t* w;
+        int64_t   p;
+        uint32_t  acc;
+        Mv*       mv;
+        void operator()(uint8_t k) {
+            acc = (acc << 2) | k;
+            if ((p & 7) == 0) { w[p >> 3] = static_cast<uint16_t>(acc); acc = 0; }
+            --p;
+            (*mv)(k);
+        }
+    };
     // The path's moves into mv (last first) and its guide into gj, after compute_viterbi():
     // guide_j_from_viterbi(buf) and the path in one walk (the same walk, so the same
     // guide), into a caller-owned gj (no allocation once it has grown).
@@ -666,7 +697,13 @@ struct Aligner {
     template <int WS, class Emit>
     [[gnu::noinline]] void path_walk_ool_ws_(const DpBuffer& buf, Emit& emit, int& i0, int& j0,
                                              std::vector<int>* gj) const {
-        path_walk_body_<WS>(buf, emit, i0, j0, gj);
+        if constexpr (requires { Emit::kLocalCopy; }) {   // (PackSink: see there)
+            Emit e = emit;
+            path_walk_body_<WS>(buf, e, i0, j0, gj);
+            emit = e;
+        } else {
+            path_walk_body_<WS>(buf, emit, i0, j0, gj);
+        }
     }
 #else
         if constexpr (GM == GapModel::Linear && AM != AlignMode::Local)
@@ -687,7 +724,13 @@ struct Aligner {
     template <class Emit>
     [[gnu::noinline]] void path_walk_ool_(const DpBuffer& buf, Emit& emit, int& i0, int& j0,
                                           std::vector<int>* gj) const {
-        path_walk_body_(buf, emit, i0, j0, gj);
+        if constexpr (requires { Emit::kLocalCopy; }) {   // (PackSink: see there)
+            Emit e = emit;
+            path_walk_body_(buf, e, i0, j0, gj);
+            emit = e;
+        } else {
+            path_walk_body_(buf, emit, i0, j0, gj);
+        }
     }
     // WS (aarch64): the linear walk's end set, -1 = chosen in walk_linear (at run time), 0 =
     // glocal's (fixed), 1 = the runtime free ends (path_walk_ool_ws_).
@@ -2043,23 +2086,48 @@ private:
         tj.bx0 = tbx0_.data();
         if (rev_ready_) { tj.rgo_b = trgob_.data(); tj.rge_b = trgeb_.data(); }
         if (linear_opens_zero) {
-            tzero_.assign(static_cast<size_t>(m_) + 1, static_cast<T>(0));
+            // (only ever zeros: grown, never rewritten -- it was an assign per problem)
+            if (tzero_.size() < static_cast<size_t>(m_) + 1) tzero_.assign(static_cast<size_t>(m_) + 1, static_cast<T>(0));
             tj.go_a = tj.go_b = tzero_.data();
         }
         tj.ra = nullptr; tj.crow = nullptr; tj.nrow = 0;
         if (!profile) return;
-        if (!compact_ready_) {
-            crow_.assign(rs_.begin(), rs_.end());
-            std::sort(crow_.begin(), crow_.end());
-            crow_.erase(std::unique(crow_.begin(), crow_.end()), crow_.end());
-            ra_.resize(rs_.size());
-            for (size_t i = 0; i < rs_.size(); ++i)
-                ra_[i] = static_cast<uint32_t>(std::lower_bound(crow_.begin(), crow_.end(), rs_[i]) - crow_.begin());
-            compact_ready_ = true;
-        }
+        if (!compact_ready_) compact_rows_();
         if (crow_.size() * row_len * sizeof(T) <= track_profile_bytes().load(std::memory_order_relaxed)) {
             tj.ra = ra_.data(); tj.crow = crow_.data(); tj.nrow = static_cast<int>(crow_.size());
         }
+    }
+
+    // crow_: the distinct stacked rows of rs_, ascending; ra_[i]: rs_[i]'s index in crow_.
+    // When the rows span a short range (a few sets: PosimiR's 22 rows of K = 25 sets span
+    // < 100), by marks over that range, O(m + range); else by sorting.  Was a sort, a
+    // unique and m binary searches per problem: 8-10 % of a tracked linear glocal
+    // score_and_grad (per-pair striped fill, miRNA 22 x 50, cudak).
+    void compact_rows_() const {
+        const size_t m = rs_.size();
+        ra_.resize(m);
+        crow_.clear();
+        if (m == 0) { compact_ready_ = true; return; }
+        uint32_t lo = rs_[0], hi = rs_[0];
+        for (const uint32_t v : rs_) { lo = std::min(lo, v); hi = std::max(hi, v); }
+        const size_t range = static_cast<size_t>(hi - lo) + 1;
+        if (range <= 4 * m + 64) {
+            cmark_.assign(range, 0);
+            for (const uint32_t v : rs_) cmark_[v - lo] = 1;
+            for (size_t k = 0; k < range; ++k)
+                if (cmark_[k]) {
+                    cmark_[k] = static_cast<uint32_t>(crow_.size());
+                    crow_.push_back(lo + static_cast<uint32_t>(k));
+                }
+            for (size_t i = 0; i < m; ++i) ra_[i] = cmark_[rs_[i] - lo];
+        } else {
+            crow_.assign(rs_.begin(), rs_.end());
+            std::sort(crow_.begin(), crow_.end());
+            crow_.erase(std::unique(crow_.begin(), crow_.end()), crow_.end());
+            for (size_t i = 0; i < m; ++i)
+                ra_[i] = static_cast<uint32_t>(std::lower_bound(crow_.begin(), crow_.end(), rs_[i]) - crow_.begin());
+        }
+        compact_ready_ = true;
     }
 
     // The set of DP row i (1..m) for matches and gaps in B, and of row i (0..m) for gaps in A.
@@ -2119,32 +2187,26 @@ private:
             gtrk_ = gap_track;
         }
         rs_.resize(m);
-        for (size_t i = 0; i < m; ++i)
-            rs_[i] = static_cast<uint32_t>(trk_[i]) * static_cast<uint32_t>(nalpha_) + a_idx_[i];
         compact_ready_ = false;
         rev_ready_ = false;
         tgoa_.resize(m + 1); tgea_.resize(m + 1); tgob_.resize(m + 1); tgeb_.resize(m + 1);
         tbx0_.resize(m + 1);
-        if (gapsT) {
-            for (size_t i = 0; i <= m; ++i) {
-                const T* g = gapsT + 4 * static_cast<size_t>(gtrk_[i]);
-                tgoa_[i] = g[AlignParams::kOpenA]; tgea_[i] = g[AlignParams::kExtendA];
-            }
-            for (size_t i = 1; i <= m; ++i) {
-                const T* g = gapsT + 4 * static_cast<size_t>(trk_[i - 1]);
-                tgob_[i] = g[AlignParams::kOpenB]; tgeb_[i] = g[AlignParams::kExtendB];
-            }
-        } else {
-            for (size_t i = 0; i <= m; ++i) {
-                const int g = gtrk_[i];
-                tgoa_[i] = static_cast<T>(params_->gap(g, AlignParams::kOpenA));
-                tgea_[i] = static_cast<T>(params_->gap(g, AlignParams::kExtendA));
-            }
-            for (size_t i = 1; i <= m; ++i) {
-                const int t = trk_[i - 1];
-                tgob_[i] = static_cast<T>(params_->gap(t, AlignParams::kOpenB));
-                tgeb_[i] = static_cast<T>(params_->gap(t, AlignParams::kExtendB));
-            }
+        if (gapsT) {   // (the batch's case) every per-row array in one pass: setup_tracks_ was
+                       // 4-7 % of a tracked linear score_and_grad in five (cudak, miRNA 22 x 50)
+            setup_rows_fused_(gapsT);
+            return;
+        }
+        for (size_t i = 0; i < m; ++i)
+            rs_[i] = static_cast<uint32_t>(trk_[i]) * static_cast<uint32_t>(nalpha_) + a_idx_[i];
+        for (size_t i = 0; i <= m; ++i) {
+            const int g = gtrk_[i];
+            tgoa_[i] = static_cast<T>(params_->gap(g, AlignParams::kOpenA));
+            tgea_[i] = static_cast<T>(params_->gap(g, AlignParams::kExtendA));
+        }
+        for (size_t i = 1; i <= m; ++i) {
+            const int t = trk_[i - 1];
+            tgob_[i] = static_cast<T>(params_->gap(t, AlignParams::kOpenB));
+            tgeb_[i] = static_cast<T>(params_->gap(t, AlignParams::kExtendB));
         }
         tgob_[0] = tgeb_[0] = tbx0_[0] = static_cast<T>(0);
         // The column-0 border, by runs of bitwise-equal extends (see above).
@@ -2165,6 +2227,50 @@ private:
                 const T go = tgob_[1];
                 tbx0_[i] = (s == 1) ? -(go + static_cast<T>(i) * ge)
                                     : -(go + (csum + static_cast<T>(i - s + 1) * ge));
+            }
+        }
+    }
+
+    // setup_tracks_'s per-row arrays from gapsT in one pass over the rows: the same values,
+    // the same arithmetic in the same order (the border's runs of bitwise-equal extends
+    // included) as its separate loops.
+    void setup_rows_fused_(const T* gapsT) {
+        const size_t m = static_cast<size_t>(m_);
+        const uint16_t* trk = trk_.data();
+        const uint16_t* gtrk = gtrk_.data();
+        const uint8_t* a = a_idx_.data();
+        const uint32_t na = static_cast<uint32_t>(nalpha_);
+        uint32_t* rs = rs_.data();
+        T* goa = tgoa_.data(); T* gea = tgea_.data(); T* gob = tgob_.data(); T* geb = tgeb_.data();
+        T* bx0 = tbx0_.data();
+        {
+            const T* g = gapsT + 4 * static_cast<size_t>(gtrk[0]);
+            goa[0] = g[AlignParams::kOpenA]; gea[0] = g[AlignParams::kExtendA];
+        }
+        gob[0] = geb[0] = bx0[0] = static_cast<T>(0);
+        T go1 = static_cast<T>(0);
+        T csum = static_cast<T>(0);     // C_{s-1}: the sum over rows before the current run
+        size_t s = 1;                   // the current run's first row
+        for (size_t i = 1; i <= m; ++i) {
+            const uint32_t t = trk[i - 1];
+            rs[i - 1] = t * na + a[i - 1];
+            const T* ga = gapsT + 4 * static_cast<size_t>(gtrk[i]);
+            goa[i] = ga[AlignParams::kOpenA]; gea[i] = ga[AlignParams::kExtendA];
+            const T* gb = gapsT + 4 * static_cast<size_t>(t);
+            const T ge = gb[AlignParams::kExtendB];
+            gob[i] = gb[AlignParams::kOpenB]; geb[i] = ge;
+            if (i == 1) go1 = gob[1];
+            if (i > 1 && std::bit_cast<nw_bits_t<T>>(ge) != std::bit_cast<nw_bits_t<T>>(geb[i - 1])) {
+                csum = (s == 1) ? static_cast<T>(i - 1) * geb[i - 1]
+                                : csum + static_cast<T>(i - s) * geb[i - 1];
+                s = i;
+            }
+            if constexpr (GM == GapModel::Linear) {
+                bx0[i] = (s == 1) ? -static_cast<T>(i) * ge
+                                  : -(csum + static_cast<T>(i - s + 1) * ge);
+            } else {
+                bx0[i] = (s == 1) ? -(go1 + static_cast<T>(i) * ge)
+                                  : -(go1 + (csum + static_cast<T>(i - s + 1) * ge));
             }
         }
     }
@@ -5030,6 +5136,11 @@ private:
     // fields the walks and fills read by 4 bytes; protein L300 linear Local float32 path
     // read 1.014-1.025 on M1 on four code layouts, 2026-11-13).
     int sg_ = kSgGlocal;
+    // Tracked scratch, after sg_ for the same reason (in the middle of the tracked members
+    // they cost untracked float32 affine batches +0.45 % instructions on AVX2, nighthaven,
+    // 2026-12-24): compact_rows_'s marks and hard_path_packed's words.
+    mutable std::vector<uint32_t> cmark_;
+    mutable std::vector<uint16_t> pk_;
     LhbJob<T> lhb_job_(DpBuffer& buf, int ncols, int nrows) {
         LhbJob<T> job{}; job.sat = sat_;
         job.b = lhb_b_.data(); job.n = ncols;

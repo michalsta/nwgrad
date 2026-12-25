@@ -191,18 +191,18 @@ static std::string flat_str(const nb::ndarray<nb::ro, nb::ndim<1>, nb::device::c
 // that pair's default); or ONE flat 1-D integer numpy array, every pair's entries
 // concatenated in pair order, pair i taking lens[i] of them (a flat array gives every
 // pair a track).  A C-contiguous uint16 array is read in place (`keep` holds it);
-// anything else is converted once into `own`.  view() is what the engine takes.
+// anything else, the per-pair sequences included, is converted once into `own` (pair i
+// at off[i] .. off[i+1]).  view() is what the engine takes.
 struct TracksArg {
-    std::vector<std::vector<uint16_t>> nested;
     std::vector<uint16_t> own;
     std::vector<size_t> off;
     nb::ndarray<nb::ro, nb::ndim<1>, nb::device::cpu> keep;
     const uint16_t* flat = nullptr;
-    bool given = false, is_flat = false;
+    bool given = false;
     PairTracks view() const {
         if (!given) return {};
-        if (is_flat) return PairTracks(flat, off.data(), off.size() - 1);
-        return PairTracks(&nested);
+        static const uint16_t none = 0;   // (no entries at all: still given, so tracked)
+        return PairTracks(flat ? flat : &none, off.data(), off.size() - 1);
     }
 };
 
@@ -226,7 +226,6 @@ static TracksArg to_tracks(const nb::handle& obj, const std::vector<size_t>& len
             throw nb::value_error((std::string("nwgrad: flat ") + what + " has " + std::to_string(arr.shape(0)) +
                                    " entries, expected " + std::to_string(total) +
                                    " (every pair's entries, concatenated)").c_str());
-        out.is_flat = true;
         if (code == static_cast<uint8_t>(nb::dlpack::dtype_code::UInt) && arr.dtype().bits == 16 &&
             (arr.stride(0) == 1 || total <= 1)) {
             out.flat = static_cast<const uint16_t*>(arr.data());   // in place
@@ -247,8 +246,42 @@ static TracksArg to_tracks(const nb::handle& obj, const std::vector<size_t>& len
     if (len != n)
         throw nb::value_error((std::string("nwgrad: ") + what + " needs one entry per pair (got " +
                                std::to_string(len) + " for " + std::to_string(n) + " pairs)").c_str());
-    out.nested.reserve(n);
-    for (nb::handle h : obj) out.nested.push_back(to_track(h, what));
+    // One sequence per pair: read into one flat buffer (a pair given None, or an empty
+    // sequence, an empty range: its default), so no vector per pair.  A list or tuple of
+    // exact ints is read directly; anything else (numpy scalars, arrays, a bad entry)
+    // goes through to_track, which accepts and rejects exactly what it always did.  Was a
+    // std::vector<int64_t> and a std::vector<uint16_t> per pair (nanobind's list caster),
+    // ~0.5 us a miRNA pair (cudak).
+    out.off.assign(n + 1, 0);
+    size_t total = 0;
+    for (size_t i = 0; i < n; ++i) total += lens[i];
+    out.own.reserve(total);
+    size_t i = 0;
+    for (nb::handle h : obj) {
+        out.off[i] = out.own.size();
+        PyObject* o = h.ptr();
+        bool done = false;
+        if (PyList_CheckExact(o) || PyTuple_CheckExact(o)) {
+            const Py_ssize_t len = PySequence_Fast_GET_SIZE(o);
+            PyObject** items = PySequence_Fast_ITEMS(o);
+            const size_t start = out.own.size();
+            done = true;
+            for (Py_ssize_t k = 0; k < len; ++k) {
+                int overflow = 0;
+                const long long v = PyLong_CheckExact(items[k]) ? PyLong_AsLongLongAndOverflow(items[k], &overflow) : -1;
+                if (overflow || v < 0 || v >= SubstMatrix::kMaxSets) { done = false; break; }
+                out.own.push_back(static_cast<uint16_t>(v));
+            }
+            if (!done) out.own.resize(start);
+        }
+        if (!done) {
+            const std::vector<uint16_t> t = to_track(h, what);
+            out.own.insert(out.own.end(), t.begin(), t.end());
+        }
+        ++i;
+    }
+    out.off[n] = out.own.size();
+    out.flat = out.own.data();
     return out;
 }
 
