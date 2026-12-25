@@ -629,3 +629,46 @@ TEST_CASE("Grid's striped base block, int16 in the saturating regime", "[grid][t
     }
     REQUIRE(striped > 0);
 }
+
+TEST_CASE("floating auto takes Grid below hb_cutoff from the level's floor", "[grid][traceback]") {
+    // grid_float_min_rows (simd_levels.hpp): under the default cutoff an affine float pair of at
+    // least that many rows and columns runs Grid; below it, with a non-default cutoff, or where
+    // the level has no floor, Pointers as before.  Every run is Pointers' result.
+    std::mt19937 rng(20261225);
+    const AlignParams p = random_params(rng, 0);
+    std::uniform_int_distribution<int> aa(0, 19);
+    auto seq = [&](int n) { std::string s; for (int i = 0; i < n; ++i) s += kAA[aa(rng)]; return s; };
+    auto check = [&]<class AL>(int kern, const std::string& a, const std::string& b, int cutoff, bool expect) {
+        AL g, r;
+        for (auto* al : {&g, &r}) {
+            al->alloc_buf();
+            al->set_kernel(kern);
+            al->set_traceback(al == &g ? TracebackMode::Default : TracebackMode::Pointers);
+            if (cutoff) al->set_hb_cutoff(cutoff);
+            al->set_problem(a, b, p);
+            al->compute_viterbi();
+        }
+        REQUIRE(g.ran_grid() == expect);
+        REQUIRE(same_bits(g.score(), r.score()));
+        REQUIRE(g.alignment() == r.alignment());
+        REQUIRE(g.aligned() == r.aligned());
+        REQUIRE(g.guide_j_from_viterbi() == r.guide_j_from_viterbi());
+    };
+    const std::string A = seq(300), B = seq(340), S = seq(90), N = seq(120);
+    for (int kern : grid_backends()) {
+        if (kern == kBackendScalar) continue;
+        const int ff = grid_float_min_rows<float>(kern), fd = grid_float_min_rows<double>(kern);
+        using GF = Aligner<GapModel::Affine, AlignMode::Global, AlignBand::Full, float>;
+        using GD = Aligner<GapModel::Affine, AlignMode::Global, AlignBand::Full, double>;
+        using LD = Aligner<GapModel::Affine, AlignMode::Local, AlignBand::Full, double>;
+        using CD = Aligner<GapModel::Affine, AlignMode::Glocal, AlignBand::Full, double>;
+        check.template operator()<GF>(kern, A, B, 0, ff > 0 && ff <= 300);
+        check.template operator()<GD>(kern, A, B, 0, fd > 0 && fd <= 300);
+        check.template operator()<LD>(kern, A, B, 0, fd > 0 && fd <= 300);
+        check.template operator()<CD>(kern, A, B, 0, fd > 0 && fd <= 300);
+        check.template operator()<GD>(kern, S, B, 0, false);     // too few rows
+        check.template operator()<GD>(kern, A, N, 0, false);     // too few columns
+        check.template operator()<GD>(kern, A, B, 400, false);   // a chosen cutoff decides alone
+        check.template operator()<GD>(kern, A, B, 100, true);    // (and admits Grid past it, as always)
+    }
+}

@@ -790,7 +790,7 @@ enum class Gate : int {
     InterMinFill, SoftCkptRows, SoftCkptMinBytes, SoftDoubleFtz, ScoreInt8, InterScoreSmallCells, InterScoreInt8, ScoreInt8MinSegs, InterProfileBytes, InterGroupTiles, Count_,
     // Switches kept out of GateTable (their own override, soft_guide_defer_gate()): growing
     // the table moved its epoch and changed every gate reader's code in the engine units.
-    SoftGuideDefer = Count_, ScoreInt16, BandGlobal, BandMinLen, BandMaxPct, NarrowScores, CountAll_
+    SoftGuideDefer = Count_, ScoreInt16, BandGlobal, BandMinLen, BandMaxPct, NarrowScores, GridFloatMinRows, CountAll_
 };
 inline constexpr const char* kGateNames[] = {
     "inter_group_bytes", "inter_soft_bytes", "inter_score_gather_cells",
@@ -801,7 +801,7 @@ inline constexpr const char* kGateNames[] = {
     "soft_double_ftz", "score_int8", "inter_score_small_cells",
     "inter_score_int8", "score_int8_min_segs", "inter_profile_bytes", "inter_group_tiles",
     "soft_guide_defer", "score_int16", "band_global", "band_min_len", "band_max_pct",
-    "narrow_scores"};
+    "narrow_scores", "grid_float_min_rows"};
 static_assert(sizeof(kGateNames) / sizeof(kGateNames[0]) == static_cast<size_t>(Gate::CountAll_));
 inline constexpr int64_t kGateUnset = -1;
 inline constexpr int64_t kGateOff = INT64_MAX;
@@ -1128,6 +1128,39 @@ inline bool narrow_scores_on() noexcept {
     if (o >= 0) return o != 0;
     static const int64_t v = env_nonneg_int("NWGRAD_NARROW_SCORES");
     return v != 0;   // unset (-1): on
+}
+// Grid below hb_cutoff for the floating types (Aligner::grid_ok_): an affine pair of at
+// least this many rows AND columns runs Grid where the default cutoff (512 rows) kept it on
+// the Pointers fill -- the same result, Grid being Pointers' walk over re-filled blocks.
+// nighthaven (AVX2, 2026-12-25, own fills of +-10 % L x L pairs, ns per cell, Pointers /
+// Grid, 1 thread; path and hard gradient alike, Global / Local / Glocal within 0.03 of each
+// other): double DNA L100 1.29 / 1.34, L150 1.22 / 1.06, L200 1.15 / 0.93, L300 1.12 /
+// 0.79, L400 1.08 / 0.69, L500 0.90 / 0.62; protein L150 1.33 / 1.18, L300 1.23 / 0.89;
+// float32 DNA L100 1.00 / 1.09, L150 0.87 / 0.87, L200 0.79 / 0.76, L250 0.75 / 0.69, L400
+// 0.70 / 0.58, L500 0.61 / 0.50; protein L200 0.90 / 0.87, L300 0.85 / 0.86, L400 0.81 /
+// 0.75.  6 threads, the pairs past the shared fill's budget (ns x threads): double L250-500
+// 1.45-1.21 / 1.10-0.78, float32 0.88-0.81 / 0.80-0.64.  So: double from 150, float32 from
+// 200, at the levels measured (AVX2; SSE4 on the same host, see AGENTS.md); 0 = the cutoff
+// alone (AVX-512, NEON: unmeasured).  grid_float_min_rows overrides it for every level and
+// both types (0 / None: the cutoff alone).  A non-default hb_cutoff decides alone.
+inline std::atomic<int64_t>& grid_float_gate() noexcept {
+    static std::atomic<int64_t> v{kGateUnset};
+    return v;
+}
+inline constexpr int kGridFloatMinRowsF64 = 150, kGridFloatMinRowsF32 = 200;
+inline constexpr std::size_t kGridOwnGroupKb1 = 8192;   // inter_pair_fits
+template <class T>
+inline int grid_float_min_rows(int level) noexcept {
+    const int64_t o = grid_float_gate().load(std::memory_order_relaxed);
+    if (o >= 0) return o > (1 << 30) ? 0 : static_cast<int>(o);
+#if defined(__aarch64__) || defined(_M_ARM64)
+    (void)level;
+#else
+    if (level == static_cast<int>(SimdLevel::Avx2) || level == static_cast<int>(SimdLevel::Sse4) ||
+        level == static_cast<int>(SimdLevel::Baseline))
+        return sizeof(T) == 8 ? kGridFloatMinRowsF64 : kGridFloatMinRowsF32;
+#endif
+    return 0;
 }
 // Its counter (the tests' liveness check): narrowed runs walked from the int16 Scores
 // tables, counted only while switched on.
@@ -1542,12 +1575,21 @@ inline constexpr size_t kInterSmtBudget16 = 9;
 template <class T>
 inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W, int Ws,
                             bool single, int level, bool small_alpha = false,
-                            bool shared_core = false) noexcept {
+                            bool shared_core = false, bool grid_own = false) noexcept {
     const size_t cells = (la + 1) * (lb + 1);
     const GateLevelCaps& lc = gate_caps(level);
     const GateTypeCaps& tc = lc.template of<T>();
     size_t kb = single ? std::max(tc.group_kb_1, small_alpha ? lc.group_small_kb_1 : 0u) : tc.group_kb;
     if (shared_core && !single) kb = kb * kInterSmtBudget16 / 16;
+    // A double pair whose own fill is Grid (grid_float_min_rows; the caller says so), one
+    // thread: the own fill crosses the shared one earlier than against Pointers.  nighthaven
+    // AVX2, 2026-12-25, exact L x L affine paths, shared / own ns per cell: DNA Global L260
+    // 0.78 / 0.81, L290 0.80 / 0.79, L320 0.81 / 0.74, L350 0.81 / 0.72; Local L290 0.76 /
+    // 0.83, L320 0.77 / 0.77; protein Global L230 0.97 / 0.96, L260 0.99 / 0.91, L350 1.01 /
+    // 0.80; Local L260 0.97 / 0.98, L320 0.99 / 0.90.  8 MiB is L288 at 4 lanes.  float32
+    // keeps its budget (shared 0.36-0.58 / own 0.58-0.87 through L350), and so does every
+    // thread count above one (the crossover there, ~L185, is where the budget already is).
+    if (single && grid_own && std::is_same_v<T, double>) kb = std::min<size_t>(kb, kGridOwnGroupKb1);
     const size_t cap = gate_cap(Gate::InterGroupBytes, kb << 10);
     if (cells * static_cast<size_t>(W) * (affine ? 3 : 1) * sizeof(T) > cap) return false;
     if (!soft) return true;

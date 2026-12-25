@@ -1765,7 +1765,8 @@ NB_MODULE(nwgrad_ext, m) {
                   return band_gates()[static_cast<int>(g) - static_cast<int>(Gate::BandGlobal)].load();
               return g == Gate::SoftGuideDefer ? soft_guide_defer_gate().load()
                    : g == Gate::ScoreInt16 ? score_int16p_gate().load()
-                   : g == Gate::NarrowScores ? narrow_scores_gate().load() : gate_override(g);
+                   : g == Gate::NarrowScores ? narrow_scores_gate().load()
+                   : g == Gate::GridFloatMinRows ? grid_float_gate().load() : gate_override(g);
           }, nb::arg("name"));
     m.def("_gate_set", [gate_of](const std::string& name, int64_t v) {
               const Gate g = gate_of(name);
@@ -1775,6 +1776,9 @@ NB_MODULE(nwgrad_ext, m) {
               else if (g == Gate::SoftGuideDefer) soft_guide_defer_gate().store(v < 0 ? kGateUnset : v);
               else if (g == Gate::ScoreInt16) score_int16p_gate().store(v < 0 ? kGateUnset : v);
               else if (g == Gate::NarrowScores) narrow_scores_gate().store(v < 0 ? kGateUnset : v);
+              else if (g == Gate::GridFloatMinRows)
+              {   grid_float_gate().store(v < 0 ? kGateUnset : v);   // (plans ask it: inter_pair_fits)
+                  gate_table().epoch.fetch_add(1, std::memory_order_relaxed); }
               else set_gate_override(g, v);
           }, nb::arg("name"), nb::arg("value"));
     m.def("_gate_off_value", []() { return kGateOff; });
@@ -1848,7 +1852,8 @@ NB_MODULE(nwgrad_ext, m) {
             {"band_global", int64_t(kBandModeDefault)},
             {"band_min_len", int64_t(kBandMinLenDefault)},
             {"band_max_pct", int64_t(kBandMaxPctDefault)},
-            {"narrow_scores", int64_t(1)}};
+            {"narrow_scores", int64_t(1)},
+            {"grid_float_min_rows", int64_t(grid_float_min_rows<float>(be < 0 ? 0 : be))}};
     });
 
     m.def(
