@@ -768,14 +768,15 @@ struct Aligner {
             } else
                 walk_linear(buf, std::move(step));
 #else   // (the same step, written in the call: a named closure changed gcc 16's x86 code)
-            if constexpr (AM == AlignMode::Global) {
+            if constexpr (AM != AlignMode::Local) {
                 if (!pointers_ && !tables_striped_ &&   // an H table, row-major or interleaved
-                    m_ <= kLinWalkCap_ && n_ <= kLinWalkCap_) {
+                    m_ <= kLinWalkCap_ && n_ <= kLinWalkCap_ &&
+                    (AM == AlignMode::Global || sg_is_glocal_())) {   // (the other free ends: walk_linear)
                     int* const g = gj ? gj->data() : nullptr;
-                    if (tr_) walk_linear_global_h_<true>(buf, emit, g);
-                    else     walk_linear_global_h_<false>(buf, emit, g);
+                    const std::pair<int, int> c0 = tr_ ? walk_linear_global_h_<true>(buf, emit, g)
+                                                       : walk_linear_global_h_<false>(buf, emit, g);
                     if (gj) fill_guide_gaps(*gj);
-                    i0 = 0; j0 = 0;
+                    i0 = c0.first; j0 = c0.second;
                     return;
                 }
             }
@@ -3148,9 +3149,11 @@ private:
         ua = static_cast<U>(ua ^ ((ua ^ ub) & static_cast<U>(U{0} - static_cast<U>(take))));
         T r; std::memcpy(&r, &ua, sizeof(T)); return r;
     }
+    // Glocal (glocal's own ends): from (m, best_j) the same loop; row 0 is a free start
+    // (the walk stops there), column 0 Global's run of up moves.  Returns the start cell.
     template <bool Tr, class Emit>
-    [[gnu::always_inline]] void walk_linear_global_h_(const DpBuffer& buf, Emit& emit, int* g) const {
-        static_assert(GM == GapModel::Linear && AM == AlignMode::Global);
+    [[gnu::always_inline]] std::pair<int, int> walk_linear_global_h_(const DpBuffer& buf, Emit& emit, int* g) const {
+        static_assert(GM == GapModel::Linear && AM != AlignMode::Local);
         if constexpr (requires { emit.bf_begin(); }) emit.bf_begin();
         // The sink's branch-free form where it has one (OpsSink::bf: a run-length sink's
         // "same run?" test mispredicts at every change of move).
@@ -3158,7 +3161,7 @@ private:
             if constexpr (requires { emit.bf(uint8_t{0}); }) emit.bf(static_cast<uint8_t>(k));
             else                                            emit(static_cast<uint8_t>(k));
         };
-        int i = m_, j = n_;
+        int i = m_, j = (AM == AlignMode::Global) ? n_ : best_j_;
         if (i > 0 && j > 0) {
             // The rows' substitution rows and B's codes, each behind one spare entry, so
             // the loop reads "the row above" / "the column before" with no test at row 1
@@ -3188,9 +3191,10 @@ private:
             const uint64_t ij = g ? lin_global_h_loop_<Tr, true>(in, emit) : lin_global_h_loop_<Tr, false>(in, emit);
             i = static_cast<int>(ij >> 32); j = static_cast<int>(static_cast<uint32_t>(ij));
         }
-        for (; j > 0; --j) put(2u);                          // row 0
-        for (; i > 0; --i) { put(1u); if (g) g[i - 1] = 0; }   // column 0
+        if constexpr (AM == AlignMode::Global) { for (; j > 0; --j) put(2u); }   // row 0
+        if (j == 0) for (; i > 0; --i) { put(1u); if (g) g[i - 1] = 0; }           // column 0
         if constexpr (requires { emit.bf_end(); }) emit.bf_end();
+        return {i, j};
     }
     // walk_linear_global_h_'s loop, from cell (i, j) (in.ij: i high) until row 0 or column 0;
     // returns the cell reached.  A function of its own, everything it reads in locals and the

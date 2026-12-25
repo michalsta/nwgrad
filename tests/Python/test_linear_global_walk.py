@@ -1,6 +1,6 @@
-"""The linear Global path walk over an H table (walk_linear_global_h_, aligner.hpp).
+"""The linear Global / Glocal path walk over an H table (walk_linear_global_h_, aligner.hpp).
 
-A linear Global problem whose fill kept the H table row-major or interleaved (the shared
+A linear Global (or Glocal, with glocal's own ends) problem whose fill kept the H table row-major or interleaved (the shared
 fill, the scalar fill of short rows) is walked without a data-dependent branch a move:
 the old walk's tests in its order (diagonal, else up, else left), taken as flags.  It must
 give the old walk's path move for move, ties included.  The Pointers traceback still takes
@@ -51,9 +51,9 @@ def _pairs(rng, lens_a, lens_b):
     return A, B
 
 
-def _out(t, A, B, p, tb, fill, kern, tracks, grad):
+def _out(t, A, B, p, tb, fill, kern, tracks, grad, mode="global"):
     kw = dict(tracks=tracks) if tracks is not None else {}
-    b = CLS[t](A, B, p, gap_model="linear", mode="global", grad_mode=grad, n_threads=2, kernel=kern,
+    b = CLS[t](A, B, p, gap_model="linear", mode=mode, grad_mode=grad, n_threads=2, kernel=kern,
                traceback=tb, **kw)
     b.fill = fill
     b.score_and_grad(keep_paths=True)
@@ -74,8 +74,9 @@ def _lens(rng, n, lo, hi):
 @pytest.mark.parametrize("t", list(CLS))
 @pytest.mark.parametrize("tracked", [False, True])
 @pytest.mark.parametrize("ties", [False, True])
-def test_h_walk_is_the_pointers_walk(level, t, tracked, ties):
-    rng = np.random.default_rng(len(level) * 11 + len(t) * 5 + 2 * tracked + ties)
+@pytest.mark.parametrize("mode", ["global", "glocal"])
+def test_h_walk_is_the_pointers_walk(level, t, tracked, ties, mode):
+    rng = np.random.default_rng(len(level) * 11 + len(t) * 5 + 2 * tracked + ties + 100 * len(mode))
     K = 3 if tracked else 1
     p = _params(K, rng, ties)
     n = 240
@@ -84,13 +85,14 @@ def test_h_walk_is_the_pointers_walk(level, t, tracked, ties):
     A, B = _pairs(rng, la, lb)
     tracks = [list(rng.integers(0, K, len(a))) for a in A] if tracked else None
     for grad in ("none", "hard"):
-        ref = _out(t, A, B, p, "pointers", "striped", level, tracks, grad)
+        ref = _out(t, A, B, p, "pointers", "striped", level, tracks, grad, mode)
         for fill in ("interpair", "striped", "rowwise"):
-            assert _out(t, A, B, p, "auto", fill, level, tracks, grad) == ref, (fill, grad)
+            assert _out(t, A, B, p, "auto", fill, level, tracks, grad, mode) == ref, (fill, grad)
 
 
+@pytest.mark.parametrize("mode", ["global", "glocal"])
 @pytest.mark.parametrize("t", ["float32", "int16", "int32"])
-def test_past_the_size_limit_the_old_walk_runs(t):
+def test_past_the_size_limit_the_old_walk_runs(t, mode):
     # 255 residues a side is the new walk's limit (its tables sit on the stack): the sizes
     # around it, on a row-major H table (scalar backend), against Pointers
     rng = np.random.default_rng(len(t))
@@ -98,21 +100,22 @@ def test_past_the_size_limit_the_old_walk_runs(t):
     la = np.array([254, 255, 256, 300, 255, 256, 20, 300])
     lb = np.array([254, 255, 256, 280, 256, 255, 300, 20])
     A, B = _pairs(rng, la, lb)
-    ref = _out(t, A, B, p, "pointers", "striped", "scalar_fallback", None, "none")
+    ref = _out(t, A, B, p, "pointers", "striped", "scalar_fallback", None, "none", mode)
     for kern in ("scalar_fallback", "auto"):
-        assert _out(t, A, B, p, "auto", "striped", kern, None, "none") == ref, kern
+        assert _out(t, A, B, p, "auto", "striped", kern, None, "none", mode) == ref, kern
 
 
+@pytest.mark.parametrize("mode", ["global", "glocal"])
 @pytest.mark.parametrize("t", ["float32", "double", "int32"])
-def test_single_pairs_and_the_guide(t):
+def test_single_pairs_and_the_guide(t, mode):
     # the standalone pair (a one-pair batch): path, guide, and a banded step around it
     rng = np.random.default_rng(3 + len(t))
     p = _params(1, rng, False)
     cls = {"float32": nwgrad.SeqPair, "double": nwgrad.SeqPairDouble, "int32": nwgrad.SeqPairInt32}[t]
     A, B = _pairs(rng, _lens(rng, 40, 1, 25), _lens(rng, 40, 1, 50))
     for a, b in zip(A, B):
-        x = cls(a, b, p, gap_model="linear", mode="global", grad_mode="hard")
-        y = cls(a, b, p, gap_model="linear", mode="global", grad_mode="hard", traceback="pointers")
+        x = cls(a, b, p, gap_model="linear", mode=mode, grad_mode="hard")
+        y = cls(a, b, p, gap_model="linear", mode=mode, grad_mode="hard", traceback="pointers")
         x.score_and_grad(); y.score_and_grad()
         assert x.aligned() == y.aligned() and list(x.guide_j) == list(y.guide_j)
         assert x.score == y.score
