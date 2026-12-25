@@ -207,6 +207,11 @@ M1 (NEON). All builds use release-wheel compiler flags.
   which int16 `auto` uses for short pairs, no longer moves stale tables before each pair**
   (results unchanged): about 9 % on such batches, and 1.5-1.7x where a batch also had a
   few shared groups.
+- **Short pairs with learned parameters.** The shared fill builds its B-residue masks
+  several columns at a time in registers on x86 (float32 / int32 at AVX2 and SSE, double
+  / int64 at AVX2 and AVX-512). A training step on 22 x 50 pairs with real-valued or
+  tracked parameters takes 0.94–0.99× the time on AVX2 and 0.96–0.98× at SSE4. Results are
+  bit-identical.
 
 ### Platforms and packaging
 
