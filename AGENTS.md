@@ -3047,6 +3047,73 @@ Also from the same sweep, **AVX-512 float score caps** the original sweep had no
 and float64 linear Global L300 (1.24-1.28x) lose with full groups while their neighbours
 win (L3000 0.66x, float64 L1000 0.78x); reproduced, not chased.
 
+### The narrowed Scores walk (branch `perf/narrow-scores-walk`, 2026-12-24)
+
+The follow-up of item 3 below.  `narrow_viterbi_` told its int16 aligner
+`auto_scores_ok_ = false`, so a narrowed int32 / int64 pair ran int16 Pointers (the slow int16
+fill) where an int16 pair ran Scores.  Now the narrow aligner keeps `auto_scores_ok_` (gate
+`narrow_scores`, `NWGRAD_NARROW_SCORES`; 0 = the codes as before), so it takes the Scores
+fill exactly where int16's own `auto` would (`auto_scores_`: affine, untracked, glocal ends,
+m <= hb_cutoff, <= 2^18 cells, AVX2 / AVX-512 / SSE4 / NEON), and walks its int16 tables
+itself (`hard_path_and_guide`): the wide aligner adopts the moves as a held path in Grid's
+form (`hirschberg_` + `grid_`, `hb_start_` = the walk's start cell, the fill's end cell and
+state), which every consumer replays (`hard_grad_affine_hb`, `hard_fields`, `aligned_hb`,
+`guide_j_grid_` in Pointers' guide convention).  Exact: the Scores walk takes Pointers' steps,
+ties included (`test_auto_scores.py`: int16 and int32 `auto` == `pointers` == `scores`), the
+narrowed values are the wide fill's (the narrowing argument above), and the replayed path is
+the walked one, so moves, start, guide and counts are those of the walk over the codes.
+Linear is unchanged (no linear Scores route; the narrowed run keeps the code fill).  int64
+gets it through the chain (int64 -> int32 -> int16, the int32 aligner adopts the held path).
+`ran_grid()` now reads true for such a pair (introspection only; the routing tests run under
+`IntNarrowOff`).  `_narrow_scores_stats` counts the runs (tests).
+
+**Verified** (cudak, Westmere sse4, gcc 16, release-wheel flags): pytest 7212 passed, 47
+skipped (test_logistic.py not collected: no scipy in that venv); `test_narrow_scores.py`
+(int32 / int64 x protein / DNA / zero-extend params x global / local / glocal x every level,
+gate 1 against gate 0, explicit `pointers` and the int16 batch: scores, aligned strings,
+coordinates, guides, per-pair and summed hard gradients, keep_paths and not; the route ran
+for every pair at L <= 400, none at L520 / L1000); `fuzz_ab.py --int` (new: integer
+batches, int16 / int32 / int64, params up to 400x scale) main 7e730dc / branch 3000 seeds
+and gate 0 / 1 in one build 2000 seeds, 0 differ (~16 % of seeds run the route);
+`fuzz_ab.py` float main / branch 400, `fuzz_fill.py` 300, `fuzz_int16p.py` 3003: 0.  The
+final build (route compiled for affine only) again: pytest 7212 passed, `fuzz_ab.py --int`
+main / branch 2000 more seeds and float 200, 0 differ.
+
+**Measured** (cudak sse4, NOT a target; another job loading the host, load 10-26 on 24
+threads; `tools/bench_narrow_scores.py`: main / branch / branch with `NWGRAD_NARROW_SCORES=0`
+alternated in separate processes, 5 rounds (7 for the first build), median of each process's
+best of 3 passes; protein, random +-10 % lengths, 30 % substituted, 4 % deleted, BLOSUM62
+11/1 affine or 0/1 linear, `fill="striped"`, grad_mode hard, `keep_paths=True`, 1 thread;
+branch / main ns per cell, gate-off / main in brackets; the final build, the first within
+0.01-0.03 of it):
+
+| affine | L60 | L100 | L200 | L400 | L1000 |
+|---|---|---|---|---|---|
+| int32 Global | 0.78 (1.00) | 0.69 (1.00) | 0.64 (1.00) | 0.60 (1.00) | 1.00 (1.00) |
+| int32 Local | 0.86 (1.00) | 0.79 (1.00) | 0.78 (1.00) | 0.67 (1.00) | 1.00 (1.00) |
+| int64 Global | 0.80 (1.02) | 0.69 (0.99) | 0.63 (1.00) | 0.61 (1.00) | 1.00 (1.00) |
+| int64 Local | 0.86 (0.97) | 0.80 (1.00) | 0.76 (1.00) | 0.67 (1.00) | 1.00 (1.00) |
+
+main's own ns per cell there: int32 Global 2.37 / 1.79 / 1.43 / 1.28 / 0.74 at L60-L1000.
+Controls: L1000 (past 2^18 cells, no route) 1.000-1.002; linear int32 / int64 Global and
+Local, every length, 0.98-1.02, except the first build's linear int64 Local L60-L200
+(1.05-1.06, the gate-off arm too, so placement, not the route; suspected: the route's code
+compiled into the linear instantiations of `narrow_viterbi_`).  The route is now compiled
+for affine int16 only (`kScoresRoute`), and the rebuilt branch's linear cells are 0.98-1.02
+everywhere (int64 Local L60-L200 0.996-1.002); one rebuild, so noise is not ruled out.  The gate-off arm sits at main's speed (single cells at 1.03-1.10: noise of
+the loaded host).  Without stored paths (`keep_paths=False`,
+the hard gradient alone; first build, 5 rounds, two arms), branch / main: int32 Global 0.78 / 0.68 /
+0.62 / 0.61 / 1.00 at L60 / L100 / L200 / L400 / L1000, Local 0.85 / 0.78 / 0.75 / 0.67 /
+1.00; int64 Global 0.79 / 0.70 / 0.65 / 0.63 / 1.00, Local 0.87 / 0.79 / 0.75 / 0.67 /
+1.00.
+**AVX2** (nighthaven, 2026-12-24, quiet, release-wheel flags, `tools/bench_narrow_scores.py`,
+main 7e730dc / branch / branch with the gate off in alternating processes, 7 rounds, 1 thread,
+with stored paths), branch / main at L60 / L100 / L200 / L400 / L1000: int32 Global 0.83 /
+0.76 / 0.60 / 0.76 / 1.00, Local 0.98 / 0.87 / 0.71 / 0.71 / 1.00; int64 Global 0.84 / 0.77 /
+0.63 / 0.75 / 1.00, Local 0.99 / 0.88 / 0.71 / 0.71 / 1.00; linear int32 / int64 0.99-1.01;
+gate off 0.99-1.01 in every cell.  Without stored paths (5 rounds): 0.59-0.84 Global,
+0.71-0.97 Local.  AVX-512, NEON and the targets' sse4 (skynet / wloczykij): not yet timed.
+
 ### The gates after 0.8.0: stale int16 budgets, serial groups, the Scores fill (branch `perf/gates-catchup`, 2026-12-16)
 
 **Found** by re-running, on 0.8.0 (`2834185`), the fleet cells a competitor still won
@@ -3087,8 +3154,8 @@ threads (spot 1 / 8), scores checked equal across arms.
    threads, wloczykij, spot 1 and 8 threads; path and hard alike), the same result bit for
    bit (`test_auto_scores.py`).  Never compared before: the fleet run's variants were
    floating-point only.  The narrowed run of an int32 / int64 pair keeps Pointers (it hands
-   codes to the wide aligner), so those own fills did not gain: a narrowed Scores walk is
-   the open follow-up (TODO.md).
+   codes to the wide aligner), so those own fills did not gain: a narrowed Scores walk was
+   the follow-up (done 2026-12-24, "The narrowed Scores walk" above; cudak only so far).
 4. **int16's gates** (simd_levels.hpp has the numbers): AVX2 small-alphabet score caps 4700
    -> Local 41000 / Global affine 400000 / Global linear 1.6 M (`score_small_global_lin`,
    new); the old cap was the widest pair of a 22 x L sweep and cost DNA L100 2.1-4.4x
@@ -3158,9 +3225,30 @@ signs are part of the score-only plans' key (`band_plan_key_`: `band_global` /
 `band_min_len` move no gate epoch, and `set_params()` can make a gap negative).  An
 `inter_score_small_cells` override switches the rule off (the sweeps' inter / own arms
 keep their meaning).  Global only: Glocal has no band.  The other levels' band fields are
-0 (unmeasured).  **The cost, stated:** unrelated long affine pairs now run 0.66-0.78 of
-the shared kernel's speed (double from L1000, float32 from L2000), where related ones gain
-1.5-2.8x; nothing at plan time tells them apart (a planner-side band probe would).
+0 (unmeasured).  The first form applied the rule to every such pair, and unrelated long
+affine pairs, which the band declines, then ran 0.66-0.78 of the shared kernel's speed
+(double from L1000, float32 from L2000).
+
+**The plan asks the band (`BatchEngine::band_probe_`, 2026-12-25).**  I had written that
+nothing at plan time tells the two kinds apart; the band itself does.  Before the rule is
+applied, a few of the pairs it would move (1 per 32, at most 4, evenly spaced; none when
+there are 8 or fewer: the rule then simply applies) go through `band_try` under the mode's
+own policy with `BandReq::probe` set, so that the process-wide predictor is neither read
+nor moved, and the rule applies only if at least half are taken.  The verdict lives in the
+plan (score-only plans: rebuilt with `band_plan_key_`, not on every `set_params()`:
+relatedness is the sequences'); the streaming `align()` asks on every call (it caches
+nothing).  A probe is one pair's band fill, so a first call pays at most 1 / 32 of a pass
+more.  nighthaven (AVX2, main 2b257f8 against the branch, `fg_ab.py`: 48+ pairs of +-10 %
+L x L, default route, best of 7 after 0.4 s, two alternations, 1 / 6 threads; speed
+branch / main; every sum equal): related (10 % substitutions, 3 % indels) float32 affine
+L300-500 1.00, L700 1.55 / 1.72, L1000 1.66 / 1.86, L2000 2.35 / 2.70, L3000 2.46 / 2.83;
+double affine L500 1.16 / 1.57, L700 1.72 / 1.80, L1000 1.51 / 1.55, L2000-3000
+2.27-2.47; double linear (its cell cap; mismatch -3, not the unit-cost tier's problem)
+L300 1.54, L500-3000 2.87-4.20; float32 linear L300 1.19 / 1.63, longer 0.97-1.01.
+**Unrelated** pairs: float32 and double affine 1.00-1.01 at every length and thread count
+(the probe declines, they stay shared), float32 linear 1.00, double linear 1.24-1.71 (the
+own fill wins there without the band).  main's own spread between the two alternations:
+0.94.  Tests: `test_band_score_route.py::test_unrelated_pairs_keep_the_shared_kernel`.
 
 **SSE4** (nighthaven, `NWGRAD_ISA=sse4`, the same sweep): there the own striped kernels win
 without the band, related and unrelated alike -- float32 affine from L300 (related
@@ -4634,6 +4722,153 @@ score-only pairs under the inter-pair score kernel never reach the tier (L500-L1
 affine float32: the shared kernel takes them first); splitting-Hirschberg paths; Local
 and the semi-global ends; a narrower code table (two bits a cell) for paths with many
 workers; the looked-up scores (protein) want a gather.
+
+### The unit-cost tier: bit-parallel edit distance (branch `perf/bitpar-unit`, 2026-12-24)
+
+**Why.** After the adaptive band the cells still lost were Global DNA at unit cost, to edlib
+and WFA2 (nighthaven, DNA L10000 linear score: band 42.6k Mcell/s, edlib 147.5k; L1000 20.6k
+against WFA2 54.5k): the band fills a cell a lane operation and its bound asks for 25 % of the
+table, where a bit-vector kernel does 64 cells a word operation and needs the distance only.
+
+**What.** Inside `band_run` (simd_levels.cpp), before the predictor: a Global LINEAR problem
+with one match score M and one mismatch score X over the whole matrix, one gap cost G
+(`ge_a == ge_b`), `2 (M - X) == 2 G + M`, every value an integer the type holds exactly
+(the band's `E = 0` condition), is the edit distance d in disguise: give every letter M / 2
+and a match costs 0, a mismatch and a gap `c = M - X`, so `score = M (m + n) / 2 - c d`.
+0 / -1 / 1 is the plain case; 2 / -1 / 2 and 4 / -2 / 4 qualify too.  The tier is exact and
+never declines, so it neither reads nor moves the band's predictor; `_band_stats()[7]`
+counts it (it also counts as tried and proved).  Gates: `band_global`, and a length floor
+of its own (below).
+- **The kernel** (`bitpar_unit.hpp`: the method, the scalar reference pass, the value, the
+  walk; `bitpar_kernel_impl.inl`: the level's vector pass, in the band unit).  Myers' bit
+  vectors in Hyyro's block form: block r holds rows 64 r + 1 .. 64 r + 64 as (pv, mv), a
+  step takes it one column on.  Banded as edlib: block r runs the columns where its rows
+  meet the diagonals `[min(0, D) - w, max(0, D) + w]`; a block that starts takes pv all
+  ones, a block whose upper neighbour ended takes +1 from above -- both real paths, so a
+  pass's result d_w is an upper bound, and `d_w <= |D| + 2 w` proves it (a path that leaves
+  the band makes more than d_w gap moves).  A pass that does not prove gives the width of
+  one that must, `ceil((d_w - |D|) / 2)`: at most two passes, no doubling (edlib doubles k
+  from 64).  The first width is max(32, sqrt(min(m, n))) on a thread's first problem and
+  after that the last problem's excess `(d - |D|) / min(m, n)` plus an eighth
+  (`BitparScratch::rate`), so a batch of like pairs proves in one pass.  The width moves
+  time only.
+- **The value** is read off the blocks' final words (Top(r + 1) = Top(r) + |pv| - |mv| +
+  ce(r + 1) - ce(r)): nothing is summed in the loop.
+- **Vector form.** The carry between blocks of a column is serial and the scalar step is
+  throughput-bound (~37 instructions a block on x86: two-operand code, 16 registers; four
+  columns interleaved gained nothing on Westmere).  So consecutive BLOCKS sit in 64-bit
+  lanes (2 SSE2 / NEON, 4 AVX2, 8 AVX-512; one or two vectors a group) on a skewed diagonal:
+  trip t takes lane l through column t - l.  (pv, mv) stay in registers for a group's whole
+  sweep; the horizontal deltas move up a lane a trip (the lane shift is written per ISA:
+  `unpacklo`, `vpermq` + blend, `valignq`, `vext`); between groups they pass through one
+  byte a column (`hbuf`).  A lane outside its block's columns is held by a mask; the lanes'
+  starts and ends cut a sweep into at most 2 B + 1 stretches with fixed masks, and the
+  stretch with every lane running has none.  A lane idles while its block is outside the
+  band (lane l runs 65 l columns behind lane 0 in band terms), so narrow bands take one
+  vector a group and wide ones two (`bitpar_band_level`).  The words a vector pass leaves
+  are the scalar pass's bit for bit, at any width.
+- **Paths.** A traced pass stores two words a block step: UP = pv (the vertical move is
+  optimal) and DG = Eq | ~(Xh | Mv) (the diagonal one is: with D0 = Xh | Mv the rows whose
+  diagonal delta is 0, a match always has it, a mismatch is optimal when it is 1); neither
+  set: the horizontal move.  `bitpar_walk` reads them diagonal before up before left --
+  the linear Pointers walk's order, and score ties are distance ties.  Any band of at
+  least `ceil((d - |D|) / 2)` holds every optimal path, so the trace rides on the pass
+  expected to prove (a predicted first pass, any second one) and the path does not depend
+  on which; only an unpredicted first pass that proves is followed by a traced one at
+  that least width.  (The first form always ran a third, traced pass: L1000 paths 27.7k
+  -> 46.1k Mcell/s on nighthaven with the predictor.)  0.25 B a cell of the band
+  against the band tier's byte; no saturating lanes, no code-byte decline.  The first form
+  (the band fill at that width, no probe) was 3-4x slower and is gone.
+- int16 in its saturating regime: taken when the score clears the band's own test with
+  Gpos <= max(M, 0) min(m, n), else the band's route.
+
+**Exactness evidence.** `tests/cpp/test_bitpar.cpp` (scalar and every level's pass: the
+distance against a table, the path against the table's walk, the words against the scalar
+pass at arbitrary widths; block and group boundaries); the lane logic at 1 / 3 / 4 / 8
+generic lanes (`NWGRAD_BITPAR_GENERIC_W`, standalone); `test_adaptive_band.py`
+(`test_unit_cost_*`: five parameter sets that qualify and four that must not, every type,
+DNA and protein alphabets, paths and hard gradients under pointers / grid / auto, policy
+and threads); `tools/fuzz_band.py` with a unit-cost parameter style (style 6): cudak sse2 /
+sse4, 8000 batches, 0 differences from the tier.
+
+**Found by that fuzz, older than the branch:** an all-zero problem (match 0, mismatch -0.0,
+gaps 0; float32 linear, grid) scores -0.0 on the band (`band_global=2`) where the full fill
+gives +0.0 for one pair of three (seed 202, batch 3021).  Not fixed here (TODO.md).
+
+**The floor and the plan (2026-12-24).** The band's `band_min_len` (300) was set for the
+anti-diagonal kernel; the tier pays far sooner.  `kUnitMinLen<T>(path)` / `unit_min_len`
+(simd_levels.hpp): min(m, n) from which a unit-cost problem runs the tier at `band_global`
+1 -- score-only double 40, float32 60, int64 120, int16 / int32 140; paths 45 / 80 / 130 /
+180 (an explicit `band_min_len` replaces it).  `Aligner::band_call_` lets a LINEAR problem
+under `band_min_len` through from that floor with `BandReq::unit_only`, and `band_run`
+returns right after the tier's test then.  And a batch plan did not know the tier: DNA at
+unit cost passes int16's quarter rule, so `ensure_plan_` put L1000 int16 / int32 score-only
+pairs in narrowed shared groups (AVX2's small-alphabet Global linear cap is 1.6 M cells),
+float32 pairs to L500 and double pairs of every length in shared float groups; none
+reached `compute_score`.  `BatchEngine::unit_plan_min_` (the tier's conditions as a plan
+sees them: Global, linear, untracked, one set, hard or none, the band on, a Pointers-class
+traceback for a call that keeps tables, `bitpar_unit_scores` on the double block) gives
+the same floor, part of the plan's key (`InterPlan::unit`); pairs from it on go to `other`
+(the streaming `align()` the same).  Floors from nighthaven (AVX2, DNA 0 / -1 / 1, +-10 %
+lengths, 2 % and 10 % substituted, 1 and 6 threads; tier on the own fill with no floor /
+the faster of the default route and the own fill with the band off):
+
+| | L30 | L50 | L70 | L100 | L150 | L200 | L300 | L500 | L1000 | L2000 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| score int16 / int32 | 0.17-0.20 | 0.23-0.27 | 0.29-0.33 | 0.38-0.45 | 1.00-1.15 | 1.33-1.48 | 1.8-2.2 | 2.8-3.8 | 4.3-6.3 | 5.8-9.3 |
+| score int64 | 0.17-0.19 | 0.23-0.26 | 0.30-0.31 | 0.40-0.42 | 3.4-4.0 | 4.2-5.1 | 5.0-7.0 | 7.4-10.8 | 5.8-10.7 | 5.8-9.3 |
+| score float32 | 0.43-0.53 | 0.78-0.93 | 1.19-1.35 | 2.0-2.1 | 3.1-3.9 | 4.4-5.1 | 5.7-7.8 | 7.7-11.3 | 10.6-17.0 | 18-29 |
+| score double | 0.77-0.96 | 1.5-2.7 | 2.3-2.7 | 3.9-4.3 | 6.2-7.2 | 7.8-9.5 | 9.2-12.8 | 13-19 | 20-31 | 35-55 |
+| path int16 / int32 | 0.33-0.46 | 0.41-0.52 | 0.51-0.61 | 0.63-0.69 | 0.77-0.88 | 0.96-2.04 | 1.25-3.6 | 1.9-5.4 | 6.8-10.4 | 10-19 |
+| path int64 | 0.41-0.52 | 0.55-0.67 | 0.70-0.85 | 0.91-1.07 | 1.18-1.41 | 1.67-1.86 | 2.4-3.7 | 3.7-5.3 | 6.9-10.3 | 11-19 |
+| path float32 | 0.46-0.62 | 0.69-0.86 | 0.97-1.11 | 1.38-1.62 | 2.0-2.5 | 2.7-3.4 | 3.9-5.9 | 6.3-9.0 | 9.7-14.9 | 17-27 |
+| path double | 0.67-0.89 | 1.08-1.38 | 1.6-1.95 | 2.4-2.9 | 3.6-4.6 | 4.9-6.4 | 7.3-10.2 | 12-16 | 15-24 | 27-44 |
+
+(Integer paths at L200: 0.96-1.09 at one thread, 1.56-2.04 at 6.)  Before the plan change
+the default / band-off ratio was 1.00 for double at every length, for float32 below L500
+and for int16 / int32 below L2000.  The two-lane x86 levels have a row of their own
+(double 24, float32 40 / paths 28, int64 24 / 45, int16 / int32 125 / 95), from the same
+sweep on wloczykij (Piledriver sse4, 1 and 8 threads), where the fills the tier replaces
+run at half the width: there it wins from L30 (the shortest measured) for double (1.2-2.3x),
+int64 scores (1.2-1.9x) and float32 paths at one thread (1.15x; 0.64-0.87 at 8 threads, L50
+1.56x / 0.88-1.27), from L50 for float32 scores (1.7x; 0.82-0.97 at 8 threads, L70 2.4x) and
+int64 paths (1.13x; L70 1.13-1.4), from L100 for int16 / int32 paths (1.06-1.23x) and from
+L150 for their scores (2.0-2.5x; L100 0.92-1.04).  AVX-512 and NEON take AVX2's row,
+unmeasured.
+
+**Measured** (fleet harness, DNA Global linear cells, Mcell/s of the table, one thread
+unless noted; main 7e730dc -> branch, the best competitor arm of the same run beside it;
+release-wheel flags, quiet hosts; 2026-12-24):
+
+| cell | nighthaven (AVX2) main -> branch | competitor | wloczykij (SSE4, before the floor / plan / predictor; after: below) main -> branch | competitor |
+|---|---|---|---|---|
+| L10000 score int32 | 42457 -> 271074 | edlib 148359 | 13316 -> 79796 | edlib 49464 |
+| L10000 path int32 | 39698 -> 200978 | WFA2 57388 | 9279 -> 32316 | edlib 12896 |
+| L10000 score float32 | 29678 -> 271320 | | | |
+| L1000 score int32 | 15203 -> 80114 | WFA2 53795 | 8047 -> 24341 | edlib 11674 |
+| L1000 score int16 | 15254 -> 80349 | SeqAn 2 18139 | 7933 -> 24963 | parasail 2561 |
+| L1000 path int32 | 15490 -> 46062 | WFA2 38692 | 5846 -> 11823 | WFA2 8178 |
+| L1000 path float64 | 5851 -> 45676 | | 1236 -> 11796 | |
+| L1000 score int32, 6 / 32 threads | 81154 -> 420943 | WFA2 270889 | 64129 -> 114610 | WFA2 128392 |
+| L1000 path int32, 6 / 32 threads | 92498 -> 228990 | WFA2 196918 | 42651 -> 120548 | WFA2 107891 |
+| L100 score float64 | 3018 -> 9910 | | | |
+| L100 path int32 | 6504 -> 6502 | WFA2 9308 | 2130 -> 2127 | WFA2 2573 |
+
+wloczykij again with the floors (AVX2's row there), the plan and the predictor (one thread):
+L10000 int64 score 13255 -> 112857, path 9252 -> 76335; L1000 score int16 7851 -> 33662,
+float32 3912 -> 34582, path int16 5783 -> 19002, float32 2938 -> 21542; L100 float64 score
+667 -> 5042, path 341 -> 2508; 32 threads L1000 path float64 26823 -> 144554.
+
+The cells the tier does not take (miRNA, DNA L100 integers) read 0.97-1.03 of main on both
+hosts at one thread, but for nighthaven's DNA L100 / miRNA int32 score cells, which sit in
+one of two states from process to process on main too (20.3k | 34.5k; "The adaptive band",
+above).  Left behind a competitor: DNA L100 paths (WFA2 1.2-1.4x; under the floor).
+cudak (Westmere, sse4, shared with builds; first form): int32 score L300 1271 -> 12206,
+L1000 3086 -> 22086, L10000 3442 -> 49910.  AVX-512 and NEON: not yet timed.
+
+**Not done.** An inter-pair form (pairs in lanes: no idle lanes on short pairs, the way to
+DNA L100); Local and the semi-global ends (Myers' search form covers free ends in B);
+weights other than the unit relation; the floors on levels other than AVX2.
 
 ### Python bindings (`py_exports.cpp`)
 

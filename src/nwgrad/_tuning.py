@@ -43,7 +43,9 @@ never move results either: ``band_global`` (0: never; 1: Global pairs of at leas
 off after pairs that declined; 2: every Global problem, at any length and band width --
 the tests' setting; ``NWGRAD_BAND`` is its environment fallback), ``band_min_len`` and
 ``band_max_pct`` (the band's cells as a percentage of the table's above which mode 1
-declines).  A batch regroups its
+declines).  ``narrow_scores`` never moves results either: 1 (the default) lets an int32 /
+int64 pair narrowed onto int16 run int16 ``auto``'s Scores fill and walk it, 0 keeps the
+Pointers codes (``NWGRAD_NARROW_SCORES`` is its environment fallback).  A batch regroups its
 cached inter-pair plan on the next call after any change.  Not thread-safe to change
 while work is in flight.
 """

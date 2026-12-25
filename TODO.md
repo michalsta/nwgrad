@@ -281,11 +281,10 @@ the sweep only has square protein pairs and 22 x L DNA pairs, so a short-A shape
 
 ## Gate follow-ups from the 2026-12-24 round (AGENTS.md, "Global DNA float score-only and the adaptive band")
 
-- **Unrelated long Global affine pairs lose 0.66-0.78** (AVX2, double from L1000, float32
-  from L2000): the band rule sends every band-eligible pair to its own fill, and when the
-  band declines the own fill is slower than the shared kernel.  A planner-side probe (the
-  band's first fill, ~7 % of the table at L1000, before grouping; pairs it proves are done)
-  would route both kinds right; params changes then invalidate the result.
+- **The band rule's probe decides for the whole batch** (`band_probe_`, 2026-12-25: 1-4
+  sample pairs, a majority).  A batch that MIXES related and unrelated long Global float
+  pairs is routed as its sample goes; a per-pair probe whose proved pairs are simply done
+  (their score kept) would route each right, at the cost of invalidation on `set_params()`.
 - **The band rule is AVX2-only.**  AVX-512, NEON and SSE2 band fields are 0 (unmeasured);
   SSE4's own kernels win without the band (caps moved instead).  Integer types are not
   covered by the rule (their int16 groups / int8 tiers have their own caps).
@@ -299,10 +298,13 @@ the sweep only has square protein pairs and 22 x L DNA pairs, so a short-A shape
 
 ## Gate follow-ups from the 2026-12-16 round (AGENTS.md, "The gates after 0.8.0")
 
-- **A narrowed Scores walk.** int16 `auto` runs the Scores fill (1.3-1.9x the Pointers one
-  at L60-L400), but an int32 / int64 pair narrowed onto int16 keeps Pointers, because the
-  wide aligner adopts codes.  Letting the narrow aligner walk its own tables (path, guide,
-  gradient counts are type-free) would give int32 batches the same gain.
+- **A narrowed Scores walk: done on branch `perf/narrow-scores-walk` (2026-12-24), timed on
+  cudak sse4 and nighthaven AVX2 (0.60-0.88 of main at L100-L400)** (AGENTS.md "The narrowed Scores walk").  The narrow aligner runs int16
+  `auto`'s Scores fill and walks it into a held path (gate `narrow_scores`).  cudak, 1
+  thread, protein paths: int32 / int64 affine 0.60-0.80 of main at L60-L400 Global,
+  0.67-0.86 Local; L1000 and linear 1.00.  To do: time it on AVX-512
+  (solace) and NEON (spot), and on skynet / wloczykij sse4 (cudak is not a target); 6
+  threads too; the inter-pair NI groups' lanes (`Work::nfull`) are untouched.
 - **AVX-512 is unmeasured for all of it** (solace down): its int16 small-alphabet caps are
   already off, its budgets (1024 / 1024) and `auto_scores_` are not touched.  SSE2 likewise.
 - **NEON: shipped 2026-12-17.**  The build with the int16 score caps (Local 17000 / Global
@@ -513,3 +515,21 @@ Open before it can go in:
 - Local, glocal and the semi-global ends have no band.  The caps (`band_max_pct` and its
   two factors, `band_min_len` 300) come from nighthaven alone (wloczykij only confirmed them).
 
+
+## The unit-cost tier: what is left (branch `perf/bitpar-unit`, 2026-12-24; AGENTS.md "The unit-cost tier")
+
+- **AVX-512 (solace) and NEON (spot) are untimed**; the vector pass there is compiled and, for
+  NEON, not yet run at all (no aarch64 host was up).  Run `ctest -R bitpar`-equivalent
+  (`nwgrad_tests "[bitpar]"`), `tools/fuzz_band.py` and the fleet's DNA linear Global cells.
+- Short pairs (DNA L100 paths, where WFA2 leads 1.2-1.4x): under the tier's floor.  An
+  inter-pair bit-parallel kernel (pairs in lanes) is the way there.
+- The floors (`kUnitMinLen`) are AVX2's; SSE4 (wloczykij), AVX-512 and NEON unmeasured.
+- `test_int16p.py::test_default_takes_what_the_a_priori_bound_refuses` fails when run after
+  `test_adaptive_band.py` under `NWGRAD_BAND=2`, on main 7e730dc too (the int16 tier's
+  per-thread predictor carries a rate over; no wrong result).  The test should reset or
+  defeat the predictor.
+- Local / semi-global ends, and weights beyond `2 (M - X) == 2 G + M` (a mismatch at twice the
+  gap or more is the indel / LCS distance, also bit-parallel).
+- **The band's signed zero** (found by fuzz_band, older than the tier): match 0, mismatch -0.0,
+  gaps 0, float32 linear, grid: the band returns -0.0 where the full fill returns +0.0
+  (seed 202, batch 3021 of the fuzzer at 5ede109).

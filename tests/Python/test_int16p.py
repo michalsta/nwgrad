@@ -211,6 +211,10 @@ def test_default_takes_what_the_a_priori_bound_refuses():
     for fn in ("sw_score_affine", "nw_score_affine", "glocal_score_affine", "sw_score", "nw_score"):
         want = getattr(nwgrad, fn + "_double")(a, b, p)
         for ty in ("_int32", "_int64"):
+            # The predictor (per thread and problem type, never reset by the counters) may
+            # still hold a rate an earlier test left, and then holds this first call off; a
+            # held call's wide score re-arms it, so prime it with this very problem.
+            getattr(nwgrad, fn + ty)(a, b, p)
             E._score16_stats(True)
             assert getattr(nwgrad, fn + ty)(a, b, p) == want
             assert E._score16_stats() == (1, 0), (fn, ty)

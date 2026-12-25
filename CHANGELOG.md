@@ -104,6 +104,11 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   fill, bit for bit, and a problem the band cannot prove runs as before. Related DNA:
   2-9x on long pairs (L10000 affine score-only 6x on AVX2, 9x on NEON). Gates
   `band_global` / `NWGRAD_BAND` (0 off), `band_min_len`, `band_max_pct`.
+- **Bit-parallel edit distance inside that band tier**: a Global problem with linear gaps
+  whose scores are edit distance up to scale and offset (one match score `M`, one mismatch
+  score `X`, one gap cost `G`, `2 (M - X) == 2 G + M`: 0 / -1 / 1, 2 / -1 / 2, ...) is
+  scored 64 cells a word operation, and its path read from the same kernel. Results are
+  the full fill's bit for bit, ties included. Same gates as the band.
 - **Glocal mode** (`mode="glocal"`): global in A, local in B ("A within B"), e.g. a
   miRNA inside a target site, or a read inside a reference. It works with every
   scalar type, both gap models and the soft path, and comes with `glocal_score`,
@@ -163,8 +168,9 @@ M1 (NEON). All builds use release-wheel compiler flags.
 - **Long Global DNA score-only batches in float32 / double** now take the per-pair route
   where the adaptive band serves it, instead of the inter-pair kernel that bypassed the
   band. Related DNA L1000 pairs on AVX2: 0.25–0.56 of the time (1 and 6 threads); on SSE4
-  float32 L300–L1000: 0.28–0.87. Long unrelated affine pairs on AVX2 pay for it: 1.3–1.5×
-  their previous time from L1000 (double) / L2000 (float32). Scores are unchanged.
+  float32 L300–L1000: 0.28–0.87. The batch plan first tries the band on a few sample pairs,
+  so unrelated pairs, which the band declines, keep the inter-pair kernel. Scores are
+  unchanged.
 - **Linear-gap score-only** has a dedicated kernel: geometric mean 0.63 on AVX2, and
   0.33–0.45 from L3000. M1: 0.80.
 - **Integer score-only.** int32 is narrowed to int16 when the problem fits: short

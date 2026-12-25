@@ -1764,7 +1764,8 @@ NB_MODULE(nwgrad_ext, m) {
               if (g >= Gate::BandGlobal && g <= Gate::BandMaxPct)
                   return band_gates()[static_cast<int>(g) - static_cast<int>(Gate::BandGlobal)].load();
               return g == Gate::SoftGuideDefer ? soft_guide_defer_gate().load()
-                   : g == Gate::ScoreInt16 ? score_int16p_gate().load() : gate_override(g);
+                   : g == Gate::ScoreInt16 ? score_int16p_gate().load()
+                   : g == Gate::NarrowScores ? narrow_scores_gate().load() : gate_override(g);
           }, nb::arg("name"));
     m.def("_gate_set", [gate_of](const std::string& name, int64_t v) {
               const Gate g = gate_of(name);
@@ -1773,17 +1774,20 @@ NB_MODULE(nwgrad_ext, m) {
                   band_pred_reset(); }
               else if (g == Gate::SoftGuideDefer) soft_guide_defer_gate().store(v < 0 ? kGateUnset : v);
               else if (g == Gate::ScoreInt16) score_int16p_gate().store(v < 0 ? kGateUnset : v);
+              else if (g == Gate::NarrowScores) narrow_scores_gate().store(v < 0 ? kGateUnset : v);
               else set_gate_override(g, v);
           }, nb::arg("name"), nb::arg("value"));
     m.def("_gate_off_value", []() { return kGateOff; });
     // The adaptive band's counters (tests, sweeps): (tried, proved, declined, band fills,
-    // band cells, the table cells of the problems tried, the last proved half-width).
+    // band cells, the table cells of the problems tried, the last proved half-width, the
+    // problems the unit-cost tier scored).
     m.def("_band_stats", [](bool reset, nb::handle count) {
               BandStats& st = band_stats();
               if (!count.is_none()) st.on.store(nb::cast<bool>(count));
               const std::vector<long long> r{st.tries.load(), st.proved.load(), st.declined.load(), st.fills.load(),
-                                             st.band_cells.load(), st.full_cells.load(), st.last_w.load()};
-              if (reset) { st.tries = 0; st.proved = 0; st.declined = 0; st.fills = 0; st.band_cells = 0; st.full_cells = 0; band_pred_reset(); }
+                                             st.band_cells.load(), st.full_cells.load(), st.last_w.load(),
+                                             st.bitpar.load()};
+              if (reset) { st.bitpar = 0; st.tries = 0; st.proved = 0; st.declined = 0; st.fills = 0; st.band_cells = 0; st.full_cells = 0; band_pred_reset(); }
               return r;
           }, nb::arg("reset") = false, nb::arg("count") = nb::none());
     // The int8 score tier's counters (tests): (problems run in int8, of which overflowed).
@@ -1792,6 +1796,15 @@ NB_MODULE(nwgrad_ext, m) {
               Score8Stats& st = score8_stats();
               const auto r = std::make_pair(st.runs.load(), st.overflows.load());
               if (reset) { st.runs.store(0); st.overflows.store(0); }
+              if (!count.is_none()) st.on.store(nb::cast<bool>(count));
+              return r;
+          }, nb::arg("reset") = false, nb::arg("count").none() = nb::none());
+    // The narrowed Scores walk's counter (tests): narrowed runs walked from int16 Scores
+    // tables.  reset=True zeroes it; count=True/False switches counting (off by default).
+    m.def("_narrow_scores_stats", [](bool reset, nb::handle count) {
+              NarrowScoresStats& st = narrow_scores_stats();
+              const long long r = st.runs.load();
+              if (reset) st.runs.store(0);
               if (!count.is_none()) st.on.store(nb::cast<bool>(count));
               return r;
           }, nb::arg("reset") = false, nb::arg("count").none() = nb::none());
@@ -1834,7 +1847,8 @@ NB_MODULE(nwgrad_ext, m) {
             {"score_int16", int64_t(score_int16p_default(be < 0 ? 0 : be))},
             {"band_global", int64_t(kBandModeDefault)},
             {"band_min_len", int64_t(kBandMinLenDefault)},
-            {"band_max_pct", int64_t(kBandMaxPctDefault)}};
+            {"band_max_pct", int64_t(kBandMaxPctDefault)},
+            {"narrow_scores", int64_t(1)}};
     });
 
     m.def(

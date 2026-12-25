@@ -1401,7 +1401,12 @@ struct Aligner {
     bool band_call_(int backend, double& out, std::vector<unsigned char>* hops) {
         const int mode = band_mode();
         if (mode == 0 || tr_ || m_ < 1 || n_ < 1) return false;
-        if (mode == 1 && std::min(m_, n_) < band_min_len()) return false;
+        // Under band_min_len only the unit-cost tier runs (linear; from its own floor)
+        bool unit_only = false;
+        if (mode == 1 && std::min(m_, n_) < band_min_len()) {
+            if (GM != GapModel::Linear || std::min(m_, n_) < unit_min_len<T>(hops != nullptr, backend)) return false;
+            unit_only = true;
+        }
         const auto f = level_kernels(backend).band_try;
         if (!f) return false;
         BandReq q;
@@ -1412,6 +1417,7 @@ struct Aligner {
         q.go_b = params_->gap_open_b; q.ge_b = params_->gap_extend_b;
         q.linear = GM == GapModel::Linear; q.backend = backend; q.mode = mode;
         q.hops = hops;
+        q.unit_only = unit_only ? 1 : 0;
         if constexpr (nw_is_int<T>) q.sat = sat_ ? 1 : 0;
         q.workers = nw_concurrent_workers;
         return f(q, out) == 1;
@@ -1456,6 +1462,9 @@ struct Aligner {
     //   type-free, swapped into `buf`, with the layout the narrow kernel chose), or the
     //   held path (Grid, Hirschberg: hops_ and its start), the end cell and state, and the
     //   score, widened.  Every consumer then walks or replays exactly what it would have.
+    //   Where int16's own `auto` runs the Scores fill (auto_scores_), the narrow run does too
+    //   and walks its int16 tables into a held path in Grid's form (the same walk, so the
+    //   same moves, start, guide and counts as the Pointers codes; narrow_scores gate).
     //   The narrow run must take an algorithm of the same CLASS as this one's (path_class_):
     //   the Pointers class (Pointers, Grid, an unsplit Hirschberg pair -- one result,
     //   ties included) or the same splitting Hirschberg mode (a different tie-break).
@@ -1513,7 +1522,9 @@ struct Aligner {
             na.dense_mode_ = dense_mode_;
             na.rowwise_full_ = false;
             na.tb_ = tb_; na.tb_auto_ = tb_auto_;
-            na.auto_scores_ok_ = false;   // codes to adopt, not int16 tables
+            // int16 `auto`'s Scores fill where int16's own `auto` takes it (auto_scores_): the
+            // narrow aligner walks its tables into a held path below (narrow_scores_on()).
+            na.auto_scores_ok_ = GM == GapModel::Affine && sizeof(N) == 2 && narrow_scores_on();
             na.set_problem(a_idx_, b_idx_, *params_, 0, {}, {}, {}, sc.blk.data(), nullptr, &nb);
             // Where this type's `auto` takes Grid, the narrow run takes Grid too (an explicit
             // request), whatever its own `auto` would: int16 Local `auto` keeps Pointers
@@ -1563,16 +1574,41 @@ struct Aligner {
             }
             na.ensure_viterbi_ptruf(sc.buf);
             na.run_viterbi(sc.buf);
-            // Every Pointers-class fill above leaves codes or a held path, never T-typed
-            // tables; anything else would not be adoptable (this aligner then runs its own).
-            if (!na.pointers_ && !na.hirschberg_) return false;
+            // Every Pointers-class fill above leaves codes or a held path, or (auto_scores_)
+            // int16's striped Scores tables; anything else would not be adoptable (this
+            // aligner then runs its own).
+            // (affine int16 only: elsewhere no Scores route, and the code stays out of those
+            // instantiations -- with it, linear int64 Local path L60-L200 ran 1.05-1.06x main
+            // on cudak, with the gate off too; without it 1.00)
+            constexpr bool kScoresRoute = GM == GapModel::Affine && sizeof(N) == 2;
+            const bool scores = kScoresRoute && !na.pointers_ && !na.hirschberg_;
+            if (scores && (!na.tables_striped_ || na.inter_w_ != 0)) return false;
             viterbi_score_ = static_cast<T>(na.viterbi_score_);
             best_i_ = na.best_i_; best_j_ = na.best_j_;
             best_tbl_ = static_cast<TBTable>(static_cast<int>(na.best_tbl_));   // (one enum per instantiation)
+            inter_w_ = 0;
+            if constexpr (kScoresRoute) if (scores) {
+                // The int16 Scores fill (auto_scores_; every other Pointers-class fill above
+                // leaves codes or a held path).  Its tables are int16, so the narrow aligner
+                // walks them here -- the walk every consumer would take, which picks Pointers'
+                // steps, ties included (test_auto_scores.py) -- into a held path in Grid's
+                // form: hops_ from the walk's start cell, grid_ for Pointers' guide convention
+                // (guide_j_grid_), the end cell and state as the fill found them.  Every
+                // consumer replays it (hard_grad_affine_hb, hard_fields, aligned_hb, ...).
+                int i0 = 0, j0 = 0;
+                na.hard_path_and_guide(sc.buf, hops_, i0, j0, nullptr);
+                pointers_ = false; dense_ = false; tables_striped_ = false;
+                hirschberg_ = true; grid_ = true;
+                grid_end_ = best_j_; grid_end_i_ = -1; grid_empty_ = false;
+                hb_start_i_ = i0; hb_start_j_ = j0;
+                ++nw_narrow_path_runs;
+                if (NarrowScoresStats& st = narrow_scores_stats(); st.on.load(std::memory_order_relaxed))
+                    st.runs.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
             pointers_ = na.pointers_; dense_ = na.dense_;
             tables_striped_ = na.tables_striped_;
             striped_seg_ = na.striped_seg_; striped_w_ = na.striped_w_; striped_rs_ = na.striped_rs_;
-            inter_w_ = 0;
             hirschberg_ = na.hirschberg_; grid_ = na.grid_;
             grid_end_ = na.grid_end_; grid_end_i_ = na.grid_end_i_; grid_empty_ = na.grid_empty_;
             hb_start_i_ = na.hb_start_i_; hb_start_j_ = na.hb_start_j_;
@@ -2590,9 +2626,10 @@ private:
     // "scores" against `auto`: 1.26-1.6; the build with it on, gatesad, 2026-12-17: protein L300
     // paths 1.33-1.50x of 0.8.0 at 1 and 8 threads, L100 and the controls 1.00.)  Six bytes a cell where the codes took one, so
     // only up to hb_cutoff rows and 2^18 cells (the range measured ends at L400).  Not for a
-    // tracked pair, the row-wise fill, the other semi-global ends (unmeasured), nor the
-    // narrowed run of an int32 / int64 pair (narrow_viterbi_ adopts codes, not T-typed
-    // tables: auto_scores_ok_).  AVX-512 (solace, 2026-12-17, protein L100-L300 and DNA L100,
+    // tracked pair, the row-wise fill, the other semi-global ends (unmeasured).  The
+    // narrowed run of an int32 / int64 pair takes it too since 2026-12-24 (narrow_viterbi_
+    // walks the int16 tables into a held path; auto_scores_ok_ = 0 under narrow_scores=0,
+    // the codes adopted as before).  AVX-512 (solace, 2026-12-17, protein L100-L300 and DNA L100,
     // 1 and 8 threads): 1.01-1.28x, never below.  SSE2: unmeasured, Pointers stays.
     bool auto_scores_ok_ = true;
     static constexpr std::size_t kAutoScoresCells = std::size_t(1) << 18;

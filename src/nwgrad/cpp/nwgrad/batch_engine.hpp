@@ -1097,9 +1097,40 @@ private:
         // the inter-pair fill (inter_eligible_)
         [[maybe_unused]] NwIntBound<T> sib;
         if constexpr (nw_sat<T>) { std::vector<T> st, gp; nw_int_prepare<T>(params, params.num_sets(), st, gp, sib); }
-        [[maybe_unused]] const bool band_ok = band_batch_ok_(params, st.any());
+        // the band rule of the batch plan, its probe included (band_probe_; a sequence that
+        // does not encode is left for the workers to report)
+        [[maybe_unused]] bool band_ok = band_batch_ok_(params, st.any());
+        if constexpr (AM == AlignMode::Global && std::is_floating_point_v<T> && AB == AlignBand::Full)
+            if (rows && band_ok) {
+                std::vector<size_t> cand;
+                for (size_t i = 0; i < N; ++i) {
+                    const size_t la = problems[i].seq_a.size(), lb = problems[i].seq_b.size();
+                    if (la && lb && band_score_own<T>(params.matrix.size(), la, lb, GM == GapModel::Affine, backend)) cand.push_back(i);
+                }
+                if (!cand.empty()) {
+                    std::vector<uint8_t> ea, eb;
+                    try {
+                        band_ok = band_probe_(cand, params, backend,
+                                              [&](size_t i, std::span<const uint8_t>& a, std::span<const uint8_t>& b) {
+                                                  stream_encode_(params.matrix.alphabet(), problems[i].seq_a, ea, i, 'a');
+                                                  stream_encode_(params.matrix.alphabet(), problems[i].seq_b, eb, i, 'b');
+                                                  a = ea; b = eb;
+                                              });
+                    } catch (const std::exception&) {}
+                }
+            }
+        // the unit-cost tier's pairs run their own fill (unit_plan_min_, the batch plan's rule)
+        size_t unit_min = 0;
+        if constexpr (GM == GapModel::Linear && AM == AlignMode::Global && AB == AlignBand::Full)
+            if (const int bm = band_mode(); bm != 0 && !soft && !st.any() && params.num_sets() == 1 &&
+                (rows || s_.traceback == TracebackMode::Default || s_.traceback == TracebackMode::Pointers ||
+                 s_.traceback == TracebackMode::Grid) &&
+                bitpar_unit_scores(params.matrix.data(), static_cast<std::size_t>(params.matrix.size()),
+                                   params.gap_extend_a, params.gap_extend_b))
+                unit_min = bm == 2 ? 1 : static_cast<size_t>(std::max(1, unit_min_len<T>(!rows, backend)));
         for (size_t i = 0; i < N; ++i) {
             const size_t la = problems[i].seq_a.size(), lb = problems[i].seq_b.size();
+            if (unit_min && std::min(la, lb) >= unit_min) { other.push_back(i); continue; }
             if (la == 0 || lb == 0 || (hb_case && hb_splits(own_tb, s_.traceback == TracebackMode::Default ? FullAl::kAutoPointerCells : 0, s_.hb_cutoff, la, lb)) ||
                 (!rows &&   // the score kernel keeps rows, not tables
                  !inter_pair_fits<T>(la, lb, GM == GapModel::Affine, soft, inter_w_(K), K.d.inter_w, s_.n_threads == 1, backend,
@@ -2533,7 +2564,7 @@ private:
     }
     // Whether pair i joins an inter-pair fill on `backend` (else: its own fill).  rows: for
     // score_only_, whose shared score kernel keeps one row per table, not the tables.
-    bool inter_eligible_(size_t i, const LevelKernels& K, bool rows) const {
+    bool inter_eligible_(size_t i, const LevelKernels& K, bool rows, bool band_take = true) const {
         if (len_a(i) == 0 || len_b(i) == 0) return false;
         // An nw_sat pair past the quarter-range bound runs the saturating regime, which the
         // inter-pair kernels do not have: its own fill (nw_int_bound_check, aligner.hpp).
@@ -2557,7 +2588,7 @@ private:
         // Score only: a pair whose own fill runs the adaptive band leaves the shared score
         // kernel (band_score_own, simd_levels.hpp).
         if constexpr (AM == AlignMode::Global && std::is_floating_point_v<T>)
-            if (rows && band_batch_ok_(params_->p, tracked_) &&
+            if (rows && band_take && band_batch_ok_(params_->p, tracked_) &&
                 band_score_own<T>(alpha_->size(), len_a(i), len_b(i), GM == GapModel::Affine, K.level))
                 return false;
         // Hirschberg pairs past the cutoff split: no shared fill.
@@ -2570,6 +2601,38 @@ private:
         const bool ext = p.gap_extend_a >= 0 && p.gap_extend_b >= 0;
         if constexpr (GM == GapModel::Linear) return ext;
         else return ext && p.gap_open_a >= 0 && p.gap_open_b >= 0;
+    }
+    // The band rule asks the band: of the pairs it would send to their own fills (`cand`),
+    // a few evenly spaced ones are run through band_try under the mode's own policy, the
+    // predictor neither read nor moved (BandReq::probe), and the rule applies only if at
+    // least half are taken.  Unrelated pairs, which the band declines, thus keep the shared
+    // score kernel (2026-12-24, AVX2: their own fills ran at 0.69-0.82 of it from L1000 /
+    // L2000).  Up to 8 candidates: no probe, the rule applies (a probe is a pair's fill,
+    // and so few pairs seldom fill a group anyway).  Else 1 sample per 32, at most 4.
+    // `codes(i, a, b)` hands out pair i's codes.
+    template<class Codes>
+    static bool band_probe_(const std::vector<size_t>& cand, const AlignParams& p, int backend, Codes&& codes) {
+        if (cand.size() <= 8) return true;
+        const auto f = level_kernels(backend).band_try;
+        if (!f) return true;
+        std::vector<T> blkT;
+        cast_block_(p, blkT);
+        const size_t S = std::min<size_t>(4, std::max<size_t>(1, cand.size() / 32));
+        size_t yes = 0;
+        for (size_t k = 0; k < S; ++k) {
+            std::span<const uint8_t> a, b;
+            codes(cand[(2 * k + 1) * cand.size() / (2 * S)], a, b);
+            BandReq q;
+            q.a = a.data(); q.m = static_cast<int>(a.size());
+            q.b = b.data(); q.n = static_cast<int>(b.size());
+            q.blk = blkT.data(); q.tkind = std::is_same_v<T, double> ? 0 : 1; q.nalpha = p.matrix.size();
+            q.go_a = p.gap_open_a; q.ge_a = p.gap_extend_a; q.go_b = p.gap_open_b; q.ge_b = p.gap_extend_b;
+            q.linear = GM == GapModel::Linear; q.backend = backend; q.mode = band_mode();
+            q.probe = 1;
+            double sc = 0;
+            if (f(q, sc) == 1) ++yes;
+        }
+        return 2 * yes >= S;
     }
     // The band rule's inputs, a key of the score-only plans (floating T, Global; else 0):
     // band_global and band_min_len move no gate epoch, and set_params() may change the signs.
@@ -2610,6 +2673,7 @@ private:
         int default_backend = -1000, hb_cutoff = -1;   // what it was built for
         unsigned gate_epoch = ~0u;                      // ... and under which gate overrides
         int threads = -1;                               // ... and n_threads (rows plans; else 0)
+        int unit = -1;                                  // ... and unit_plan_min_ (the unit-cost tier's pairs)
         NwIntBound<T> ib;                               // ... and bound facts (integer T)
         int band_key = 0;                               // ... and the band rule's inputs (rows plans)
         int backend = -1;                               // every group's vector backend
@@ -2703,6 +2767,27 @@ private:
     // The bound facts are part of the key for an integer T (set_params() may move a pair
     // across a bound: int16's saturating regime has no inter-pair kernel, nor has a pair
     // past NI's quarter rule a narrow group); a floating T's are never prepared.
+    // The unit-cost tier (bitpar_unit.hpp; band_run): min(m, n) from which this batch's
+    // pairs run their own fill, where the tier takes them, and not a shared one; 0: none do.
+    // The tier's own conditions, as far as a plan can see them: Global, linear, untracked,
+    // hard or none, the band on, and for a call that keeps tables a traceback of the
+    // Pointers class (Aligner::band_viterbi_).
+    int unit_plan_min_(bool rows) const {
+        if constexpr (GM == GapModel::Linear && AM == AlignMode::Global) {
+            const int mode = band_mode();
+            if (mode == 0 || tracked_ || !params_ || grad_mode_ == GradMode::Soft || params_->p.num_sets() != 1) return 0;
+            if (!rows && s_.traceback != TracebackMode::Default && s_.traceback != TracebackMode::Pointers &&
+                s_.traceback != TracebackMode::Grid) return 0;
+            const AlignParams& p = params_->p;
+            if (!bitpar_unit_scores(p.matrix.data(), static_cast<std::size_t>(alpha_->size()), p.gap_extend_a, p.gap_extend_b)) return 0;
+            const int backend = (kernel_ == kBackendAuto) ? global_default_backend() : kernel_;
+            if (backend < 0) return 0;   // the scalar backend: no tier
+            return mode == 2 ? 1 : std::max(1, unit_min_len<T>(!rows, backend));
+        } else {
+            (void)rows;
+            return 0;
+        }
+    }
     const InterPlan& ensure_plan_(bool rows = false, bool narrow = false) {
         InterPlan& dst = narrow ? (rows ? nplan_rows_ : nplan_) : (rows ? plan_rows_ : plan_);
         const int def_backend = global_default_backend();
@@ -2711,13 +2796,18 @@ private:
         const NwIntBound<T> ib = (nw_is_int<T> && params_) ? params_->ib : NwIntBound<T>{};
         const int threads = rows ? s_.n_threads : 0;   // inter_plan_cut's cut (rows plans only)
         const int band_key = rows ? band_plan_key_() : 0;
-        if (dst.default_backend == def_backend && dst.hb_cutoff == s_.hb_cutoff &&
+        const int unit = unit_plan_min_(rows);
+        if (dst.default_backend == def_backend && dst.hb_cutoff == s_.hb_cutoff && dst.unit == unit &&
             dst.gate_epoch == epoch && dst.threads == threads && dst.band_key == band_key &&
             (!nw_is_int<T> || same_bound_(dst.ib, ib))) return dst;
         const size_t N = size();
         InterPlan P;
         P.default_backend = def_backend; P.hb_cutoff = s_.hb_cutoff; P.gate_epoch = epoch; P.threads = threads; P.ib = ib;
         P.band_key = band_key;
+        P.unit = unit;
+        const auto unit_pair = [&](size_t i) {
+            return unit > 0 && std::min(len_a(i), len_b(i)) >= static_cast<size_t>(unit);
+        };
         P.backend = inter_backend_();
         P.nbackend = narrow ? narrow_inter_backend_() : -1;
         if (P.backend < 0 && P.nbackend < 0) {
@@ -2763,7 +2853,8 @@ private:
                                      (int_narrow_paths() & kIntNarrowOwnPath) &&
                                      s_.traceback != TracebackMode::Scores;
             for (size_t i = 0; i < N; ++i) {
-                if (narrow_eligible_(i, KN, rows)) nkeys.push_back({len_b(i), len_a(i), i});
+                if (unit_pair(i)) P.other.push_back(i);
+                else if (narrow_eligible_(i, KN, rows)) nkeys.push_back({len_b(i), len_a(i), i});
                 else if (own_narrows && own_narrow_holds_(i)) P.other.push_back(i);
                 else rest.push_back(i);
             }
@@ -2786,8 +2877,22 @@ private:
         }
         const LevelKernels& K = level_kernels(P.backend);
         std::sort(back.begin(), back.end());
+        bool band_take = true;
+        if constexpr (AM == AlignMode::Global && std::is_floating_point_v<T>)
+            if (rows && params_ && band_batch_ok_(params_->p, tracked_)) {
+                std::vector<size_t> cand;
+                for (size_t i : back)
+                    if (!unit_pair(i) && len_a(i) && len_b(i) &&
+                        band_score_own<T>(alpha_->size(), len_a(i), len_b(i), GM == GapModel::Affine, K.level))
+                        cand.push_back(i);
+                if (!cand.empty())
+                    band_take = band_probe_(cand, params_->p, P.backend,
+                                            [&](size_t i, std::span<const uint8_t>& a, std::span<const uint8_t>& b) {
+                                                a = codes_a(i); b = codes_b(i);
+                                            });
+            }
         for (size_t i : back) {
-            if (!inter_eligible_(i, K, rows)) { P.other.push_back(i); continue; }
+            if (unit_pair(i) || !inter_eligible_(i, K, rows, band_take)) { P.other.push_back(i); continue; }
             keys.push_back({len_b(i), len_a(i), i});
         }
         std::sort(keys.begin(), keys.end(), by_len);

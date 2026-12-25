@@ -111,3 +111,29 @@ def test_streaming_align_scores(gap):
         with _tuning.override(band_global=0):
             r0 = b.align(A, B, P, kernel=lv)
         assert np.array_equal(np.abs(np.asarray(r1.scores)), np.abs(np.asarray(r0.scores))), lv
+
+
+@pytest.mark.parametrize("dtype", ["float32", "double"])
+def test_unrelated_pairs_keep_the_shared_kernel(dtype):
+    """The plan asks the band (BatchEngine::band_probe_): pairs it declines stay shared."""
+    if "avx2" not in nwgrad.available_isa_levels():
+        pytest.skip("the rule is in the AVX2 table")
+    rng = np.random.default_rng(3)
+    S = np.array(list("ACGT"))
+    n, L = 40, 700
+    A = ["".join(S[rng.integers(0, 4, L)]) for _ in range(n)]
+    U = ["".join(S[rng.integers(0, 4, L)]) for _ in range(n)]
+    R = _pairs(n, L, seed=5)
+    P = _params("affine")
+    with _tuning.override(band_global=1):
+        unrel = CLS[dtype](A, U, P, n_threads=2, mode="global", grad_mode="none", kernel="avx2")
+        rel = CLS[dtype](R[0], R[1], P, n_threads=2, mode="global", grad_mode="none", kernel="avx2")
+        assert unrel._inter_plan(score_only=True)[:2] == [n, 0]
+        assert rel._inter_plan(score_only=True)[:2] == [0, n]
+        unrel.score_and_grad(); s1 = np.abs(np.asarray(unrel.scores()))
+        r1 = unrel.align(A, U, P, kernel="avx2")
+    with _tuning.override(band_global=0):
+        unrel.score_and_grad(); s0 = np.abs(np.asarray(unrel.scores()))
+        r0 = unrel.align(A, U, P, kernel="avx2")
+    assert np.array_equal(s1, s0)
+    assert np.array_equal(np.abs(np.asarray(r1.scores)), np.abs(np.asarray(r0.scores)))
