@@ -12,6 +12,13 @@
 // level (verified).
 
 #include <experimental/simd>
+#if defined(NWGRAD_LEVEL_BAND_TU)   // bitpar_kernel_impl.inl spells its lane shift per ISA
+#  if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+#    include <immintrin.h>
+#  elif defined(__aarch64__) || defined(__ARM_NEON)
+#    include <arm_neon.h>
+#  endif
+#endif
 #if defined(__aarch64__)
 #  include <arm_neon.h>    // carry_pin's AArch64 form (kernels_impl.inl); nw_stdx::max below
 #endif
@@ -81,6 +88,7 @@ namespace NWGRAD_LVL_NAME {
 // NWGRAD_LEVEL_BAND_TU): a unit of their own, as the inter-pair and semi-global kernels,
 // so that they enter no other kernel's inlining decisions.
 #include "band_kernel_impl.inl"
+#include "bitpar_kernel_impl.inl" // the unit-cost tier's pass in 64-bit lanes
 #endif
 // The inter-pair hard kernels likewise (level_<name>_inter.cpp defines NWGRAD_LEVEL_INTER_TU):
 // with the lookup form a template parameter (inter_kernel_impl.inl, Lv) their instances
@@ -201,7 +209,12 @@ struct NwgradLevelRegistrar {
 #elif defined(NWGRAD_LEVEL_BAND_TU)
         register_level_band(NWGRAD_LVL_ENUM, &NWGRAD_LVL_NAME::band_entry<double>, &NWGRAD_LVL_NAME::band_entry<float>,
                             &NWGRAD_LVL_NAME::band_entry<int16_t>, &NWGRAD_LVL_NAME::band_entry<int32_t>,
-                            &NWGRAD_LVL_NAME::band_entry<int64_t>);
+                            &NWGRAD_LVL_NAME::band_entry<int64_t>,
+#  ifdef NWGRAD_BITPAR_NO_VECTOR
+                            nullptr);
+#  else
+                            &NWGRAD_LVL_NAME::bitpar_band_level);
+#  endif
 #elif defined(NWGRAD_LEVEL_SOFT_TU)
         register_level_soft(NWGRAD_LVL_ENUM,
                             &NWGRAD_LVL_NAME::inter_soft_entry,     // inter-pair soft pass, double

@@ -28,6 +28,7 @@
 #  include <xmmintrin.h>   // _mm_getcsr / _mm_setcsr (FlushDenormalsScope)
 #endif
 #include <cstring>
+#include "bitpar_unit.hpp"
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -376,6 +377,7 @@ struct BandReq {
     int sat = 0;                            // an int16 problem in the saturating regime (Aligner::sat_)
     int workers = 1;                        // the call's concurrent workers (nw_concurrent_workers)
     std::vector<unsigned char>* hops = nullptr;
+    int unit_only = 0;                      // under band_min_len: the unit-cost tier or nothing
 };
 using band_try_fn = int (*)(BandReq&, double& score);
 
@@ -1067,6 +1069,51 @@ inline int band_max_pct() noexcept {
     const int64_t o = band_gates()[2].load(std::memory_order_relaxed);
     return o < 0 ? kBandMaxPctDefault : (o > 100 ? 100 : static_cast<int>(o));
 }
+// The unit-cost tier's parameter test (band_run; the batch plan, BatchEngine::unit_plan_min_):
+// one match score M and one mismatch score X over the whole block, one gap cost G for both
+// sides, 2 (M - X) == 2 G + M, M > X, all integers.  (band_run adds the length-dependent
+// exactness bound of the type.)
+template <class S>
+inline bool bitpar_unit_scores(const S* blk, std::size_t N, double gea, double geb) noexcept {
+    if (N < 2 || !(gea == geb)) return false;
+    const S um = blk[0], ux = blk[1];
+    for (std::size_t c = 0; c < N; ++c)
+        for (std::size_t d = 0; d < N; ++d)
+            if (blk[c * N + d] != (c == d ? um : ux)) return false;
+    const double M = static_cast<double>(um), X = static_cast<double>(ux), G = gea, c = M - X;
+    return c > 0 && 2 * c == 2 * G + M && M == std::floor(M) && X == std::floor(X) && G == std::floor(G);
+}
+// The tier's own length floor at band_global 1: min(m, n) from which a unit-cost problem
+// runs it (Aligner::band_call_, below band_min_len only for the tier), and from which a
+// batch plan keeps such a pair off the shared (inter-pair) fills (BatchEngine::
+// unit_plan_min_).  An explicit band_min_len replaces it.  nighthaven AVX2, 2026-12-24,
+// DNA 0 / -1 / 1, tier on the own fill / the faster of the default route and the own fill
+// with the band off, 1 and 6 threads, 2 % and 10 % substituted: AGENTS.md, "The unit-cost
+// tier".
+// The two-lane x86 levels (SSE2, SSE4) take it sooner: the fills it replaces run at half
+// AVX2's width there (wloczykij, Piledriver sse4, the same sweep at 1 and 8 threads: the tier
+// wins from L100 for int16 / int32 paths, L150 for their scores, L50 for float32 scores and
+// int64 paths, L30 -- the shortest measured -- for double, int64 scores and float32 paths).
+// AVX-512 and NEON take AVX2's row, unmeasured.
+template <class T> constexpr int kUnitMinLen(bool path, int level) {
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    if (level == static_cast<int>(SimdLevel::Baseline) || level == static_cast<int>(SimdLevel::Sse4)) {
+        if (std::is_same_v<T, double>) return 24;
+        if (std::is_same_v<T, float>) return path ? 28 : 40;
+        if (std::is_same_v<T, std::int64_t>) return path ? 45 : 24;
+        return path ? 95 : 125;
+    }
+#endif
+    (void)level;
+    if (std::is_same_v<T, double>) return path ? 45 : 40;
+    if (std::is_same_v<T, float>) return path ? 80 : 60;
+    if (std::is_same_v<T, std::int64_t>) return path ? 130 : 120;
+    return path ? 180 : 140;
+}
+template <class T> inline int unit_min_len(bool path, int level) noexcept {
+    const int64_t o = band_gates()[1].load(std::memory_order_relaxed);
+    return o < 0 ? kUnitMinLen<T>(path, level) : (o > (1 << 30) ? (1 << 30) : static_cast<int>(o));
+}
 // The narrowed Scores walk (Aligner::narrow_viterbi_): an int32 / int64 pair narrowed onto
 // int16 runs int16 `auto`'s Scores fill where int16's own `auto` would (auto_scores_) and
 // walks those tables into a held path, instead of the Pointers fill's codes.  Results never
@@ -1093,7 +1140,8 @@ inline NarrowScoresStats& narrow_scores_stats() noexcept { static NarrowScoresSt
 // for the tests and the sweeps; counted only while switched on.
 struct BandStats {
     std::atomic<bool> on{false};
-    std::atomic<long long> tries{0}, proved{0}, declined{0}, fills{0}, band_cells{0}, full_cells{0}, last_w{0};
+    std::atomic<long long> tries{0}, proved{0}, declined{0}, fills{0}, band_cells{0}, full_cells{0}, last_w{0},
+                           bitpar{0};      // problems the unit-cost tier scored (bitpar_unit.hpp)
 };
 inline BandStats& band_stats() noexcept { static BandStats s; return s; }
 // Clears the tier's predictor (simd_levels.cpp; the extension's _band_stats(reset) and the
@@ -1681,6 +1729,7 @@ struct LevelKernels {
     band_fn_t<int32_t> band_i32 = nullptr;
     band_fn_t<int64_t> band_i64 = nullptr;
     band_try_fn        band_try = nullptr;
+    bitpar_pass_fn     bitpar = nullptr;    // the unit-cost tier's pass (bitpar_kernel_impl.inl); null: the scalar one
     template <class T> band_fn_t<T> band_of() const noexcept {
         if constexpr (std::is_same_v<T, double>)        return band_d;
         else if constexpr (std::is_same_v<T, float>)    return band_f;
@@ -1759,7 +1808,7 @@ void register_level_profile(SimdLevel l, typename TypedKernels<T>::profile_fn pr
 // The adaptive band's kernels, from the level's band TU (level_<name>_band.cpp).
 NWGRAD_BASELINE_ONLY
 void register_level_band(SimdLevel l, band_fn_t<double> d, band_fn_t<float> f, band_fn_t<int16_t> i16,
-                         band_fn_t<int32_t> i32, band_fn_t<int64_t> i64);
+                         band_fn_t<int32_t> i32, band_fn_t<int64_t> i64, bitpar_pass_fn bitpar);
 NWGRAD_BASELINE_ONLY
 void register_level_common(SimdLevel l, int row_block, score8_fn score_i8);
 // The int16 proving score kernel (score16_kernel_impl.inl), from the level's typed unit.
