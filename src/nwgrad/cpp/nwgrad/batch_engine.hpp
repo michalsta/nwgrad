@@ -1134,7 +1134,8 @@ private:
             if (la == 0 || lb == 0 || (hb_case && hb_splits(own_tb, s_.traceback == TracebackMode::Default ? FullAl::kAutoPointerCells : 0, s_.hb_cutoff, la, lb)) ||
                 (!rows &&   // the score kernel keeps rows, not tables
                  !inter_pair_fits<T>(la, lb, GM == GapModel::Affine, soft, inter_w_(K), K.d.inter_w, s_.n_threads == 1, backend,
-                                    params.matrix.size() <= 8, threads_share_cores(s_.n_threads)))) {
+                                    params.matrix.size() <= 8, threads_share_cores(s_.n_threads),
+                                    grid_own_(la, lb, params, st.any(), soft, K.level)))) {
                 other.push_back(i); continue;
             }
             if constexpr (nw_sat<T>)
@@ -2670,6 +2671,22 @@ private:
     }
     // Whether pair i joins an inter-pair fill on `backend` (else: its own fill).  rows: for
     // score_only_, whose shared score kernel keeps one row per table, not the tables.
+    // Whether a pair's own fill is Grid below hb_cutoff (Aligner::grid_ok_'s floor for the
+    // floating types, grid_float_min_rows): inter_pair_fits' one-thread budget asks.
+    bool grid_own_(size_t la, size_t lb, const AlignParams& p, bool tracked, bool soft, int level) const noexcept {
+        if constexpr (GM == GapModel::Affine && std::is_floating_point_v<T>) {
+            const int f = grid_float_min_rows<T>(level);
+            if (f <= 0 || tracked || soft || s_.hb_cutoff != BatchSettings{}.hb_cutoff ||
+                !(s_.traceback == TracebackMode::Default || s_.traceback == TracebackMode::Grid) ||
+                std::min(la, lb) < static_cast<size_t>(f) || !(p.gap_open_a >= 0 && p.gap_open_b >= 0))
+                return false;
+            if constexpr (AM == AlignMode::Local) return p.gap_extend_a >= 0 && p.gap_extend_b >= 0;
+            return true;
+        } else {
+            (void)la; (void)lb; (void)p; (void)tracked; (void)soft; (void)level;
+            return false;
+        }
+    }
     bool inter_eligible_(size_t i, const LevelKernels& K, bool rows, bool band_take = true) const {
         if (len_a(i) == 0 || len_b(i) == 0) return false;
         // An nw_sat pair past the quarter-range bound runs the saturating regime, which the
@@ -2682,7 +2699,8 @@ private:
         if (!rows &&
             !inter_pair_fits<T>(len_a(i), len_b(i), GM == GapModel::Affine,
                                 grad_mode_ == GradMode::Soft, inter_w_(K), K.d.inter_w, s_.n_threads == 1, K.level,
-                                alpha_->size() <= 8, threads_share_cores(s_.n_threads)))
+                                alpha_->size() <= 8, threads_share_cores(s_.n_threads),
+                                grid_own_(len_a(i), len_b(i), params_->p, tracked_, grad_mode_ == GradMode::Soft, K.level)))
             return false;
         // Linear hard fill: the shared fill gathers per lane-cell over 8 letters (the own
         // striped kernel reads a profile row) and blends on masks up to 8; its cell cap per

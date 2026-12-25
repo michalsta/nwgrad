@@ -1702,6 +1702,60 @@ Every type (float32 / double / int16 both regimes / int32 / int64), every mode, 
   Grid now needs ~0.5x pmax's instructions (was ~0.7x).  `run_tb_` keeps int16 Global / Glocal
   on pmax because Grid lost at 32 lanes (solace); that comparison must be re-run there.
 
+**Grid below `hb_cutoff` for float32 and double (branch `perf/grid-floor`, 2026-12-25).**
+I had taken the 512-row cutoff for a boundary someone had measured; it was only the
+Hirschberg base case's, inherited.  Under it every affine float pair ran the Pointers fill, and
+from a few hundred residues Grid is the faster way to the same bytes.  `Aligner::grid_ok_` now
+admits an affine float32 / double pair of at least `grid_float_min_rows` rows AND columns
+(simd_levels.hpp: double 150, float32 200, on SSE and AVX2; 0 = the cutoff alone on AVX-512
+and AArch64, unmeasured there) while `hb_cutoff` is the default; a chosen cutoff decides alone.
+Gate `grid_float_min_rows` (0 / None: off; it moves the plan epoch).  Bit-identical: Grid is
+Pointers' walk (`test_grid_float_floor.py`: floor default / 0 / 1 / 300, every level, mode
+and fill, path and hard; `test_grid.cpp` "floating auto takes Grid below hb_cutoff").
+- nighthaven AVX2, own fills of +-10 % L x L pairs, ns per cell Pointers / Grid, 1 thread
+  (path; hard and Local / Glocal within 0.03): double DNA L100 1.29 / 1.34, L150 1.22 / 1.06,
+  L200 1.15 / 0.93, L300 1.12 / 0.79, L400 1.08 / 0.69, L500 0.90 / 0.62; protein L150 1.33 /
+  1.18, L300 1.23 / 0.89, L500 1.02 / 0.72; float32 DNA L100 1.00 / 1.09, L150 0.87 / 0.87,
+  L200 0.79 / 0.76, L250 0.75 / 0.69, L400 0.70 / 0.58, L500 0.61 / 0.50; protein L200 0.90 /
+  0.87, L300 0.85 / 0.86, L400 0.81 / 0.75, L500 0.75 / 0.67.
+- End to end, the new default / main `2b257f8` (two builds alternated, sums equal, 1 | 6
+  threads): double L200 1.00 | 0.87-0.97, L250 1.00 | 0.76-0.85, L300 1.00 | 0.71-0.79, L400
+  0.69-0.91 | 0.65-0.70, L500 0.67-0.71 | 0.64-0.66; float32 L250 1.00 | 0.91-1.02, L400
+  0.90-0.95 | 0.88-0.92, L500 0.81-0.89 | 0.84-0.88; L60-L150 and L700 1.00 (a first 6-thread
+  reading of 1.08-1.13 on short DNA was drift between rounds: three more alternations tied).
+  At one thread the shared fill still held most pairs under L400, hence the next item.
+- **The one-thread shared-fill budget for double, 8 MiB where the own fill is Grid**
+  (`inter_pair_fits(..., grid_own)`, `BatchEngine::grid_own_`, `kGridOwnGroupKb1`; untracked,
+  hard / path, opens >= 0).  Exact L x L affine paths, 1 thread, shared / own ns per cell: DNA
+  Global L260 0.78 / 0.81, L290 0.80 / 0.79, L320 0.81 / 0.74, L350 0.81 / 0.72; DNA Local L290
+  0.76 / 0.83, L320 0.77 / 0.77; protein Global L230 0.97 / 0.96, L260 0.99 / 0.91, L350 1.01 /
+  0.80; protein Local L260 0.97 / 0.98, L320 0.99 / 0.90.  float32 keeps its budget (shared
+  0.36-0.58, own 0.58-0.87 through L350).  At 6 threads the existing budget already sits on
+  the crossover (shared / own: L180 0.60 / 1.05 float32 DNA, L190 0.88 / 1.00, L200 1.05 /
+  0.85; double L180 1.08 / 1.17, L190 1.63 / 1.08): unchanged.
+- **Linear gaps too** (same branch; `grid_float_min_rows<T>(level, linear, local)`): double
+  Global / Glocal from 200 rows and columns, double Local from 150, float32 Local from 250;
+  float32 Global keeps the cutoff (a tie) and the integer types too (their own fills run in
+  int16 lanes and win).  Own fills, 1 thread, ns per cell, `auto` before (the H table) /
+  Grid: double Global DNA L200 0.54 / 0.51, L300 0.52 / 0.43, L500 0.47 / 0.36; double Local
+  L150 0.88 / 0.69, L300 0.81 / 0.49, L500 0.69 / 0.42 (protein 0.94 / 0.77, 0.86 / 0.54,
+  0.71 / 0.44); float32 Local L250 0.49 / 0.42, L500 0.39 / 0.30; float32 Global L300 0.30 /
+  0.32, L500 0.26 / 0.24; int32 Global L300 0.16 / 0.21.  6 threads the same order (double
+  Local L300 1.00 / 0.58).  The shared linear fill and its cell caps are untouched: for DNA
+  it still beats both where it applies (float32 0.21), and for double past L250 at 6
+  threads it no longer does (0.64 against Grid's 0.52) -- not retuned here (TODO.md).
+- Tried on the way and shelved, branch `perf/inter-codes` (`ff49c1d`, unmerged): the inter-pair
+  affine fill writing direction bytes over rolling rows instead of three interleaved score
+  tables.  The table fill is store-bound (nighthaven, perf: `exe_activity.bound_on_stores`
+  22-36 % of cycles at L60-L100, 35-48 % at L130-L300; 99.5 % of them in `inter_fill_affine`),
+  and the bytes removed that -- bit-identical, 57 tests -- yet ran SLOWER in cache: ns per cell
+  tables / codes, 1 thread, DNA float32 Global L60 0.39 / 0.58, L100 0.37 / 0.53, L300 0.42 /
+  0.49; Local 0.42 / 0.69; double 0.64 / 1.01; int16 0.20 / 0.28; protein float32 0.58 / 0.74.
+  The codes cost more than the stores they save: per vector step two extra max / compare
+  pairs a state, three byte blends against constants gcc kept on the stack, and a two-shuffle
+  narrowing.  It ties only where the tables leave L2 (6 threads L200: 1.04 / 0.99).  The
+  walk over score tables, by equality, is what makes the shared fill cheap; leave it.
+
 ### Linear gaps: Pointers and Hirschberg (2026-10-05)
 
 - **`traceback="pointers"` for linear** (`viterbi_linear_ptr`): one direction byte per
