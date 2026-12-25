@@ -510,9 +510,13 @@ Open before it can go in:
   float32's `hirschberg_pmax`) keep their fill: another tie-break, and at float32 another
   score.  A band Hirschberg, or `auto` preferring the band's Pointers-class path, is a
   decision about results, not speed.
-- **The code table is a byte a band cell**: with 6 workers at L10000 the floating-type
-  paths went bandwidth-bound (declined past 32 MiB over the workers, 128 MiB for a lone one; one host).  Two bits
-  a cell (linear) or the dense fields would move that.
+- **The code table is a byte a band cell.**  With several workers and a table past the
+  cache the path fill is bound by memory bandwidth; since 2026-12-25 the band's share is
+  capped per type and worker count and the codes are stream-stored (AGENTS.md, "Band paths
+  with several workers"; one host, AVX2).  Still open: two bits a cell for linear gaps (two
+  compare masks a vector: a quarter of the traffic, which would lift the linear caps of
+  17-24 %), stream stores for 4-lane kernels (double at AVX2: erratic, 0.60-1.35), the caps
+  on AVX-512 / NEON / a NUMA host, and 2 workers (assumed uncapped).
 - **Looked-up scores** (more than 8 letters in A, a general matrix: protein) run 3-5x
   slower a band cell than compared codes; capped at 20 % of the table.  A gather on AVX2 /
   AVX-512, or a profile blend past 8 letters, is unmeasured.

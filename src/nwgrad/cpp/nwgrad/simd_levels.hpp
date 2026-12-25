@@ -361,6 +361,7 @@ struct BandJob {
     unsigned char* codes; std::size_t cstride;
     T score;                                // out
     int end_state;                          // out (codes, affine): the state at (m, n), 0 M / 1 X / 2 Y
+    int nt = 0;                             // codes: non-temporal stores (x86-64; band_store_codes)
 };
 template <class T> using band_fn_t = void (*)(BandJob<T>&);
 // The tier's out-of-line entry (simd_levels.cpp), as Score8Req: the problem as the
@@ -376,6 +377,7 @@ struct BandReq {
     int linear, backend, mode;              // mode: band_mode()
     int sat = 0;                            // an int16 problem in the saturating regime (Aligner::sat_)
     int workers = 1;                        // the call's concurrent workers (nw_concurrent_workers)
+    int shared_core = 0;                    // ... more of them than physical cores (threads_share_cores)
     std::vector<unsigned char>* hops = nullptr;
     int unit_only = 0;                      // under band_min_len: the unit-cost tier or nothing
     int probe = 0;                          // a planner's question (BatchEngine::band_probe_): the policy of `mode`,
@@ -1049,13 +1051,83 @@ inline constexpr int kBandLookupPctOfMax = 40;
 // 0.83 / 0.65 / 0.57).
 inline constexpr int kBandAffineIntPctOfMax = 60;
 inline constexpr int kBandAffineIntLong = 1000;
-// A floating-type path on the band keeps one code byte per band cell; with several
-// workers those tables leave the shared cache and the fill becomes bandwidth-bound
-// (nighthaven, 6 threads, DNA L10000 float32 path, band / full: linear 1.14, affine 1.18,
-// at 14 and 30 MB a worker; 1 thread 0.42 / 0.62).  Declined past this many bytes over
-// all workers (four times it for a lone worker: 30 MB at 1 thread is the 0.62 above).
-// The integer types kept winning there (int16 lanes: affine 0.70).
+// A path on the band keeps one code byte per band cell.  A lone worker's floating-type
+// path declines past four times this many bytes (30 MB at 1 thread: band / full 0.62).
 inline constexpr std::size_t kBandFloatCodeBytes = std::size_t(32) << 20;
+// With several workers those tables leave the shared cache and the fill is bound by memory
+// bandwidth: a band cell then costs up to 3x a lone worker's (nighthaven, DNA L10000 linear
+// float32 at 21 % of the table: 5.5 ms a pair at 1 thread, 16 ms at 6, all of it user time;
+// 337 page faults a pair, 5 % system time), so the band has to be narrower to win.  Until
+// 2026-12-25 a floating-type path simply declined past kBandFloatCodeBytes over all workers
+// -- giving up 0.04-0.3 of the time at 3-14 % of the table (L10000 affine float32 at 2 %
+// substitutions: 6.4 ms banded, 46.2 full) -- and the integer types had no rule and lost
+// (linear int32 L10000 at 30 %: 1.58).  Now, past kBandCodeCacheBytes of codes over all
+// workers: (1) the codes are written with non-temporal stores where that pays (band_nt_,
+// below); (2) the band's share of the table (probe included) is capped per gap model and
+// type, by the worker count.  Measured (nighthaven AVX2, DNA L6000 / L10000 paths, band
+// forced / off, share -> ratio), 6 workers, regular stores: affine float32 29 % 0.79-0.91,
+// 42 % 1.27-1.79; affine double 29 % 0.72-0.87, 42 % 1.06-1.24; affine int32 42 % 0.75;
+// linear float32 12 % 0.49-0.54, 21 % 1.11, 30 % 1.60; linear double 21 % 0.61-0.67, 30 %
+// 0.86-0.90; linear int32 12 % 0.47-0.53, 21 % 1.03-1.14, 30 % 1.43-1.58.  With the
+// non-temporal stores: affine float32 29 % 0.73-0.75, 42 % 1.27-1.30; affine int32 29 %
+// 0.37-0.42, 42 % 0.57-0.64; linear float32 21 % 0.80-0.90, 30 % 1.26-1.31; linear int32
+// 21 % 0.75-0.83, 30 % 1.16-1.28.  3 workers (regular): affine float32 29 % 0.59, 42 %
+// 0.94-1.01; affine double 42 % 1.04-1.42; linear float32 30 % 0.82-0.90; linear int32 30 %
+// 0.75-0.83; the rest win at every share measured.  Between 3 and 6 workers the caps are
+// interpolated; above 6 they are the 6-worker ones (unmeasured), at 2 there is none.
+// More workers than physical cores (12 threads on the 6 cores; two share an L2): linear
+// paths lose much earlier -- float32 L6000 12 % of the table 0.94, 17 % 1.23, 21 % 1.77;
+// L3000 21 % 1.31, 30 % 2.08; double 17 % 0.81, 21 % 1.07; int32 17 % 0.76, 21 % 1.06 --
+// while the affine ones hold (29 % 0.50-0.78): the third table.  The threshold is 16 MiB
+// because of that run: 12 workers x 1.9-2.7 MB (L3000) was already out of cache.
+inline constexpr std::size_t kBandCodeCacheBytes = std::size_t(16) << 20;
+// {affine float32, affine double, affine integer, linear float32, linear double, linear integer}
+inline constexpr int kBandPathPct3[6] = {40, 36, 100, 33, 100, 36};
+inline constexpr int kBandPathPct6[6] = {33, 33, 100, 24, 33, 24};
+inline constexpr int kBandPathPctSmt[6] = {33, 33, 100, 13, 18, 17};
+inline double band_path_max_frac(bool linear, int tclass, int workers, bool shared_core = false) noexcept {
+    if (workers <= 2) return 1e300;
+    const int k = (linear ? 3 : 0) + tclass;
+    if (shared_core) return kBandPathPctSmt[k] / 100.0;
+    const double t = workers >= 6 ? 1.0 : (workers - 3) / 3.0;
+    return (kBandPathPct3[k] + t * (kBandPathPct6[k] - kBandPathPct3[k])) / 100.0;
+}
+// Affine integer paths of kBandAffineIntNarrowFrom .. kBandAffineIntNarrowLong residues,
+// whatever the table's size: the full fill runs in int16 lanes there (the narrowing) and
+// with every core busy the band loses once it is wide.  nighthaven, DNA, forced band / off,
+// by the band's share of the table (int16 / int32 / int64 alike, sums equal): 6 workers
+// L3000 30 % 0.70-0.71, 38 % 0.89-0.92, 44 % 1.08-1.11; L2500 38 % 0.84-0.86, 44 % 0.96-0.98;
+// 12 threads L3000 44 % 1.03-1.05, L2500 44 % 1.02-1.07; 4 workers never lose (L3000 44 %
+// 0.91-0.97).  Below L2500 the band wins at every share measured, to 48 % (6 workers: L1000
+// 40-47 % 0.68-0.77, L1500 46 % 0.84-0.86, L2000 45 % 0.85-0.86): no cap there.  (The first
+// form capped everything under 4000 residues at 36 %, from L3000 alone, and cost the fleet's
+// DNA L1000 affine path cell at 6 threads 1.38x: 7.7 -> 10.8 ms.)  The cap at 6 workers and
+// up, interpolated from none at 3.
+inline constexpr int kBandAffineIntNarrowFrom = 2500;
+inline constexpr int kBandAffineIntNarrowLong = 4000;
+inline constexpr int kBandAffineIntNarrowPct6 = 41;
+inline double band_affine_int_narrow_frac(int workers) noexcept {
+    if (workers <= 3) return 1e300;
+    const double t = workers >= 6 ? 1.0 : (workers - 3) / 3.0;
+    return (100.0 + t * (kBandAffineIntNarrowPct6 - 100.0)) / 100.0;
+}
+// Non-temporal code stores (BandJob::nt; x86-64, kernels of 8 lanes or more).  They skip
+// the read-for-ownership of every line of the table, and lose whenever the table would have
+// stayed in cache or its rows are short (a row is one anti-diagonal: its two partial lines
+// flush the write-combining buffers early).  nighthaven, forced on / off, band time: one
+// thread 1.02-2.0 everywhere; 6 workers, L3000 1.0-3.7, L10000 at 7 % of the table (rows of
+// ~270 bytes) 1.06-1.26, at 21-30 % (rows of 950-1400) linear float32 0.78-0.79, linear
+// int32 0.77-0.79, affine float32 0.90-0.97, affine int32 0.64-0.76; L6000 at 21-30 % (rows
+// of 570-860) 0.71-0.86, affine int32 0.79-0.83.  Four-byte streams (double at AVX2) were
+// erratic (0.60-1.35): not used.  So: three workers or more, the tables past
+// kBandNtBytes over all of them, rows of at least kBandNtMinRow bytes.
+// NWGRAD_BAND_NT = 0 never, 1 always (the tests), unset: that rule.
+inline constexpr std::size_t kBandNtMinRow = 512;
+inline constexpr std::size_t kBandNtBytes = std::size_t(32) << 20;
+inline int band_nt_mode() noexcept {
+    static const int64_t v = env_nonneg_int("NWGRAD_BAND_NT");
+    return v < 0 ? -1 : v > 0 ? 1 : 0;
+}
 inline int band_mode() noexcept {
     const int64_t o = band_gates()[0].load(std::memory_order_relaxed);
     if (o >= 0) return o >= 2 ? 2 : static_cast<int>(o);

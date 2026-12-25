@@ -4975,8 +4975,10 @@ leaves it) or declines, in which case nothing has changed and the caller's own f
   (default on x86; 0 on AArch64, see below), 2 every Global problem at any length and
   width (the tests); `band_min_len` (300); `band_max_pct` (50: the band's cells against
   the table's), times 0.4 for looked-up scores, times 0.6 for affine integer problems
-  under 1000 residues (the narrowed full fill is fast there); floating-type paths decline
-  when workers x code bytes exceed 32 MiB.  A process-wide predictor per (type, gap
+  under 1000 residues (the narrowed full fill is fast there); a path whose code table
+  leaves the cache with several workers is capped by share of the table and written with
+  non-temporal stores ("Band paths with several workers" below; until 2026-12-25 a
+  floating-type path declined outright past 32 MiB over the workers).  A process-wide predictor per (type, gap
   model) skips 1, 3, ... 255 problems after a decline, and while the last verdict is a
   decline only one worker at a time may try (a batch call's workers are fresh threads, and
   with the skip run out all of them probed at once: protein L1000 Global, a probe there
@@ -5030,6 +5032,57 @@ cells' own bimodality from one process to the next, main's as much as the branch
 alternations, main / branch with the band off: DNA L100 affine int32 4917 | 6279 | 6325
 against 6322 | 5029 | 6303; protein L100 affine 5331 | 5333 | 5335 against 4422 | 5268 |
 5329); wloczykij shows none (1.00).
+
+**Band paths with several workers (branch `perf/band-path-workers`, 2026-12-25).**  The
+probe that sent me here was a suspicion about double (a band path slower than Grid at
+L10000); at one thread it was false -- the band won every cell, 0.05-0.84.  At six it found
+something else: the rule above ("declined past 32 MiB over the workers") was refusing bands
+of 3 % of the table, and the integer types, which had no rule, were losing on wide ones.
+- **What bounds it.**  One code byte a band cell, 20-40 MB a worker at L10000.  With six
+  workers a band cell costs up to 3x a lone worker's (linear float32 at 21 % of the table:
+  5.5 ms a pair at 1 thread, 16 ms at 6).  Not page faults, which I suspected first (the
+  band's scratch is `thread_local` and a call's workers are fresh threads): 337 faults a
+  pair, 5 % system time.  It is memory bandwidth.
+- **Caps** (`band_path_max_frac`, simd_levels.hpp): when the tables of all workers pass
+  `kBandCodeCacheBytes` (16 MiB), a path runs on the band only while the band's share of
+  the table, probe included, is under a cap by gap model, type and worker count: at 6
+  workers affine float32 / double 33 %, linear float32 / integer 24 %, linear double 33 %,
+  affine integer none; at 3 workers 40 / 36 / 33 / 36 %, interpolated between, none at 1-2.
+  More workers than physical cores (`BandReq::shared_core`): linear float32 13 %, double
+  18 %, integer 17 %.  Affine integer paths of 2500-4000 residues (the full fill narrows to
+  int16 there): 41 % at 6 workers (L3000 38 % 0.89-0.92, 44 % 1.08-1.11); below L2500 the
+  band wins at every share to 48 % (L1000 40-47 % 0.68-0.77, L2000 45 % 0.85) and has no cap.
+  The first form of this rule capped everything under 4000 residues at 36 %, from L3000
+  alone; the fleet's DNA L1000 affine path cell at 6 threads caught it (7.7 -> 10.8 ms, the
+  band-off time). A cap set at one length is a cap for that length.
+- **Non-temporal code stores** (`band_store_codes`, `BandJob::nt`; x86-64, kernels of 8
+  lanes or more): one sequential stream along the anti-diagonal, no read-for-ownership.
+  Forced on / off, band time: one thread 1.02-2.0 (never worth it); 6 workers L10000 at
+  21-30 % of the table linear float32 0.78-0.79, linear int32 0.77-0.79, affine float32
+  0.90-0.97, affine int32 0.64-0.76; at 7 % (rows of ~270 bytes: the two partial lines of
+  each row flush the write-combining buffers early) 1.06-1.26; L3000 1.0-3.7.  Four-byte
+  streams (double at AVX2) 0.60-1.35, not used.  Rule: >= 3 workers, the tables past 32 MiB,
+  rows of >= 512 bytes.  `NWGRAD_BAND_NT=0/1` forces it (the tests run both).
+- **Measured** (nighthaven AVX2, DNA paths, default policy / band off, substitution rate
+  0.5 / 2 / 5 / 8 / 10 / 15 % with half as many indels; sums equal in every cell):
+
+  | 6 workers | L3000 | L6000 | L10000 |
+  |---|---|---|---|
+  | affine float32 | 0.07 / 0.10 / 0.17 / 0.33 / 0.47 / 0.95 | 0.03 / 0.10 / 0.28 / 0.56 / 0.60 / 0.97 | 0.03 / 0.11 / 0.24 / 0.52 / 0.65 / 0.98 |
+  | affine double | 0.06 / 0.12 / 0.23 / 0.41 / 0.55 / 1.01 | 0.04 / 0.12 / 0.28 / 0.49 / 0.84 / 0.99 | 0.04 / 0.13 / 0.27 / 0.55 / 0.61 / 1.00 |
+  | affine int32 | 0.16 / 0.23 / 0.36 / 0.61 / 0.84 / 1.00 | 0.03 / 0.10 / 0.24 / 0.37 / 0.45 / 0.54 | 0.03 / 0.11 / 0.19 / 0.31 / 0.40 / 0.56 |
+  | linear float32 | 0.13 / 0.17 / 0.26 / 0.40 / 0.53 / 0.87 | 0.08 / 0.16 / 0.55 / 0.84 / 0.85 / 0.93 | 0.06 / 0.26 / 0.47 / 0.71 / 0.85 / 0.99 |
+  | linear double | 0.09 / 0.14 / 0.24 / 0.37 / 0.45 / 0.68 | 0.06 / 0.14 / 0.33 / 0.52 / 0.62 / 0.86 | 0.05 / 0.15 / 0.29 / 0.46 / 0.57 / 0.80 |
+  | linear int32 | 0.11 / 0.12 / 0.16 / 0.22 / 0.34 / 0.84 | 0.06 / 0.10 / 0.41 / 0.65 / 0.81 / 0.97 | 0.04 / 0.22 / 0.43 / 0.64 / 0.85 / 0.99 |
+
+  Before (main `2b257f8`, the same run): L10000 affine float32 / double 0.98-1.01 from 2 %
+  on and linear float32 / double from 5 % on (declined), L6000 floats 0.93-1.00 from 8 % on;
+  linear int32 at 10 % / 15 % 1.03-1.05 / 1.40-1.55; affine int32 L3000 at 15 % 1.39.
+  4 workers: 0.02-1.02.  12 threads on the 6 cores: 0.04-1.06; under the first version of
+  the caps (one set for 6 workers and up, a 32 MiB threshold) linear paths lost there up to
+  2.08x (float32 L3000 at 30 % of the table) -- hence the caps for workers sharing cores and
+  the 16 MiB threshold.  One thread: no rule; the band wins every cell (0.03-0.87).
+  nighthaven suite 7883 passed, `fuzz_band.py 600` (sse2 / sse4 / avx2) 0 differ.
 
 **Not done / open** (TODO.md): AVX-512 and NEON untimed for the final kernel (spot, M1,
 the first int32-lane form only: linear L10000 1.9x, affine 3.0x, affine L1000 0.79 --

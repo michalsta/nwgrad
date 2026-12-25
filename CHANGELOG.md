@@ -188,6 +188,13 @@ M1 (NEON). All builds use release-wheel compiler flags.
 - **Wheel compiler (gcc) codegen fixes:** over 116 protein cells on AVX2, geometric
   mean speed 1.04×. Integer score-only gained 14–20 %.
 
+- **Long Global pairs, paths with several threads: the adaptive band no longer steps
+  aside.** A float32 / double path used to give up the band whenever the threads' code
+  tables together passed 32 MiB, however narrow the band; now the band runs while its share
+  of the table is under a measured cap. AVX2, 6 threads, DNA L10000 paths, substitutions
+  2 % / 5 % / 10 %: float32 affine 0.13 / 0.26 / 0.75 of the time, double affine 0.14 /
+  0.29 / 0.71, float32 linear 0.32 / 0.51 / 0.90. Integer paths, which had no rule and
+  lost up to 1.6x on wide bands with every core busy, are capped too. Same results.
 - **float32 / double affine pairs of 150-512 residues: the Grid traceback.** `auto` (and
   `traceback="grid"`) ran the Pointers fill below `hb_cutoff` (512 rows); on SSE / AVX2 it
   now runs Grid from 150 rows and columns (double) or 200 (float32) -- the same path and

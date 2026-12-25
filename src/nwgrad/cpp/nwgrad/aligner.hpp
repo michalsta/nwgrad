@@ -1463,6 +1463,7 @@ struct Aligner {
         q.unit_only = unit_only ? 1 : 0;
         if constexpr (nw_is_int<T>) q.sat = sat_ ? 1 : 0;
         q.workers = nw_concurrent_workers;
+        q.shared_core = hops && q.workers > 2 && threads_share_cores(q.workers);
         return f(q, out) == 1;
     }
     bool band_score_(int backend, double& out) {
