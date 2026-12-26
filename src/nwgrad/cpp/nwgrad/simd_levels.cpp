@@ -420,7 +420,9 @@ bool float_int_score(ScoreJob<F>& job, int level) {
     const double dgoa = job.go_a, dgea = job.ge_a, dgob = job.go_b, dgeb = job.ge_b;
     constexpr double kMax = 1e9;
     if (!(dgea >= 0 && dgeb >= 0 && dgoa >= 0 && dgob >= 0 && dgea <= kMax && dgeb <= kMax && dgoa <= kMax && dgob <= kMax)) return false;
-    if (dgea != std::floor(dgea) || dgeb != std::floor(dgeb) || dgoa != std::floor(dgoa) || dgob != std::floor(dgob)) return false;
+    // (in range: a round trip through int32 instead of std::floor, a libm call at this unit's baseline)
+    if (static_cast<double>(static_cast<int32_t>(dgea)) != dgea || static_cast<double>(static_cast<int32_t>(dgeb)) != dgeb ||
+        static_cast<double>(static_cast<int32_t>(dgoa)) != dgoa || static_cast<double>(static_cast<int32_t>(dgob)) != dgob) return false;
     static thread_local FloatIntScratch sc;
     const int na = job.nalpha;
     const std::size_t nn = static_cast<std::size_t>(na) * na;
@@ -580,24 +582,42 @@ struct FloatIntFacts {
 template <class F>
 const FloatIntFacts<F>& float_int_facts(const F* blk, int nalpha, F go_a, F ge_a, F go_b, F ge_b) {
     static thread_local FloatIntFacts<F> f;
+    static const FloatIntFacts<F> none{};            // ok = false
+    static thread_local std::size_t bad_k = 0;       // where the last non-integral score sat
     const std::size_t nn = static_cast<std::size_t>(nalpha) * nalpha;
+    // A learned matrix leaves here in a few instructions: the gaps, then the element that
+    // failed last time, read from the block as it is now (so no cached verdict is trusted:
+    // a non-integral element is a proof by itself).  Grid asks once per kernel call, and a
+    // whole-block compare per call cost protein L300 double hard gradients 2.2-2.8 %.
+    constexpr double kMax = 1e9;
+    const double g[4] = {static_cast<double>(go_a), static_cast<double>(ge_a), static_cast<double>(go_b), static_cast<double>(ge_b)};
+    // (integrality by a round trip through int32, in range: std::floor is a libm call at the
+    //  x86-64 baseline this unit is compiled for)
+    for (double x : g)
+        if (!(x >= 0 && x <= kMax) || static_cast<double>(static_cast<int32_t>(x)) != x || std::signbit(x)) return none;
+    if ((g[0] == 0 && g[1] == 0) || (g[2] == 0 && g[3] == 0)) return none;   // a free gap side: its border is -0.0
+    // The block's first scores before any thread-local is touched (a TLS access in a shared
+    // object is a call): a learned matrix almost always leaves here.
+    for (std::size_t k = 0, e = std::min<std::size_t>(nn, 4); k < e; ++k) {
+        const F x = blk[k];
+        if (!(x >= F(-kMax) && x <= F(kMax)) || static_cast<F>(static_cast<int32_t>(x)) != x) return none;
+    }
+    if (bad_k < nn) {
+        const F x = blk[bad_k];
+        if (!(x >= F(-kMax) && x <= F(kMax)) || static_cast<F>(static_cast<int32_t>(x)) != x) return none;   // (NaN, infinities too)
+    }
     if (f.nalpha == nalpha && f.g[0] == go_a && f.g[1] == ge_a && f.g[2] == go_b && f.g[3] == ge_b &&
         std::memcmp(f.key.data(), blk, nn * sizeof(F)) == 0) return f;
     f.nalpha = nalpha; f.g[0] = go_a; f.g[1] = ge_a; f.g[2] = go_b; f.g[3] = ge_b;
     f.key.assign(blk, blk + nn);
     f.ok = false;
-    constexpr double kMax = 1e9;
-    const double g[4] = {static_cast<double>(go_a), static_cast<double>(ge_a), static_cast<double>(go_b), static_cast<double>(ge_b)};
-    for (double x : g)
-        if (!(x >= 0 && x <= kMax) || x != std::floor(x) || std::signbit(x)) return f;
-    if ((g[0] == 0 && g[1] == 0) || (g[2] == 0 && g[3] == 0)) return f;   // a free gap side: its border is -0.0
     f.b32.resize(nn); f.b16.resize(nn);
     long long spos = 0, sneg = 0;
     for (std::size_t k = 0; k < nn; ++k) {
         const F x = blk[k];
-        if (!(x >= F(-kMax) && x <= F(kMax))) return f;        // (NaN and infinities too)
+        if (!(x >= F(-kMax) && x <= F(kMax))) { bad_k = k; return f; }        // (NaN and infinities too)
         const int32_t v = static_cast<int32_t>(x);
-        if (static_cast<F>(v) != x || (v == 0 && std::signbit(x))) return f;
+        if (static_cast<F>(v) != x || (v == 0 && std::signbit(x))) { bad_k = k; return f; }
         f.b32[k] = v;
         f.b16[k] = static_cast<int16_t>(std::clamp<int32_t>(v, -32767, 32767));   // (read only when step <= int16's cap)
         spos = std::max<long long>(spos, v); sneg = std::max<long long>(sneg, -static_cast<long long>(v));
