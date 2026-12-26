@@ -695,11 +695,15 @@ if (NWGRAD_BUILD_TESTS)
     # against the same type's own fills), and the Grid and traceback-mode cases (the
     # direction-code fills and Grid's kernels behind the route, against the Scores fill and
     # the scalar backend, which the route does not touch).
-    foreach(isa sse2 sse4 avx2 avx512 neon)
-        add_test(NAME cpp_tests_float_route_${isa} COMMAND nwgrad_tests "[score],[grid],[traceback]")
-        set_tests_properties(cpp_tests_float_route_${isa}
-            PROPERTIES ENVIRONMENT "NWGRAD_ISA=${isa};NWGRAD_FLOAT_INT=1")
-    endforeach()
+    # Two entries, not one per level: these cases walk every backend the CPU has
+    # themselves, so NWGRAD_ISA only moves the default one.  (Five entries of all three
+    # tags doubled the C++ test time: CI's clang job 50 -> 96 min, the sanitizer jobs
+    # past 4 h.)
+    add_test(NAME cpp_tests_float_route COMMAND nwgrad_tests "[floatroute],[grid],[traceback]")
+    set_tests_properties(cpp_tests_float_route PROPERTIES ENVIRONMENT "NWGRAD_FLOAT_INT=1")
+    add_test(NAME cpp_tests_float_route_sse2 COMMAND nwgrad_tests "[grid],[traceback]")
+    set_tests_properties(cpp_tests_float_route_sse2
+        PROPERTIES ENVIRONMENT "NWGRAD_ISA=sse2;NWGRAD_FLOAT_INT=1")
 
     # ── tracks, once per instruction set ─────────────────────────────────────────
     #
