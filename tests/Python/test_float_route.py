@@ -103,8 +103,12 @@ def test_scores_are_the_floating_kernels_bit_for_bit(seed):
     # integral parameters of every size, and the cases the route must leave
     # alone (a non-integral score or gap, a negative open, all-zero parameters, -0.0).
     off = _run({"NWGRAD_FLOAT_INT": "0"}, 120, seed)
-    on = _run({"NWGRAD_FLOAT_INT": "1"}, 120, seed)
+    # The route alone: float narrowing (test_float_narrow.py) takes most path fills ahead of
+    # it, so the route's own counters below are asserted with narrowing off ...
+    on = _run({"NWGRAD_FLOAT_INT": "1", "NWGRAD_FLOAT_NARROW": "0"}, 120, seed)
     assert on[0] == off[0]
+    # ... and the results with both on are the same bytes.
+    assert _run({"NWGRAD_FLOAT_INT": "1", "NWGRAD_FLOAT_NARROW": "1"}, 120, seed)[0] == off[0]
     assert off[2] > 100          # zero scores were among them (their sign is compared too)
     assert off[3] == 0           # off: no float problem reaches an integer tier
     assert off[5:] == [0, 0, 0, 0, 0]
