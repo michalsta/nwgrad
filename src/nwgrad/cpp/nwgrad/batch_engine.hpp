@@ -1405,8 +1405,13 @@ private:
     // The inter-pair fills at half the lane width (int32 -> int16, int64 -> int32; see
     // "Inter-pair groups at the narrower type" below): NI is that type, T itself where
     // there is none (unused then).
-    static constexpr bool kNarrowInter = std::is_same_v<T, std::int32_t> || std::is_same_v<T, std::int64_t>;
-    using NI = std::conditional_t<kNarrowInter, nw_int_narrower_t<T>, T>;
+    // Floating T ("Float narrowing", aligner.hpp): a batch whose parameters are all integers
+    // runs the same groups at int16, under the same rule; its preparation is OwnedParams::fp.
+    static constexpr bool kFloatNarrow = std::is_floating_point_v<T>;
+    static constexpr bool kNarrowInter = std::is_same_v<T, std::int32_t> || std::is_same_v<T, std::int64_t> || kFloatNarrow;
+    using NI = std::conditional_t<kFloatNarrow, std::int16_t,
+                                  std::conditional_t<kNarrowInter, nw_int_narrower_t<T>, T>>;
+    struct NoFloatPrep {};
     using NarrowAl = Aligner<GM, AM, AlignBand::Full, NI>;
     struct OwnedParams {
         AlignParams p;
@@ -1414,11 +1419,53 @@ private:
         NwIntBound<T> ib;     // integer T: the bound facts (nw_int_prepare); step_max -1 = not prepared
         // kNarrowInter, untracked, every parameter within NI's cap: the block in NI and the
         // bound facts in NI (nprepared); otherwise empty and not prepared.
-        std::vector<NI> nstack;
-        NwIntBound<NI> nib;
+        // (mutable: floating T fills them in float_prep(), below)
+        mutable std::vector<NI> nstack;
+        mutable NwIntBound<NI> nib;
+        // Floating T: the params as integers (int32 for Aligner::narrow_viterbi_; nstack / nib
+        // at int16 for the groups, when they fit), prepared at most once, on first demand: a
+        // batch that never asks (soft, tracked, a small standalone pair) pays nothing.  Thread
+        // safe by the state word: a second thread arriving meanwhile gets "not ready" and its
+        // pair runs unnarrowed, which is the same result.
+        [[no_unique_address]] mutable std::conditional_t<kFloatNarrow, NwFloatPrep, NoFloatPrep> fp;
         const T* stack_or_null() const noexcept { return stack.empty() ? nullptr : stack.data(); }
         bool nprepared() const noexcept { return nib.prepared(); }
+        // 2 ready, 3 refused, 0 / 1 not (yet) known.  `may_try`: prepare now if untried.
+        int float_prep(bool may_try) const noexcept {
+            if constexpr (kFloatNarrow) {
+                int st = fp.state.load(std::memory_order_acquire);
+                if (st != 0 || !may_try) return st;
+                if (!fp.state.compare_exchange_strong(st, 1, std::memory_order_acq_rel)) return st;
+                bool ok = false;
+                try {
+                    ok = p.num_sets() == 1 && nw_float_int_prepare(p, fp.blk, fp.gaps, fp.nb);
+                    if (ok && nw_int_bound_narrow(fp.nb, nib)) {
+                        nstack.resize(fp.blk.size());
+                        for (size_t k = 0; k < fp.blk.size(); ++k) nstack[k] = static_cast<NI>(fp.blk[k]);
+                    }
+                } catch (...) { ok = false; nib = NwIntBound<NI>{}; }
+                fp.state.store(ok ? 2 : 3, std::memory_order_release);
+                return ok ? 2 : 3;
+            } else {
+                (void)may_try; return 3;
+            }
+        }
     };
+    // Whether this batch is large enough to prepare its params (the preparation reads the
+    // whole matrix: a standalone short pair would pay more than it gains).
+    bool float_prep_pays_(const OwnedParams& o) const noexcept {
+        const size_t nn = static_cast<size_t>(o.p.matrix.size()) * o.p.matrix.size();
+        return size() != 0 && ca_.size() * cb_.size() >= kFloatNarrowCellsPerEntry * nn * size();
+    }
+    // The verdict to hand a pair's aligner (null: none yet; the aligner decides by itself).
+    const NwFloatPrep* float_prep_ptr_(const OwnedParams& o) const noexcept {
+        if constexpr (kFloatNarrow) {
+            if (tracked_ || !nw_float_narrow_on()) return nullptr;
+            return o.float_prep(float_prep_pays_(o)) >= 2 ? &o.fp : nullptr;
+        } else {
+            (void)o; return nullptr;
+        }
+    }
     std::shared_ptr<const OwnedParams> own_params_(const AlignParams& p) const {
         auto o = std::make_shared<OwnedParams>(OwnedParams{p, {}, {}, {}, {}, {}});
         if constexpr (nw_is_int<T>) {
@@ -2220,7 +2267,10 @@ private:
         else if constexpr (nw_is_int<T>)   // the prepared stack, gaps and step_max (no tracks)
             al.set_problem(codes_a(i), codes_b(i), o.p, band, std::move(guide), {}, {},
                            o.stack_or_null(), o.gaps.data(), &o.ib);
-        else          al.set_problem(codes_a(i), codes_b(i), o.p, band, std::move(guide));
+        else {
+            al.set_problem(codes_a(i), codes_b(i), o.p, band, std::move(guide));
+            if constexpr (kFloatNarrow) al.set_float_int(float_prep_ptr_(o));
+        }
     }
     // The hard gradient and guide of the DP `al` just ran, into pair i, in one walk —
     // the untracked sequence spelled out at each site (the code it always was).
@@ -2802,6 +2852,8 @@ private:
         int threads = -1;                               // ... and n_threads (rows plans; else 0)
         int unit = -1;                                  // ... and unit_plan_min_ (the unit-cost tier's pairs)
         NwIntBound<T> ib;                               // ... and bound facts (integer T)
+        // ... and, a floating T's narrow plan, the int16 facts it was cut under
+        [[no_unique_address]] std::conditional_t<kFloatNarrow, NwIntBound<std::int16_t>, NoFloatPrep> fnib;
         int band_key = 0;                               // ... and the band rule's inputs (rows plans)
         int backend = -1;                               // every group's vector backend
         std::vector<size_t> elig, other;
@@ -2817,6 +2869,15 @@ private:
     // nplan_rows_: the same with the narrow groups split off (narrow_inter_on_()); the
     // band groups keep plan_ (a banded fill is not narrowed).
     InterPlan plan_, plan_rows_, nplan_, nplan_rows_;
+    // (floating T) the int16 facts of two narrow plans agree
+    template <class P1, class P2>
+    static bool same_fnib_(const P1& x, const P2& y) noexcept {
+        if constexpr (kFloatNarrow)
+            return x.step_max == y.step_max && x.smax_pos == y.smax_pos && x.smax_neg == y.smax_neg &&
+                   x.gain == y.gain && x.goneg == y.goneg && x.goa_pos == y.goa_pos && x.gob_pos == y.gob_pos &&
+                   x.gea_pos == y.gea_pos && x.geb_pos == y.geb_pos;
+        else { (void)x; (void)y; return true; }
+    }
     static bool same_bound_(const NwIntBound<T>& x, const NwIntBound<T>& y) noexcept {
         return x.step_max == y.step_max && x.smax_pos == y.smax_pos && x.smax_neg == y.smax_neg &&
                x.gain == y.gain && x.goneg == y.goneg && x.goa_pos == y.goa_pos &&
@@ -2841,10 +2902,14 @@ private:
     bool narrow_inter_on_() const noexcept {
         if constexpr (!kNarrowInter) return false;
         else {
-            if (tracked_ || grad_mode_ == GradMode::Soft || !params_ || !params_->nprepared()) return false;
+            if (tracked_ || grad_mode_ == GradMode::Soft || !params_) return false;
             const int m = int_narrow_mode().load(std::memory_order_relaxed);
             const bool on = m >= 0 ? m != 0 : FullAl::int_narrow_env();
-            return on && (int_narrow_paths() & kIntNarrowInter);
+            if (!on || !(int_narrow_paths() & kIntNarrowInter)) return false;
+            // (floating T: on the caller's thread, before the plan and the workers)
+            if constexpr (kFloatNarrow)
+                if (!nw_float_narrow_on() || params_->float_prep(float_prep_pays_(*params_)) != 2) return false;
+            return params_->nprepared();
         }
     }
     int narrow_inter_backend_() const {
@@ -2944,12 +3009,14 @@ private:
         const int unit = unit_plan_min_(rows);
         if (dst.default_backend == def_backend && dst.hb_cutoff == s_.hb_cutoff && dst.unit == unit &&
             dst.gate_epoch == epoch && dst.threads == threads && dst.band_key == band_key &&
-            (!nw_is_int<T> || same_bound_(dst.ib, ib))) return dst;
+            (!nw_is_int<T> || same_bound_(dst.ib, ib)) &&
+            (!kFloatNarrow || !narrow || same_fnib_(dst.fnib, params_->nib))) return dst;
         const size_t N = size();
         InterPlan P;
         P.default_backend = def_backend; P.hb_cutoff = s_.hb_cutoff; P.gate_epoch = epoch; P.threads = threads; P.ib = ib;
         P.band_key = band_key;
         P.unit = unit;
+        if constexpr (kFloatNarrow) if (narrow) P.fnib = params_->nib;
         const auto unit_pair = [&](size_t i) {
             return unit > 0 && std::min(len_a(i), len_b(i)) >= static_cast<size_t>(unit);
         };
@@ -3423,6 +3490,9 @@ private:
             }
             job.best = L.best.data(); job.best_i = L.bi.data(); job.best_j = L.bj.data();
             K.template of<NI>().inter_fill(job);
+            if constexpr (kFloatNarrow)
+                if (FloatNarrowStats& st = float_narrow_stats(); st.on.load(std::memory_order_relaxed))
+                    st.lanes.fetch_add(static_cast<long long>(e - s), std::memory_order_relaxed);
             const size_t gstride = L.ragged ? static_cast<size_t>(L.n) + 1 : 0;
             NarrowAl& al = w.nw.nfull;
             for (size_t l = 0; l < e - s; ++l) {
@@ -3477,6 +3547,9 @@ private:
             }
             job.best = L.best.data();
             KN.inter_score(job);
+            if constexpr (kFloatNarrow)
+                if (FloatNarrowStats& st = float_narrow_stats(); st.on.load(std::memory_order_relaxed))
+                    st.lanes.fetch_add(static_cast<long long>(real), std::memory_order_relaxed);
             for (size_t l = 0; l < real; ++l) {
                 const size_t i = ids[l];
                 flags_[i] &= static_cast<uint8_t>(~kStored);
@@ -3700,8 +3773,12 @@ private:
     }
     // The call's int8 parameters, or false (the tier does not apply).
     bool inter8_call_(const InterPlan& PL, Inter8Call& c) const {
-        if constexpr (!nw_is_int<T>) { (void)PL; (void)c; return false; }
+        if constexpr (!nw_is_int<T> && !kFloatNarrow) { (void)PL; (void)c; return false; }
         else {
+            // (floating T: only for the params float narrowing has taken -- prepared by
+            // narrow_inter_on_ before the plan this call is given)
+            if constexpr (kFloatNarrow)
+                if (PL.nbackend < 0 || !params_ || params_->float_prep(false) != 2) return false;
             const int mode = inter8_mode_();
             if (mode == 0 || (mode == 1 && !kInter8Default)) return false;
             if (PL.backend < 0 || tracked_ || grad_mode_ != GradMode::None || alpha_->size() > 8) return false;
@@ -3748,7 +3825,7 @@ private:
         Inter8Plan& P = plan8_;
         if (P.base == &PL && P.base_backend == PL.default_backend && P.base_hb == PL.hb_cutoff &&
             P.base_epoch == PL.gate_epoch && P.base_threads == PL.threads && P.lmin == c.lmin &&
-            (!nw_is_int<T> || same_bound_(P.rest.ib, PL.ib))) return &P;
+            (!nw_is_int<T> || same_bound_(P.rest.ib, PL.ib)) && same_fnib_(P.rest.fnib, PL.fnib)) return &P;
         P = Inter8Plan{};
         P.base = &PL; P.base_backend = PL.default_backend; P.base_hb = PL.hb_cutoff;
         P.base_epoch = PL.gate_epoch; P.base_threads = PL.threads; P.lmin = c.lmin;
@@ -3767,6 +3844,7 @@ private:
         InterPlan& R = P.rest;
         R.default_backend = PL.default_backend; R.hb_cutoff = PL.hb_cutoff; R.gate_epoch = PL.gate_epoch; R.threads = PL.threads;
         R.ib = PL.ib; R.backend = PL.backend; R.nbackend = PL.nbackend;
+        if constexpr (kFloatNarrow) R.fnib = PL.fnib;
         auto take = [&](const std::vector<size_t>& elig, const std::vector<std::pair<size_t, size_t>>& groups,
                         std::vector<size_t>& relig, std::vector<std::pair<size_t, size_t>>& rgroups, std::vector<Key>& to) {
             for (const auto& [gs, ge] : groups) {

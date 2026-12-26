@@ -1857,6 +1857,15 @@ NB_MODULE(nwgrad_ext, m) {
               return r;
           }, nb::arg("reset") = false, nb::arg("count").none() = nb::none());
     // The float route's counters (tests): (score, ptr, grid, gridbase, band).
+    // Float narrowing (aligner.hpp): own fills adopted from an integer aligner, and lanes of
+    // int16 groups run for a floating batch (counted while `count` is on).
+    m.def("_float_narrow_stats", [](bool reset, nb::handle count) {
+              FloatNarrowStats& st = float_narrow_stats();
+              if (!count.is_none()) st.on.store(nb::cast<bool>(count), std::memory_order_relaxed);
+              const auto r = std::make_pair(st.runs.load(std::memory_order_relaxed), st.lanes.load(std::memory_order_relaxed));
+              if (reset) { st.runs.store(0, std::memory_order_relaxed); st.lanes.store(0, std::memory_order_relaxed); }
+              return r;
+          }, nb::arg("reset") = false, nb::arg("count").none() = nb::none());
     m.def("_float_route_stats", [](bool reset, nb::handle count) {
               FloatRouteStats& st = float_route_stats();
               const std::vector<long long> r{st.score.load(), st.ptr.load(), st.grid.load(), st.gridbase.load(), st.band.load()};
