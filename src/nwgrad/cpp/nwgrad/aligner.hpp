@@ -2650,6 +2650,8 @@ private:
                 const int be = (backend_ == kBackendAuto) ? global_default_backend() : backend_;
                 if (be != kBackendScalar && m_ >= int16_grid_min_rows(be) && grid_ok_(level_kernels(be)))
                     return TracebackMode::Grid;
+                // AVX-512 int16 Global under that floor: Pointers, not pmax (int16_ptr_below_grid).
+                if (be != kBackendScalar && int16_ptr_below_grid(be)) return TracebackMode::Pointers;
             }
         return tb_;
     }
@@ -3867,10 +3869,26 @@ private:
     // 0.55 / 0.50, L600 0.52-0.71 (2026-11-13; L400 / L500 neutral, 0.99-1.01) -- from 600
     // rows.  PR #45's striped base case
     // moves the Global crossover to ~L1500 (0.55 / 0.54 there).
+    // Re-measured 2026-12-26 (solace under Gentoo, portage frozen, main with the striped Grid
+    // base case; Global affine paths, own fills, Mcell/s, 1 thread; DNA L700 / L990 / L1500 /
+    // L2000 / L2400): pmax (the old `auto`) 3609 / 3967 / 3660 / 3880 / 3635; Grid 2925 / 3178
+    // / 6798 / 8046 / 7546; Pointers 5780 / 5980 / 5897 / 5275 / 3786.  Protein the same shape
+    // (L700 2969 / 2799 / 5732, L1500 3097 / 6038 / 5854, L2000 3376 / 7222 / 5075); 8 threads
+    // the same ratios.  pmax is the slowest of the three at every length, so: Grid from
+    // kInt16GridMinRows512 rows and Pointers under it (kInt16PtrBelowGrid512; an int16 problem
+    // is short by its bound, so the code table is small: 1300 x 1300 is 1.7 MB).
     static constexpr int kInt16GridMinRows512 =
         !std::is_same_v<T, int16_t> ? 0
-        : AM == AlignMode::Global   ? 2500
+        : AM == AlignMode::Global   ? 1300
         : AM == AlignMode::Glocal   ? 600 : 0;
+    static constexpr bool kInt16PtrBelowGrid512 = std::is_same_v<T, int16_t> && AM == AlignMode::Global;
+    static bool int16_ptr_below_grid(int backend) noexcept {
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+        return kInt16PtrBelowGrid512 && backend == static_cast<int>(SimdLevel::Avx512);
+#else
+        (void)backend; return false;
+#endif
+    }
     // AVX2 Global re-measured 2026-12-26, with the striped base block (PR #45) on main:
     // nighthaven, `auto` (pmax) against explicit Grid, own fills, paths, Mcell/s, 1 thread:
     // DNA 2 / -4, 4 + 2k at 10 % substitutions L550 3327 / 3857, L700 3245 / 4822, L850 3366 /
