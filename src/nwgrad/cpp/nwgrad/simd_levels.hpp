@@ -988,6 +988,11 @@ inline int score_int16_lanes(int level) noexcept {
 }
 // Its counters (tests), as Score8Stats.
 inline Score8Stats& score16_stats() noexcept { static Score8Stats s; return s; }
+// The float route's counters (tests' liveness checks; simd_levels.cpp): floating problems
+// with integral parameters that ran integer kernels -- score-only, a direction-code fill,
+// Grid's forward pass, Grid's base block, the adaptive band's lanes.
+struct FloatRouteStats { std::atomic<bool> on{false}; std::atomic<long long> score{0}, ptr{0}, grid{0}, gridbase{0}, band{0}; };
+inline FloatRouteStats& float_route_stats() noexcept { static FloatRouteStats s; return s; }
 // Its predictor (score16_try), per thread and problem type (score8_key).  The proof can
 // only fail on what the data decide -- Local: the score reaches 32767; Global / Glocal:
 // the score falls to G - 32768 or below -- and the wide kernel's score says exactly

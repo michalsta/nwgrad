@@ -26,7 +26,7 @@ from nwgrad import nwgrad_ext as E
 N = int(sys.argv[1]); rng = np.random.default_rng(int(sys.argv[2]))
 FN = {("linear", "global"): "nw_score", ("linear", "local"): "sw_score", ("linear", "glocal"): "glocal_score",
       ("affine", "global"): "nw_score_affine", ("affine", "local"): "sw_score_affine", ("affine", "glocal"): "glocal_score_affine"}
-out = []; E._score16_stats(True, True); E._band_stats(True, True); zeros = 0
+out = []; E._score16_stats(True, True); E._band_stats(True, True); E._float_route_stats(True, True); zeros = 0
 for it in range(N):
     na = int(rng.choice([4, 4, 20, 7, 2])); alpha = "ACGTDEFHIKLMNPQRSVWY"[:na]
     scale = int(rng.choice([1, 1, 1, 2, 5, 20, 100, 400, 3000, 100000]))
@@ -86,7 +86,7 @@ for it in range(N):
                                     np.array(mats).tobytes(), np.array(gaps).tobytes()]
                         except Exception as e:
                             out.append(type(e).__name__.encode())
-print(zlib.crc32(b"".join(out)), len(out), zeros, E._score16_stats()[0], E._band_stats()[1])
+print(zlib.crc32(b"".join(out)), len(out), zeros, E._score16_stats()[0], E._band_stats()[1], *E._float_route_stats())
 """
 
 
@@ -107,9 +107,14 @@ def test_scores_are_the_floating_kernels_bit_for_bit(seed):
     assert on[0] == off[0]
     assert off[2] > 100          # zero scores were among them (their sign is compared too)
     assert off[3] == 0           # off: no float problem reaches an integer tier
+    assert off[5:] == [0, 0, 0, 0, 0]
+    if SIMD:
+        # on: every kind of route ran -- score-only, direction-code fills, Grid's forward
+        # pass and base block ...
+        assert min(on[5:9]) > 0, on
     if SIMD and X86:
-        assert on[3] > 0         # on: the route is live (the int16 proving tier's counter ticked)
-        assert on[4] > 0         # and the adaptive band proved some of the Global problems
+        assert on[3] > 0         # ... the int16 proving tier (its own counter),
+        assert on[4] > 0 and on[9] > 0   # and the adaptive band's integer lanes
 
 
 _LIVE = r"""

@@ -14,6 +14,7 @@
 #include "simd_levels.hpp"
 #include "dp_buffer.hpp"   // the float route's integer score buffers (float_int_score)
 #include "int16_sat_bound.hpp"
+#include "parallel.hpp"   // nw_concurrent_workers
 
 // A floating type's score kernel is registered behind the float route (below, at
 // float_int_score); every other type's as it is.
@@ -500,6 +501,7 @@ bool float_int_score(ScoreJob<F>& job, int level) {
     }
     if (score == 0) return false;
     job.score = static_cast<F>(score);
+    if (FloatRouteStats& fs = float_route_stats(); fs.on.load(std::memory_order_relaxed)) fs.score.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 template <class F, int LV>
@@ -665,6 +667,11 @@ void fi_run_ptr(ViterbiJob<F>& J, const FloatIntFacts<F>& f, bool sat, typename 
     I.guide_j = nullptr; I.guide_len = 0;
     I.buf = &s.buf;
     I.dense = J.dense; I.sg = J.sg;
+    // The integer kernel writes into the CALLER's code table (swapped in for the run): the
+    // caller's buffer is pooled across calls, this thread's scratch is not (a batch call's
+    // workers are fresh threads), and a table allocated and first-touched per call is the
+    // cost AGENTS.md records under "pooled worker buffers".
+    std::swap(J.buf->DM, s.buf.DM);
     fn(I);
     std::swap(J.buf->DM, s.buf.DM);
     J.score = static_cast<F>(I.score);
@@ -687,6 +694,7 @@ bool float_int_ptr(ViterbiJob<F>& J, int level, bool linear) {
     if (rg == 0 || (rg == 3 && !fn32)) return false;
     if (rg == 3) fi_run_ptr<int32_t, F>(J, f, false, fn32);
     else         fi_run_ptr<int16_t, F>(J, f, rg == 2, fn16);
+    if (FloatRouteStats& fs = float_route_stats(); fs.on.load(std::memory_order_relaxed)) fs.ptr.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 template <class F, int LV, bool Lin>
@@ -718,6 +726,7 @@ void fi_run_grid(GridFwdJob<F>& J, const FloatIntFacts<F>& f, bool sat, long lon
     I.local = J.local; I.find_best = J.find_best; I.linear = J.linear;
     fn(I);
     J.W = I.W; J.q = I.q;
+    if (FloatRouteStats& fs = float_route_stats(); fs.on.load(std::memory_order_relaxed)) fs.grid.fetch_add(1, std::memory_order_relaxed);
     fi_line_out<N, F>(*J.rows, s.rows, lo);
     fi_line_out<N, F>(*J.cols, s.cols, lo);
     if (J.last) fi_line_out<N, F>(*J.last, s.last, lo);
@@ -725,7 +734,7 @@ void fi_run_grid(GridFwdJob<F>& J, const FloatIntFacts<F>& f, bool sat, long lon
 }
 // (Grid's jobs carry no problem size: the rectangle's far corner bounds every cell in it.)
 template <class F, class JobT>
-int float_int_grid_regime(const JobT& J, int level, bool have16, bool have32, const FloatIntFacts<F>*& fp, long long& lo) {
+int float_int_grid_regime(const JobT& J, int level, bool have16, bool have32, bool linear, const FloatIntFacts<F>*& fp, long long& lo) {
     if (J.r1 < 1 || J.c1 < 1) return 0;
     const FloatIntFacts<F>& f = float_int_facts(J.blk, J.nalpha, J.go_a, J.ge_a, J.go_b, J.ge_b);
     if (!f.ok) return 0;
@@ -735,7 +744,17 @@ int float_int_grid_regime(const JobT& J, int level, bool have16, bool have32, co
     if (level == static_cast<int>(SimdLevel::Avx512)) allow16 = false;
 #endif
     const int rg = float_int_regime(f, J.r1, J.c1, allow16, lo);
-    return (rg == 3 && !have32) ? 0 : rg;
+    // float32 gains nothing from int32 lanes in Grid (the same width, and the lines'
+    // conversions on top): nighthaven AVX2, protein L3000 (past int16's regimes), hard
+    // gradient, routed / not: affine 0.89-0.98, linear Local 0.90.  Double does (1.36-1.92).
+    if (rg == 3 && (!have32 || sizeof(F) == 4)) return 0;
+    // Double, affine, int32 lanes: the gain does not survive many workers (nighthaven, 6
+    // cores, protein L3000 / L5000 hard gradient, routed / not at 1, 2, 3, 4, 6 workers:
+    // 1.45 / 1.46, 1.40 / 1.29, 1.20 / 1.20, 1.06 / 1.14, 0.91 / 1.00 -- the lines exist
+    // twice, in int32 and in double, and the conversions stream them).  Linear keeps it
+    // (one state: 1.74-1.97 at 6 workers).
+    if (rg == 3 && !linear && nw_concurrent_workers > 2) return 0;
+    return rg;
 }
 template <class F, int LV>
 void float_grid_route(GridFwdJob<F>& J) {
@@ -744,7 +763,7 @@ void float_grid_route(GridFwdJob<F>& J) {
         const auto fn16 = K.template of<int16_t>().grid_fwd;
         const auto fn32 = K.template of<int32_t>().grid_fwd;
         const FloatIntFacts<F>* f = nullptr; long long lo = 0;
-        const int rg = float_int_grid_regime<F>(J, LV, fn16 != nullptr, fn32 != nullptr, f, lo);
+        const int rg = float_int_grid_regime<F>(J, LV, fn16 != nullptr, fn32 != nullptr, J.linear != 0, f, lo);
         if (rg == 3) { fi_run_grid<int32_t, F>(J, *f, false, lo, fn32); return; }
         if (rg != 0) { fi_run_grid<int16_t, F>(J, *f, rg == 2, lo, fn16); return; }
     }
@@ -770,10 +789,12 @@ void fi_run_gridbase(GridBaseJob<F>& J, const FloatIntFacts<F>& f, bool sat, lon
     I.buf = &s.buf;
     I.local = J.local; I.min_seg = J.min_seg;
     I.last = J.last ? &s.last : nullptr;
+    std::swap(J.buf->gD, s.buf.gD);   // (the caller's code block, as the code table above)
     fn(I);
+    std::swap(J.buf->gD, s.buf.gD);
     J.done = I.done; J.W = I.W; J.seg = I.seg;
     if (!I.done) return;            // too narrow for the striped block: the aligner's scalar one runs
-    std::swap(J.buf->gD, s.buf.gD);
+    if (FloatRouteStats& fs = float_route_stats(); fs.on.load(std::memory_order_relaxed)) fs.gridbase.fetch_add(1, std::memory_order_relaxed);
     if (J.last) fi_line_out<N, F>(*J.last, s.last, lo);
 }
 template <class F, int LV>
@@ -783,7 +804,7 @@ void float_gridbase_route(GridBaseJob<F>& J) {
         const auto fn16 = K.template of<int16_t>().grid_base;
         const auto fn32 = K.template of<int32_t>().grid_base;
         const FloatIntFacts<F>* f = nullptr; long long lo = 0;
-        const int rg = float_int_grid_regime<F>(J, LV, fn16 != nullptr, fn32 != nullptr, f, lo);
+        const int rg = float_int_grid_regime<F>(J, LV, fn16 != nullptr, fn32 != nullptr, false, f, lo);
         if (rg == 3) { fi_run_gridbase<int32_t, F>(J, *f, false, lo, fn32); return; }
         if (rg != 0) { fi_run_gridbase<int16_t, F>(J, *f, rg == 2, lo, fn16); return; }
     }
@@ -1287,6 +1308,8 @@ int band_run(BandReq& q, double& score) {
         sat16 = fint32 = false;
         sfin = fill(w_final, want_path);
         if (sfin == -1e300) return decline();
+    } else if (fint) {
+        if (FloatRouteStats& fs = float_route_stats(); fs.on.load(std::memory_order_relaxed)) fs.band.fetch_add(1, std::memory_order_relaxed);
     }
     if (counting) {
         st.proved.fetch_add(1, std::memory_order_relaxed);
