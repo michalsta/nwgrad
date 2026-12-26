@@ -270,7 +270,7 @@ def test_the_predictor_holds_off_after_a_failed_proof():
     # pair's score ~300000 below any bound.  Its own back-off: after a failure the type's
     # next 1, then 3, then 7 problems skip the tier.
     m3 = np.where(np.eye(4, dtype=bool), 10.0, -400.0)
-    p3 = nwgrad.AlignParams(nwgrad.SubstMatrix(m3, alphabet=DNA), 800.0, 400.0, 800.0, 400.0)
+    p3 = nwgrad.AlignParams(nwgrad.SubstMatrix(m3, alphabet=DNA), 800.0, 200.0, 800.0, 200.0)   # (segments x extend must fit int16 at 8 lanes)
     with _tuning.override(score_int16=0):
         want_h = nwgrad.nw_score_affine_int32(a, u, p3)
     seen = []

@@ -12,10 +12,15 @@
 // few dozen rows so that the row's largest value sits just under the top of the range.
 // What must fit int16 is then the SPREAD of values within a row, not their size.
 //
-// Blocks.  Rows are cut into blocks of at most kRbRows rows whose residues can gain at
-// most kRbGain together (g = the sum of rmax(a_i) over the block, rmax(c) the largest
-// non-negative score in letter c's row of the matrix; only a diagonal move gains, and the
-// one into row i gains at most rmax(a_i)).  Before a block's first row the previous row's
+// Blocks.  Rows are cut into blocks of at most job.rebase rows (64) whose residues can
+// gain at most kRbGain together (g = the sum of rmax(a_i) over the block, rmax(c) the
+// largest non-negative score in letter c's row of the matrix; only a diagonal move gains,
+// and the one into row i gains at most rmax(a_i)), and over which the row maximum can
+// fall by at most kRbDrop (a row's largest value is at most min(go_b + ge_b, the largest
+// mismatch) under the previous row's: its cell has a vertical and, short of the last
+// column, a diagonal successor) -- so that the base follows a falling score as well as a
+// rising one (harsh penalties under small matches: without it a block of 64 rows could
+// sink below the range it was placed in).  Before a block's first row the previous row's
 // largest stored H (padding and the column-0 border included) is moved to kRbTop - g, by a
 // saturating subtraction of one constant from the H and X rows.  Hence
 //   (top)  no value of the block exceeds kRbTop: NO add ever saturates at the top.
@@ -48,6 +53,7 @@
 
 inline constexpr int kRbTop = 32765;       // the largest stored value a block may reach
 inline constexpr int kRbGain = 4096;       // a block's gain budget (rows are added while they fit)
+inline constexpr int kRbDrop = 8192;       // ... and how far its row maximum may fall
 inline constexpr int kRbRowGain = 8191;    // the largest rmax a problem may have (score16_rebase_max_row_gain)
 
 template <bool Local, bool Glocal, bool Sym>
@@ -73,11 +79,12 @@ static void score16_rebase(Score16Job& job) {
 
     bool used[256] = {};
     int rmax[256] = {};
+    int worst = 0;            // the largest mismatch penalty of a used row
     for (int i = 0; i < m; ++i) used[a[i]] = true;
     for (int c = 0; c < nalpha; ++c) {
         if (!used[c]) continue;
         const int16_t* row = job.blk + static_cast<std::size_t>(c) * nalpha;
-        for (int d = 0; d < nalpha; ++d) rmax[c] = std::max(rmax[c], int(row[d]));
+        for (int d = 0; d < nalpha; ++d) { rmax[c] = std::max(rmax[c], int(row[d])); worst = std::max(worst, -int(row[d])); }
         if (rmax[c] > kRbRowGain) { job.overflow = 1; job.score = 0; return; }
         int16_t* p = prof + static_cast<std::size_t>(c) * sw;
         for (int s = 0; s < seg; ++s)
@@ -90,9 +97,12 @@ static void score16_rebase(Score16Job& job) {
     auto sat16 = [](int v) { return static_cast<int16_t>(std::max(v, -32768)); };
 
     // The block starting at row i0: its end (exclusive) and its gain.
+    const int drop = std::min(goe_b, worst);            // a row's maximum falls by at most this
+    const int drop_rows = drop > 0 ? std::max(1, kRbDrop / drop) : max_rows;
+    const int cap_rows = std::min(max_rows, drop_rows);
     auto block = [&](int i0, int& i1) {
         int g = 0, r = i0;
-        while (r <= m && r - i0 < max_rows && (r == i0 || g + rmax[a[r - 1]] <= kRbGain)) g += rmax[a[r - 1]], ++r;
+        while (r <= m && r - i0 < cap_rows && (r == i0 || g + rmax[a[r - 1]] <= kRbGain)) g += rmax[a[r - 1]], ++r;
         i1 = r;
         return g;
     };
