@@ -112,9 +112,12 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   float32 1.8-4.6x, double 2.5-7.5x (protein and DNA, L300-L10000, Local /
   Glocal / protein Global). Long related Global pairs, which the adaptive band takes,
   run its integer lanes: there paths and hard gradients gain too (DNA L10000 affine path
-  float32 8690 -> 16056, double 4236 -> 16066 Mcell/s; score double 5164 -> 34453). Not
-  yet: paths and gradients outside the band, batches' shared groups of short pairs.
-  `NWGRAD_FLOAT_INT=0` turns it off.
+  float32 8690 -> 16056, double 4236 -> 16066 Mcell/s; score double 5164 -> 34453).
+  Paths and hard gradients elsewhere run the integer direction-code fills and Grid
+  kernels, with the same alignments, ties included: own fills under `auto`, AVX2, 1
+  thread, float32 1.0-2.3x, double 1.3-3.0x (protein L1000 affine Global 2029 -> 4015 /
+  1438 -> 3959 Mcell/s). Not yet: the linear H-table fill, batches' shared groups of
+  short pairs. `NWGRAD_FLOAT_INT=0` turns it off.
 - **Adaptive band for Global alignment**: a Global problem with non-negative gap
   parameters and at least 300 residues a side is first filled on a diagonal band whose
   width is then proved sufficient; scores, paths and gradients are those of the full

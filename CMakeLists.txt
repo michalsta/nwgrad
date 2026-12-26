@@ -691,10 +691,12 @@ if (NWGRAD_BUILD_TESTS)
     #
     # The suite runs with the float route off (tests/cpp/main.cpp), so that fixtures with
     # integral parameters keep testing the floating score kernels.  These run the
-    # score-only cases with it ON: float32 / double scores through the integer kernels,
-    # against the same type's own fills.
+    # score-only cases with it ON (float32 / double scores through the integer kernels,
+    # against the same type's own fills), and the Grid and traceback-mode cases (the
+    # direction-code fills and Grid's kernels behind the route, against the Scores fill and
+    # the scalar backend, which the route does not touch).
     foreach(isa sse2 sse4 avx2 avx512 neon)
-        add_test(NAME cpp_tests_float_route_${isa} COMMAND nwgrad_tests "[score]")
+        add_test(NAME cpp_tests_float_route_${isa} COMMAND nwgrad_tests "[score],[grid],[traceback]")
         set_tests_properties(cpp_tests_float_route_${isa}
             PROPERTIES ENVIRONMENT "NWGRAD_ISA=${isa};NWGRAD_FLOAT_INT=1")
     endforeach()

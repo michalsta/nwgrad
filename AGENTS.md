@@ -4445,12 +4445,124 @@ on, best of 3 runs x 15): miRNA 22 x 50 1.002-1.010, DNA 100 x 100 1.000-1.002, 
 30 x 30 and 100 x 100 0.998-1.005. (Both arms go through the table's wrapper, so this is
 the cost of the tests, not of the indirect call.)
 
-**Open.** (1) The integer classes' band budget for short affine paths (above). (2) Paths
-and gradients outside the band (Local, Glocal, protein, unrelated pairs): the same
-argument holds for the fills (the integer types' contract is bit-identity with double,
-ties included), but it needs the engine. (3) A batch's shared groups of short pairs.
-(4) The int8 tier is not in the cascade. (5) AVX-512, SSE4 and NEON are untimed; on
-AArch64 the proving tier is off by default, so the cascade there is A and C.
+**Paths and hard gradients outside the band: the direction-code fills and Grid.** Three
+more kinds of slot sit behind wrappers (`simd_levels.cpp`, "THE FLOAT ROUTE FOR PATHS"),
+again with no engine or level unit changed:
+- `viterbi_ptr` / `linear_ptr`, the direction-code fills. The integer kernel writes its
+  codes straight into the caller's (pooled) table, swapped in for the run, with the layout
+  the integer kernel chose (lanes, segments, dense or one byte): what
+  `Aligner::narrow_viterbi_` does for int32. Not into a per-thread scratch table: a batch
+  call's workers are fresh threads, and a table first-touched per call is the cost
+  recorded under "pooled worker buffers".
+- `grid_fwd`, Grid's forward pass. The caller's top row and left column (floating) are
+  converted to integers, the saved rows and columns converted back.
+- `grid_base`, Grid's striped base block: borders in, packed codes swapped out, the last
+  row back.
+- **The unreachable value is mapped both ways**: a floating -inf becomes the regime's
+  integer sentinel, and an integer below every reachable value becomes -inf. The bounds
+  separate the two sets: under the quarter rule a reachable value is within the cap of
+  zero and a sentinel-derived one within the cap of the sentinel (threshold -cap); in
+  int16's saturating regime a reachable value is at least Lo, the all-gap alignment's,
+  and a sentinel-derived one below it (the bound's last term; threshold Lo). So the lines
+  the floating aligner holds are the lines its own kernel would have written, and
+  whatever reads them next (a wrapper again, the aligner's scalar block, an end search)
+  sees the same values. Grid's jobs carry no problem size: a rectangle's cells are cells
+  of the prefix problem r1 x c1, whose bounds are used.
+- **Kept out for the sign of a zero** (an integer has one): a -0.0 among the parameters,
+  and a side whose gaps cost nothing (go == 0 and ge == 0: its border -(go + k ge) is -0.0
+  and survives subtracting +0). With every extend positive a -0 cannot survive one DP step.
+- **Which integer type**: int16 where its quarter rule or saturating regime holds; else
+  int32. Not int16 for a dense-code request (int16 never writes them) nor for Grid at
+  AVX-512 (32 lanes lose there, "Narrowing"; untimed for this route). Grid in int32 lanes
+  is not taken for float32 (the same width plus the conversions: protein L3000 0.89-0.98)
+  and, for affine double, only with one or two workers (nighthaven, protein L3000 / L5000,
+  routed / not at 1, 2, 3, 4, 6 workers: 1.45 / 1.46, 1.40 / 1.29, 1.20 / 1.20, 1.06 /
+  1.14, 0.91 / 1.00: the lines exist twice and the conversions stream them).
+- **Not routed**: the linear H-table fill (`auto` keeps H up to 2 MiB: its table is
+  T-typed and read by the walk), the Scores fills, Hirschberg, the inter-pair (shared)
+  fills, tracked problems, bands.
+
+Hard gradients under `auto`, own fills (`ptr_pot2.py`: BLOSUM62 11 + k / linear 4, DNA
+2 / -4, 4 + 2k / linear 2; 30 % substitutions, 2 % + 2 % indels; best of 6; Mcell/s),
+nighthaven AVX2, 1 thread, route off -> on:
+
+| fixture | mode | float32 off -> on | double off -> on | int32 class |
+|---|---|---|---|---|
+| protein L100 affine | global | 889 -> 2008 (2.26x) | 719 -> 2041 (2.84x) | 2800 |
+| protein L100 affine | local | 830 -> 1771 (2.13x) | 623 -> 1779 (2.86x) | 2087 |
+| protein L100 affine | glocal | 961 -> 2145 (2.23x) | 745 -> 2146 (2.88x) | 2780 |
+| protein L100 linear | global | 1594 -> 1580 (0.99x) | 1289 -> 1287 (1.00x) | 3141 |
+| protein L100 linear | local | 1261 -> 1255 (1.00x) | 949 -> 946 (1.00x) | 2295 |
+| protein L100 linear | glocal | 1725 -> 1737 (1.01x) | 1342 -> 1327 (0.99x) | 3103 |
+| protein L300 affine | global | 1208 -> 1781 (1.47x) | 1137 -> 1783 (1.57x) | 5462 |
+| protein L300 affine | local | 1149 -> 1602 (1.39x) | 1041 -> 1605 (1.54x) | 3940 |
+| protein L300 affine | glocal | 1288 -> 1776 (1.38x) | 1169 -> 1767 (1.51x) | 5370 |
+| protein L300 linear | global | 2980 -> 2980 (1.00x) | 2128 -> 3695 (1.74x) | 5739 |
+| protein L300 linear | local | 2400 -> 2905 (1.21x) | 1900 -> 2922 (1.54x) | 4226 |
+| protein L300 linear | glocal | 3107 -> 3106 (1.00x) | 2169 -> 3616 (1.67x) | 5720 |
+| protein L600 affine | global | 1680 -> 2797 (1.66x) | 1518 -> 2738 (1.80x) | 3871 |
+| protein L600 affine | local | 1613 -> 2491 (1.54x) | 1354 -> 2450 (1.81x) | 3311 |
+| protein L600 affine | glocal | 1839 -> 2777 (1.51x) | 1602 -> 2720 (1.70x) | 3832 |
+| protein L600 linear | global | 3934 -> 5360 (1.36x) | 2738 -> 5368 (1.96x) | 5619 |
+| protein L600 linear | local | 3279 -> 4155 (1.27x) | 2387 -> 4151 (1.74x) | 4355 |
+| protein L600 linear | glocal | 3983 -> 5305 (1.33x) | 2766 -> 5318 (1.92x) | 5591 |
+| protein L1000 affine | global | 2029 -> 4015 (1.98x) | 1438 -> 3959 (2.75x) | 5254 |
+| protein L1000 affine | local | 1963 -> 3501 (1.78x) | 1444 -> 3462 (2.40x) | 4405 |
+| protein L1000 affine | glocal | 2234 -> 3980 (1.78x) | 1522 -> 3934 (2.58x) | 5224 |
+| protein L1000 linear | global | 4669 -> 6621 (1.42x) | 3040 -> 6634 (2.18x) | 6469 |
+| protein L1000 linear | local | 3934 -> 4983 (1.27x) | 2630 -> 4984 (1.90x) | 4861 |
+| protein L1000 linear | glocal | 4747 -> 6570 (1.38x) | 3062 -> 6556 (2.14x) | 6444 |
+| protein L3000 affine | global | 2322 -> 2337 (1.01x) | 1559 -> 2264 (1.45x) | 2441 |
+| protein L3000 affine | local | 2478 -> 2507 (1.01x) | 1619 -> 2238 (1.38x) | 2409 |
+| protein L3000 affine | glocal | 2551 -> 2572 (1.01x) | 1660 -> 2263 (1.36x) | 2442 |
+| protein L3000 linear | global | 6055 -> 6145 (1.01x) | 3457 -> 6668 (1.93x) | 7429 |
+| protein L3000 linear | local | 5485 -> 5549 (1.01x) | 3134 -> 4867 (1.55x) | 5217 |
+| protein L3000 linear | glocal | 6083 -> 6157 (1.01x) | 3475 -> 6673 (1.92x) | 7378 |
+| dna L300 affine | global | 1653 -> 1870 (1.13x) | 1360 -> 1854 (1.36x) | 5714 |
+| dna L300 affine | local | 1643 -> 1703 (1.04x) | 1259 -> 1690 (1.34x) | 4374 |
+| dna L300 affine | glocal | 1756 -> 1864 (1.06x) | 1435 -> 1831 (1.28x) | 5530 |
+| dna L300 linear | global | 3357 -> 3359 (1.00x) | 2322 -> 4009 (1.73x) | 5908 |
+| dna L300 linear | local | 2688 -> 3177 (1.18x) | 2085 -> 3184 (1.53x) | 4340 |
+| dna L300 linear | glocal | 3362 -> 3365 (1.00x) | 2354 -> 3894 (1.65x) | 5789 |
+| dna L1000 affine | global | 3353 -> 4290 (1.28x) | 1796 -> 4250 (2.37x) | 5643 |
+| dna L1000 affine | local | 2965 -> 3748 (1.26x) | 1755 -> 3726 (2.12x) | 4731 |
+| dna L1000 affine | glocal | 3558 -> 4277 (1.20x) | 1817 -> 4207 (2.32x) | 5628 |
+| dna L1000 linear | global | 5081 -> 6999 (1.38x) | 3176 -> 6944 (2.19x) | 6772 |
+| dna L1000 linear | local | 4140 -> 5181 (1.25x) | 2725 -> 5198 (1.91x) | 5164 |
+| dna L1000 linear | glocal | 5043 -> 6945 (1.38x) | 3178 -> 6926 (2.18x) | 6787 |
+| dna L3000 affine | global | 3672 -> 6262 (1.71x) | 2082 -> 6226 (2.99x) | 7667 |
+| dna L3000 affine | local | 3662 -> 5394 (1.47x) | 2049 -> 5369 (2.62x) | 6394 |
+| dna L3000 affine | glocal | 3783 -> 6268 (1.66x) | 2113 -> 6211 (2.94x) | 7701 |
+| dna L3000 linear | global | 6439 -> 10553 (1.64x) | 3586 -> 10535 (2.94x) | 11770 |
+| dna L3000 linear | local | 5671 -> 8243 (1.45x) | 3199 -> 8185 (2.56x) | 9006 |
+| dna L3000 linear | glocal | 6449 -> 10530 (1.63x) | 3590 -> 10481 (2.92x) | 11754 |
+
+6 threads, the same cells: float32 0.97-2.12x, double 0.97-2.87x (the cells at 0.97-1.01 are
+the unrouted ones: linear L100-L300 float32 Global / Glocal, protein L3000 affine).
+No cell is below 0.97 at either thread count.
+
+**What `auto` leaves on the table at 150-512 rows** (an engine matter, not done). The
+floating types' Grid floor (`grid_float_min_rows`: 150 rows double, 200 float32) was set
+for the floating kernels. With the route, the direction-code fill in int16 lanes beats
+Grid there: protein L200 / L400 affine Global, explicit `pointers` 2886 / 3511 Mcell/s
+against `auto` (Grid) 1739 / 2189 (float32; double the same), and the int32 class, which
+never takes Grid under 512 rows, 4718 / 4750. Grid at these sizes is 8-column blocks,
+filled by the aligner's scalar block. The choice is `Aligner::grid_ok_`'s, which does not
+know the parameters are integral. `_tuning.set_gate("grid_float_min_rows", None)` takes
+it by hand. TODO.md.
+
+**Open.** (1) The integer classes' band budget for short affine paths (above). (2) The
+Grid floor for integral floating parameters (above). (3) The linear H-table fill and the
+shared (inter-pair) fills: both keep T-typed tables that the walk reads, so they need the
+engine. (4) Score-only pairs in a batch's shared groups. (5) The int8 tier is not in the score
+cascade. (6) AVX-512 and NEON are untimed; on AArch64 the proving tier is off by default,
+so the score cascade there is A and C.
+
+SSE4 (wloczykij, Piledriver, 1 thread, the score-only script; band cells apart): float32
+1.80-3.89x, double 3.33-6.59x (protein L1000 affine Global 602 -> 2340, double 397 ->
+2379 Mcell/s). Global DNA paths through the band there: L10000 affine float32 1594 ->
+3829, double 792 -> 3795; linear 4595 -> 10956 / 1840 -> 11302; L400 affine 1072 -> 1860
+/ 591 -> 1942.
 
 ### Narrowing for paths and inter-pair groups (branch `proto/narrow-paths`, 2026-11-10)
 

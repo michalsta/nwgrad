@@ -603,3 +603,13 @@ several threads.
   budget, the same integer lanes) sent every pair and read 10689 / 6593. Score-only at
   L1000: 14178 with the policy, 16911 with the band forced. The budget was set on the
   fleet's fixtures (6 % indels). Re-derive it over divergence, 1 and 6 threads.
+
+- **The floating types' Grid floor is wrong for integral parameters** (2026-12-26). With the
+  float route for paths, a float32 / double pair with integer parameters runs the int16
+  direction-code fill wherever `auto` picks Pointers, and that beats Grid up to 512 rows
+  (nighthaven AVX2, protein L200 / L400 affine Global hard gradient: `pointers` 2886 / 3511,
+  `auto` = Grid 1739 / 2189, the int32 class 4718 / 4750 Mcell/s). `Aligner::grid_ok_`
+  takes Grid from `grid_float_min_rows` (150 / 200 rows) without knowing the parameters.
+  It needs the aligner to know (a flag per params from the batch, or a per-thread
+  predictor fed by the route: Grid and Pointers return the same path, so a stale guess
+  costs time only). An engine change: the placement protocol applies.
