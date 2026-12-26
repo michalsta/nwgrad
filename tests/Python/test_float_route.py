@@ -67,21 +67,25 @@ for it in range(N):
                     out.append(vals.tobytes())
                 except Exception as e:
                     out.append(type(e).__name__.encode())
-    # Global paths and hard gradients: a long related pair goes to the adaptive band, which
-    # runs integer lanes for integral floating parameters (band_run, simd_levels.cpp).
-    if m >= 150:
+    # Paths and hard gradients, own fills: the direction-code fills and Grid behind the
+    # float route for paths, and (long related Global pairs) the adaptive band's integer
+    # lanes (simd_levels.cpp).  Every mode; `auto` is Pointers or Grid by size.
+    if m >= 22:
+        hb = int(rng.choice([512, 512, 64, 16]))
         for gm in ("affine", "linear"):
-            for cls in (nwgrad.SeqPairBatch, nwgrad.SeqPairBatchDouble):
-                for tb in ("pointers", "grid"):
-                    try:
-                        bt = cls([A], [B], P, n_threads=1, gap_model=gm, mode="global", grad_mode="hard", traceback=tb)
-                        bt.fill = "striped"
-                        bt.score_and_grad(keep_paths=True)
-                        mats, gaps = bt.grads()
-                        out += [np.array(bt.scores(), dtype=np.float64).tobytes(), "|".join(bt[0].aligned()).encode(),
-                                np.array(mats).tobytes(), np.array(gaps).tobytes()]
-                    except Exception as e:
-                        out.append(type(e).__name__.encode())
+            for mode in ("global", "local", "glocal"):
+                for cls in (nwgrad.SeqPairBatch, nwgrad.SeqPairBatchDouble):
+                    for tb in ("auto", "pointers", "grid"):
+                        try:
+                            bt = cls([A], [B], P, n_threads=1, gap_model=gm, mode=mode, grad_mode="hard", traceback=tb)
+                            bt.fill = "striped"; bt.hb_cutoff = hb
+                            bt.score_and_grad(keep_paths=True)
+                            mats, gaps = bt.grads()
+                            out += [np.array(bt.scores(), dtype=np.float64).tobytes(), "|".join(bt[0].aligned()).encode(),
+                                    np.array(bt[0].guide_j, dtype=np.int64).tobytes(),
+                                    np.array(mats).tobytes(), np.array(gaps).tobytes()]
+                        except Exception as e:
+                            out.append(type(e).__name__.encode())
 print(zlib.crc32(b"".join(out)), len(out), zeros, E._score16_stats()[0], E._band_stats()[1])
 """
 
