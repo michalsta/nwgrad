@@ -4156,7 +4156,8 @@ of the scan's ~9800 (the bound would hold to ~L3800 for BLOSUM62 11 + k); DNA L1
 out (the ramp).  (3) The scan at int8 / for the int8 tier's Global (lazy-F is why Global is
 off there) and an inter-pair form are untried.  (4) Paths and gradients of these problems
 still fill at int32.  (5) Protein Global past G = 32766 (L ~5800) and Local past a score of
-32767 stay at int32: a biased / rebased lane would be the next step.
+32767 stay at int32: a biased / rebased lane would be the next step (done 2026-12-26: the
+next section).
 
 ### The SSE one-thread float budget follows the cache (branch `perf/cache-budget`, 2026-12-25)
 
@@ -4175,6 +4176,109 @@ forced: 4 MiB left L300 at 1.11-1.43 of the better route, 3 MiB put L250 at 1.05
 float32 / double, SSE2 / SSE4, one thread only; integers already stop at 3 MiB there, and
 AVX2 / AVX-512 / NEON are untouched.  Routing only (bit for bit).  skynet reports 512 KiB +
 16 MiB for the same Piledriver core (7.2 MiB): wrong, but no worse than before.
+
+### The int16 proving tier, rebased: past the int16 range (branch `perf/int16-rebase`, 2026-12-26)
+
+**Why.** After #84 and #86 one competitor cell was still lost outright on nighthaven:
+protein L10000 Global affine score-only at int32, 1.10 against parasail's scan32. It is
+the cell the proving tier refused: its gain bound G is ~56000, and the plain kernels need
+G <= 32766 (Global / Glocal) or a score < 32767 (Local). The values do not fit int16; their
+*spread within a row* does.
+
+**What.** `score16_rebase_impl.inl`: the tier's scan kernel with a moving BASE. The
+recurrence is shift-invariant (subtract one constant from a row's H and X and every later
+value moves by it), so the kernel keeps `B` (true = stored + B) and, at the start of each
+block of rows, shifts the H and X rows so that the previous row's largest value sits at
+`kRbTop - g`, g the most the block's residues can gain. A block is at most 64 rows
+(`job.rebase`), at most `kRbGain` (4096) of gain, and at most `kRbDrop` (8192) of possible
+fall of the row maximum (`min(go_b + ge_b, largest mismatch)` a row), so the base follows a
+falling score as well as a rising one. Then:
+- **No add saturates at the top**, by construction. The only saturation is at the bottom,
+  which raises a value: S >= V everywhere.
+- **A raised value is bounded**: `L(0) = B_0 - 32768`, `L(r) = max(L(r-1) + rmax(a_r),
+  B_r - 32768)`; S(c) <= max(V(c), L(r)) in row r. From B's side the same value gains at
+  most GB = sum cmax(b_j) in all: S <= max(V, Bmax - 32768 + GB). The kernel tests the end
+  value against `L* = min(L(m), Bmax - 32768 + GB)`: S > L* => S == V (Global: the end
+  cell; Glocal: row m's largest; Local: the largest over all rows, the free start being
+  0 - B clamped, an over-estimate under the same bound). Else `overflow`, and the wide
+  kernel runs. The full argument is at the head of the file.
+- Local's free start and the column-0 border are formed from true values in the current
+  base (`stv`), per row.
+
+**Where it runs** (`score16_try_impl`, simd_levels.cpp; nothing in the aligner changed):
+Global / Glocal with G > 32766 (before: the tier returned 0); any problem the predictor
+expects the plain kernel to fail (before: -1, the wide kernel); and at once after a plain
+run that failed. Needs the scan's own condition (segments x ge_a <= 32767), every
+rmax <= 8191, gaps >= 0. Linear gaps run it with zero opens -- except linear Local at
+int16 / int32, where the wide one-row kernel is as fast (0.95-0.96 with it).
+- `Score16Pred::rb_skip / rb_pen`: its own back-off per thread and type. After a failed
+  proof the next 1, 3, 7, ... 255 problems of the type skip the tier.
+- `score16_rb_first(key)`: process-wide, "the plain kernel fails for this type and the
+  rebased one proves it". The predictor is per thread and a batch call's workers are fresh
+  threads, so without it every worker of every call paid the plain kernel's failed run
+  first: nighthaven, 6 threads, protein L10000 Local 21700 Mcell/s; with it 37600.
+- `NWGRAD_INT16P_REBASE`: 0 never (the tier as it was), 1 the default, 2 every problem it
+  can run (the tests). `NWGRAD_INT16P_REBASE_ROWS`: rows a block may hold. Read once a
+  process; no `_tuning` gate (the bindings' unit is untouched).
+
+**What it cannot prove.** The bound charges a raised value the full `rmax` of every later
+row. So a problem fails when its real gain per row is far below `rmax` for longer than the
+range covers: roughly `(rmax rate - real rate) x rows > 64000`. Estimated from that, not
+measured: BLOSUM62 (rmax ~5.6 a row) related pairs (3.7 a row) to ~L33000, unrelated ones
+to ~L11000; measured to L20000 related. Matrices scaled by 100 or more (rmax in the
+thousands) fail within a few dozen rows: the probe's failed proofs (about 15 % of its
+runs, forced everywhere) were of that kind in the sample I read. Each failure costs one
+run, then the back-off.
+
+**Placement.** The kernel is in the BAND unit (`level_<isa>_band.cpp`, the layout's last
+unit), not beside the plain kernels in the typed unit: no other unit's code moves. The
+lane helpers both use went to `score16_simd.inl`, included at the place they stood, so the
+typed unit sees the same text. `Score16Job::rebase` and `LevelKernels::score_i16r` are
+appended last. The competitor cells rerun three times alternated against main
+(nighthaven, 164 cells): best-of-3 ratio median 1.000, max 1.035, nothing outside
+0.97-1.03 by both best and median but the cells this changes and three noisy gains.
+
+**Measured** (nighthaven, AVX2, 1 thread, one build, `NWGRAD_INT16P_REBASE=0` against the
+default; score-only, Mcell/s; protein = BLOSUM62 11 + k or linear 4, 30 % substituted + 2 %
+indels; DNA 2 / -4, 4 + 2k or linear 2):
+
+| cell | off | on | |
+|---|---|---|---|
+| protein L6000 affine Global / Glocal, int32 | 3737 / 3768 | 10334 / 10551 | 2.77 / 2.80 |
+| protein L10000 affine Global / Local / Glocal, int32 | 3516 / 3519 / 3530 | 8413 / 7371 / 8410 | 2.39 / 2.09 / 2.38 |
+| protein L10000 affine Global / Glocal, int64 | 3520 / 3537 | 8307 / 8484 | 2.36 / 2.40 |
+| protein L20000 affine Global / Local / Glocal, int32 | 3627 / 3562 / 3610 | 8473 / 7465 / 8518 | 2.34 / 2.10 / 2.36 |
+| protein L6000 linear Global / Glocal, int32 | 7947 / 7950 | 10505 / 10565 | 1.32 / 1.33 |
+| protein L10000 linear Global / Local / Glocal, int64 | 3525 / 3524 / 3535 | 8355 / 7363 / 8484 | 2.37 / 2.09 / 2.40 |
+| protein L10000-L20000 linear Glocal, int32 | 7864-8128 | 8476-8517 | 1.05-1.08 |
+| DNA L20000 / L40000 affine Glocal, int32 | 3634 / 3323 | 8589 / 9246 | 2.36 / 2.78 |
+| DNA L40000 affine Local, int32 | 3271 | 8012 | 2.45 |
+| DNA L40000 linear Glocal, int32 | 8134 | 9251 | 1.14 |
+
+(55 cells in all, L3000-L40000; DNA Global at these lengths is the adaptive band's and does
+not reach the tier; every cell not listed reads 0.97-1.03, linear Global int32 at
+L10000-L20000 among them.) Six threads, protein L10000 affine int32:
+Global 17800 -> 41500, Local 13600 -> 37600. The fleet's lost cell (protein L10000 Global
+affine score int32, 1 thread): 0.43 of main's time, three alternated runs.
+Block length (protein L6000 / L10000 Global, rows 8 / 16 / 64 / 256): 10179 / 10320 /
+10626-10796 / 10744 and 8084 / 7931-8316 / 8184-8221 / 8263 -- about 5 % at 8 rows at
+most, nothing from 64.
+The rebased kernel against the plain one where both can run (L3000 / L6000): Global
+0.99-1.03, Local 0.88-0.90 (which is why the plain kernel keeps what it can hold).
+
+**Tests.** `test_int16p.py`: every score under the rebased kernel never / where needed /
+everywhere / everywhere with blocks of 1 and 3 rows, against the tier off (a subprocess
+each: the switch is read once); the liveness case (1500 residues at +60 a match: proved in
+one run for Global / Glocal, two for Local, not run at all with the switch off); the
+predictor's new counts and the back-off's 1-3-7 pattern. `scratchpad` probes on
+nighthaven (sse4 / avx2) and cudak (sse2 / sse4), tier off / forced / default, every mode
+and gap model, int32 and int64: 0 mismatches (counts in the PR).
+
+**Open.** (1) AVX-512 and SSE4 timing (solace was not asked for; wloczykij in the PR).
+(2) The rebased Local kernel is 10-12 % slower than the plain one (the free start and the
+running maximum are no longer constants / one test); unexamined. (3) A tighter bound for
+scaled matrices: charge a raised value the gain of the rows it can actually cross.
+(4) Paths and gradients of these problems still fill at int32.
 
 ### Narrowing for paths and inter-pair groups (branch `proto/narrow-paths`, 2026-11-10)
 

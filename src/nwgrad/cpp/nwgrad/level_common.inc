@@ -89,6 +89,7 @@ namespace NWGRAD_LVL_NAME {
 // so that they enter no other kernel's inlining decisions.
 #include "band_kernel_impl.inl"
 #include "bitpar_kernel_impl.inl" // the unit-cost tier's pass in 64-bit lanes
+#include "score16_rebase_impl.inl" // the proving int16 scan with a moving base (here: the layout's last unit)
 #endif
 // The inter-pair hard kernels likewise (level_<name>_inter.cpp defines NWGRAD_LEVEL_INTER_TU):
 // with the lookup form a template parameter (inter_kernel_impl.inl, Lv) their instances
@@ -215,6 +216,7 @@ struct NwgradLevelRegistrar {
 #  else
                             &NWGRAD_LVL_NAME::bitpar_band_level);
 #  endif
+        register_level_score16r(NWGRAD_LVL_ENUM, &NWGRAD_LVL_NAME::score16_rebase_entry);
 #elif defined(NWGRAD_LEVEL_SOFT_TU)
         register_level_soft(NWGRAD_LVL_ENUM,
                             &NWGRAD_LVL_NAME::inter_soft_entry,     // inter-pair soft pass, double
