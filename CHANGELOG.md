@@ -177,6 +177,10 @@ is new time / old time, so below 1 is faster. These are not a single 0.7.0-vs-0.
 run. Hosts: Intel i5-12500 (AVX2, the primary target), i7-11850H (AVX-512) and Apple
 M1 (NEON). All builds use release-wheel compiler flags.
 
+- **int32 / int64 linear score-only** (x86): the half-width run now uses the linear
+  kernel; it had been running the affine one with zero opens. Same scores; throughput
+  up 4-31 % (int32) and 8-33 % (int64) on AVX2 from L60 to L1000, e.g. protein L1000
+  linear Global int32 11354 -> 13942 Mcell/s.
 - **Tracebacks of long pairs.** With the new `auto`, an affine global float32 alignment
   with its traceback costs 0.88–1.44× a score-only pass on AVX2 (1 thread, related
   protein pairs), against 2.07–2.61× for the previous default. On M1 it is 0.82–1.26×

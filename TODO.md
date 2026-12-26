@@ -138,6 +138,12 @@ no-SMT hosts) it cannot do harm.
 
 ### Open questions before implementing
 
+- **Narrowed linear score-only: what is left** (2026-12-27, AGENTS.md "The narrowed linear
+  score ran the affine kernel"). (1) AArch64 still runs the affine kernel for a narrowed
+  linear score (`narrow_score_`): time `linear_score_one_row` there on spot, together with
+  the skip window (n 81-104) that was measured against the affine route. (2) The int16
+  proving tier's linear thresholds (`kScoreInt16pLinearFirstSegs` 64) were set against the
+  slow narrowed kernel: re-measure; the crossover should have moved later.
 - **Which traceback mode the proteome measurement used.** If it was Hirschberg
   (O(n) memory, nearly always resident), this model predicts "logical" for it and
   would be wrong. The SMT loss would then come from something else, e.g. DRAM
