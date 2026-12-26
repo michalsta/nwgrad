@@ -1543,11 +1543,25 @@ really takes (`test_tracked_long_global_float32_pairs_run_their_own_fill`).  fuz
   thread, 1.038 at 6, on Grid's scalar base case; protein L600 0.83-0.85; Glocal 0.25-0.56
   everywhere, so it keeps hb_cutoff; PR #45's striped base should let the floor drop). Scores unchanged (pmax is exact for integers). PR #45 (`proto/grid-base-simd`)
   makes int16 Grid cheaper still.
+  **AVX2 Global: the 1000-row floor is gone (branch `perf/int16-grid-floor`, 2026-12-26).**
+  With the striped base block on main the measurement that set it no longer holds.
+  nighthaven, int16 class, Global affine paths, own fills, `auto` (pmax) / explicit Grid,
+  Mcell/s, 1 thread: DNA 2 / -4, 4 + 2k, 10 % substitutions + 2 % + 2 % indels L550 3327 /
+  3857, L700 3245 / 4822, L850 3366 / 5503, L990 3419 / 6326 (30 % substitutions within
+  2 %); protein BLOSUM62 10 + k L550 2554 / 3527, L700 2777 / 4384. 6 threads: DNA 17742 /
+  20237, 17277 / 25475, 17868 / 27979, 18031 / 32017; protein 13692 / 18271, 14899 / 22194.
+  And Grid's path is Pointers', which the adaptive band can serve where a splitting
+  Hirschberg's it cannot: the 10 % DNA pairs then read 8128 (L550), 9663 (L700), 10377
+  (L850), 9642 (L990) at 1 thread and 42204-53315 at 6. Found because the int32 class,
+  whose narrowed run is told to take Grid, outran the int16 class on the same pairs
+  (L600 paths 4409 against 3434, 11322 with the band). **Paths change at ties** for int16
+  Global `auto` at 513-999 rows on AVX2 (in the measurement 0-3 pairs in 40 had another
+  cigar; scores identical): Grid's, i.e. `traceback="pointers"`' path.
   **TODO (when PR #45's striped Grid base case and this gate are both on main):** drop the
   AVX-512 int16 Global floor (`kInt16GridMinRows512`) from 2500 to ~1500 rows: with the
   striped base, solace measured Grid / pmax L1500 0.55 / 0.54, L2048 0.48 / 0.45.
   **Release note: int16 Global / Glocal `traceback="auto"` paths may change at ties** (past
-  512 rows; AVX-512 Global from 2500, Glocal from 600; AVX2 Global from 1000): they are now Grid's, i.e. `traceback="pointers"`' path, not
+  512 rows; AVX-512 Global from 2500, Glocal from 600; AVX2 Global from 1000 until 2026-12-26, then from 512 too): they are now Grid's, i.e. `traceback="pointers"`' path, not
   hirschberg_pmax's. Scores are identical. Seen in the sse4 sweep: Global DNA L600 and L3000,
   Glocal DNA L600 / L1000 / L3000 cigars differ from main's; protein L600-2000 unchanged.
 - **Local, one pass** (same branch): with every gap parameter >= 0 and a top level above the
