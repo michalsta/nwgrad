@@ -1468,16 +1468,21 @@ private:
     // 1.13-1.22, L100 1.4-1.5; double L50 0.90-0.96, L60 1.25-1.33.  nighthaven at sse4 float32
     // L30 0.44-0.47, L40 0.50-0.53, L50 0.69-0.78, L60 0.93-1.04, L80 1.14-1.23; double L30
     // 0.81, L40 0.91-0.93, L50 1.00.  NEON unmeasured (narrowing is off there): the SSE values.
+    // Re-set 2026-12-27, the own score now the int32 class's (Aligner::float_score_narrow_),
+    // own / shared: AVX2 float32 L40 0.90-0.96, L50 0.91-1.04, L60 1.20-1.34 (3100 cells);
+    // double L30 1.00, L40 1.09-1.18, L50 1.38-1.57 (1300); sse4 float32 L30 0.76-0.82, L40
+    // 0.92-1.02, L50 1.10-1.22 (2000); double L30 1.31-1.34 affine, 1.00 linear (0).
+    // AVX-512's values are still the wrapper's (to re-measure on solace).
     static size_t float_shared_score_cells_(int level) noexcept {
         if constexpr (kFloatNarrow) {
             static const int64_t env = env_nonneg_int("NWGRAD_FLOAT_SHARED_SCORE_CELLS");   // measuring
             if (env >= 0) return static_cast<size_t>(env);
 #if !(defined(__aarch64__) || defined(_M_ARM64))
             if (level == static_cast<int>(SimdLevel::Avx512)) return sizeof(T) == 4 ? 11000 : 5000;
-            if (level == static_cast<int>(SimdLevel::Avx2)) return sizeof(T) == 4 ? 4500 : 3000;
+            if (level == static_cast<int>(SimdLevel::Avx2)) return sizeof(T) == 4 ? 3100 : 1300;
 #endif
             (void)level;
-            return sizeof(T) == 4 ? 4500 : 2000;
+            return sizeof(T) == 4 ? 2000 : 0;
         }
         (void)level;
         return 0;
