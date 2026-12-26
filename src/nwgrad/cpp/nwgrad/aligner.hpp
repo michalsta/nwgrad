@@ -1685,9 +1685,13 @@ struct Aligner {
             // (nighthaven AVX2, DNA L3000: 1.07 at 1 thread, 1.43 and 3.3x the RSS at 6;
             // explicit Grid there 0.39).  Elsewhere the narrow type's own choice stands
             // (int64 Global within its budget runs Pointers, narrowed int32 Grid).
-            // (floating T: no -- its `auto` is Grid from 150 / 200 rows, a floor set for the
-            // floating kernels; the integer type's own choice is the faster one)
-            if (!kFloatN && cls == 0 && tb_auto_ && run_tb_() == TracebackMode::Grid && grid_ok_(level_kernels(backend)))
+            // (floating T: only past hb_cutoff, where the integer types take Grid too -- its
+            // own `auto` is Grid from 150 / 200 rows, a floor set for the floating kernels, and
+            // below the cutoff the integer type's own choice is the faster one.  Past it the
+            // int16 code table lost with every core busy: solace AVX-512, 8 threads, L1000
+            // affine Local float32 path 0.944 of the routed Grid; 1 thread equal.)
+            if ((!kFloatN || m_ > hb_cutoff_) && cls == 0 && tb_auto_ && run_tb_() == TracebackMode::Grid &&
+                grid_ok_(level_kernels(backend)))
                 na.set_traceback(TracebackMode::Grid);
             if (na.path_class_() != cls) {
                 if (cls == 0) na.set_traceback(GM == GapModel::Affine ? TracebackMode::Grid : TracebackMode::Pointers);
