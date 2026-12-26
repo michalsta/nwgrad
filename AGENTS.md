@@ -4209,6 +4209,127 @@ running maximum are no longer constants / one test); unexamined. (3) A tighter b
 scaled matrices: charge a raised value the gain of the rows it can actually cross.
 (4) Paths and gradients of these problems still fill at int32.
 
+### The float route: integral parameters run the integer score kernels (branch `perf/float-int`, 2026-12-26)
+
+**Why.** The default classes are float32, and the parameters people first reach for are
+integers: BLOSUM62 with 11 + k, DNA +2 / -4. On those the integer classes' score-only
+kernels ran 2-7x faster than the floating ones on the same problem (nighthaven, protein
+L3000 affine: float32 2250, double 1400, int32 10300 Mcell/s), and nothing sent a floating
+problem there.
+
+**What.** A float32 / double score-only problem whose substitution scores and gap
+parameters are all integers runs the integer score kernels and returns their score
+converted back (`float_int_score`, simd_levels.cpp).
+
+**Exact, bit for bit, the sign of a zero included.** While every value a path can reach,
+`(m + n + 2 + 64) * step_max`, is below 2^24 (float32) / 2^53 (double), the floating
+kernel's own arithmetic is exact integer arithmetic: it computes the same integer the
+integer kernels do. Past that bound the route declines. A zero score is left to the
+floating kernel, whose zero has a sign of its own (-(go + 0 * ge) is -0).
+
+**Where it sits: in the kernel table, not in the engine.** `register_level_typed` stores a
+floating type's score kernel behind `float_route<F, level>` (`float_route_wrap`): the slot
+`of<T>().score` holds the route, which tries the integer kernels and else calls the level's
+own kernel (`float_raw_score`). The engine calls the slot as it always did. So no engine
+unit and no level unit changed: only `simd_levels.cpp`, the baseline unit. The route gets
+the whole problem from the `ScoreJob` it is handed.
+
+**The cascade** (each step exact by its own bound or proof):
+- **A.** The int16 kernel under an a-priori bound: the quarter rule (plain regime), else
+  the saturating regime's (`nw_int16_sat_regime_ok`, int16_sat_bound.hpp).
+- **B.** Else the proving int16 lanes (`score16_try`, plain or rebased), with a back-off
+  of its own per thread and problem type after a failed proof (skip 1, 3, 7, ...). Long
+  rows go through the tier's predictor (gate 1), short ones run it outright. Linear rows
+  of 48 int16 segments or more take B before the saturating regime.
+- **C.** Else the int32 kernel (its quarter rule always holds under the exactness bound).
+
+**Not routed:** a non-integral score or gap (a learned matrix leaves at the first test or
+two), a negative gap parameter, tracked problems, the runtime semi-global ends (their own
+table), `NWGRAD_SCORE_VARIANT`'s forms, alphabets over 8 letters under 2000 cells (the
+int16 profile's 24 rows cost more than the cells: protein 30 x 30 read 1.01-1.33 before
+the gate), and whatever does not reach the slot: the scalar backend, Global problems the
+adaptive band takes first, and a batch's short pairs in shared (inter-pair) groups.
+
+**The saturating bound is a copy.** `nw_int16_sat_regime_ok` restates
+`nw_int_bound_check<int16_t>` (aligner.hpp) for one set and non-negative gaps, because the
+baseline unit must not include the aligner. `test_integer.cpp` ("the float route's int16
+bound is the aligner's") compares the two on 400000 random facts. Change both together.
+
+**`NWGRAD_FLOAT_INT=0`** turns it off (read once a process). **Both test suites run with it
+off** (`tests/Python/conftest.py`, `tests/cpp/main.cpp`): most fixtures have integral
+parameters, so with it on the floating score kernels would go untested, and the float /
+double oracles of the integer tests would stop being independent. The route is tested by
+`test_float_route.py` (subprocesses, off against on, the raw bytes of every score), by the
+`cpp_tests_float_route_<isa>` ctest entries (the `[score]` cases with it on) and by the
+tools, which run with the default (`fuzz_ab.py` against main).
+
+**Measured** (nighthaven, AVX2, 1 thread, one build, `NWGRAD_FLOAT_INT=0` against the
+default; score-only, own fills, Mcell/s; BLOSUM62 11 + k / linear 4; DNA 2 / -4, 4 + 2k /
+linear 2; related pairs):
+
+| fixture | mode | float32 off -> on | double off -> on | int32 class |
+|---|---|---|---|---|
+| protein L300 affine | global | 2455 -> 8891 (3.62x) | 1969 -> 8916 (4.53x) | 9608 |
+| protein L300 affine | local | 2773 -> 8392 (3.03x) | 2059 -> 8443 (4.10x) | 9017 |
+| protein L300 affine | glocal | 2804 -> 9568 (3.41x) | 2157 -> 9623 (4.46x) | 10456 |
+| protein L300 linear | global | 4421 -> 11114 (2.51x) | 2959 -> 10982 (3.71x) | 9549 |
+| protein L300 linear | local | 4567 -> 10208 (2.24x) | 2965 -> 10314 (3.48x) | 9026 |
+| protein L300 linear | glocal | 4808 -> 10909 (2.27x) | 2985 -> 11271 (3.78x) | 10443 |
+| protein L1000 affine | global | 2999 -> 10846 (3.62x) | 1484 -> 11109 (7.49x) | 11190 |
+| protein L1000 affine | local | 3403 -> 9107 (2.68x) | 1628 -> 9125 (5.61x) | 9178 |
+| protein L1000 affine | glocal | 3496 -> 11261 (3.22x) | 1631 -> 11280 (6.92x) | 11388 |
+| protein L1000 linear | global | 6480 -> 13812 (2.13x) | 3623 -> 13840 (3.82x) | 11216 |
+| protein L1000 linear | local | 6461 -> 12435 (1.92x) | 3674 -> 12419 (3.38x) | 9179 |
+| protein L1000 linear | glocal | 6626 -> 14850 (2.24x) | 3633 -> 15359 (4.23x) | 11284 |
+| protein L3000 affine | global | 2241 -> 10332 (4.61x) | 1406 -> 10308 (7.33x) | 10339 |
+| protein L3000 affine | local | 2466 -> 9526 (3.86x) | 1487 -> 9524 (6.40x) | 9531 |
+| protein L3000 affine | glocal | 2462 -> 10363 (4.21x) | 1486 -> 10327 (6.95x) | 10363 |
+| protein L3000 linear | global | 7403 -> 21514 (2.91x) | 3874 -> 21529 (5.56x) | 21570 |
+| protein L3000 linear | local | 7568 -> 17167 (2.27x) | 3862 -> 17164 (4.44x) | 17178 |
+| protein L3000 linear | glocal | 7627 -> 22341 (2.93x) | 3185 -> 22311 (7.01x) | 22426 |
+| dna L300 affine | global | 4115 -> 8790 (2.14x) | 3267 -> 10760 (3.29x) | 10911 |
+| dna L300 affine | local | 3952 -> 9363 (2.37x) | 2724 -> 9368 (3.44x) | 9398 |
+| dna L300 affine | glocal | 3683 -> 10866 (2.95x) | 2651 -> 10889 (4.11x) | 10908 |
+| dna L300 linear | global | 6942 -> 12392 (1.79x) | 4884 -> 12455 (2.55x) | 11138 |
+| dna L300 linear | local | 5094 -> 11675 (2.29x) | 3213 -> 11679 (3.63x) | 9389 |
+| dna L300 linear | glocal | 5269 -> 12653 (2.40x) | 3218 -> 12669 (3.94x) | 10929 |
+| dna L1000 affine | global | 13860 -> 13159 (band) | 8006 -> 8000 (band) | 11528 |
+| dna L1000 affine | local | 4920 -> 9278 (1.89x) | 1866 -> 9280 (4.97x) | 9273 |
+| dna L1000 affine | glocal | 4674 -> 11521 (2.46x) | 1818 -> 11521 (6.34x) | 11521 |
+| dna L1000 linear | global | 22036 -> 20195 (band) | 12066 -> 12314 (band) | 31826 |
+| dna L1000 linear | local | 6775 -> 14873 (2.20x) | 3805 -> 14957 (3.93x) | 9274 |
+| dna L1000 linear | glocal | 6939 -> 19346 (2.79x) | 3743 -> 19429 (5.19x) | 11516 |
+| dna L10000 affine | global | 19688 -> 19123 (band) | 3907 -> 3974 (band) | 8574 |
+| dna L10000 affine | local | 3210 -> 8330 (2.60x) | 1721 -> 8329 (4.84x) | 8332 |
+| dna L10000 affine | glocal | 3136 -> 8571 (2.73x) | 1692 -> 8577 (5.07x) | 8592 |
+| dna L10000 linear | global | 36674 -> 36745 (band) | 16155 -> 16169 (band) | 81734 |
+| dna L10000 linear | local | 8006 -> 20193 (2.52x) | 4049 -> 20144 (4.98x) | 20182 |
+| dna L10000 linear | glocal | 8039 -> 24001 (2.99x) | 3214 -> 23957 (7.45x) | 23929 |
+
+The six "(band)" cells never reach the route: the adaptive band takes a long related Global
+DNA pair first, in floating lanes (Open 1). Their 0.92-1.02 is this script's 1 ms passes
+(three pairs, best of 4); 16 pairs and 25 passes, three alternated runs: affine float32
+11638-11815 off, 11803-11825 on; linear 17438-17846 / 17732-17837; double the same.
+
+Short pairs, own fills (`fill="striped"`), ns a pair, on / off: miRNA 22 x 50 0.44-0.68,
+DNA 30 x 30 0.45-0.61, DNA 100 x 100 0.30-0.48, protein 60 x 60 0.61-0.76, 100 x 100
+0.43-0.60, 200 x 200 0.27-0.47; protein 30 x 30 (under the 2000-cell gate) 1.00-1.01.
+A batch under the default fill shares these pairs in inter-pair groups, which the route
+does not reach (Open 3).
+
+**What it costs when it declines** (non-integral parameters, own fills, ns a pair, off /
+on, best of 3 runs x 15): miRNA 22 x 50 1.002-1.010, DNA 100 x 100 1.000-1.002, protein
+30 x 30 and 100 x 100 0.998-1.005. (Both arms go through the table's wrapper, so this is
+the cost of the tests, not of the indirect call.)
+
+**Open.** (1) Global problems the band takes: there a floating problem with integral
+parameters still runs the band's floating lanes (DNA L10000 linear Global: float32 36700,
+int32 77000 Mcell/s; affine double 3900 against 8500). (2) Paths and gradients: the same
+argument holds for the fills (the integer types' contract is bit-identity with double,
+ties included), but it needs the engine. (3) A batch's shared groups of short pairs.
+(4) The int8 tier is not in the cascade. (5) AVX-512, SSE4 and NEON are untimed; on
+AArch64 the proving tier is off by default, so the cascade there is A and C.
+
 ### Narrowing for paths and inter-pair groups (branch `proto/narrow-paths`, 2026-11-10)
 
 Review r2 proposal 1: the half-width lanes of `narrow_score_` extended to every
