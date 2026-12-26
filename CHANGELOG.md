@@ -98,6 +98,8 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   the result can be proven exact, and rerun wider otherwise, so scores never change.
   This is on by default for Local mode on x86 and off on ARM64. The batch inter-pair
   kernel has an int8 tier for alphabets of up to 8 letters and pairs up to 127 long.
+  At the SSE2 level int16 and int32 batches skip the inter-pair int8 tier (it was 3.4-4.4x
+  slower there than the int16 groups; SSE2 has no signed byte max or byte blend).
 - **int16 score-only lanes for long integer problems.** A long int32 / int64 score-only
   problem that is past int16's up-front bound (BLOSUM62 from about 2300 residues, DNA
   at 10000) now runs in 16-bit lanes where the result can be proven exact afterwards,

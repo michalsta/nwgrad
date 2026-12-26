@@ -3999,6 +3999,13 @@ so a saturated value never leaks and the score is the int16 / int32 integer bit 
 - **Python**: `*_int8` names / `SeqPairInt8` / `SeqPairBatchInt8` (`nwgrad/_int8.py`) are the
   int16 ones with the parameter range checked (ValueError past +-127); paths and gradients
   run at int16 (fallback, the same integers).
+- **Not at the SSE2 level for int16 / int32** (2026-12-26, `BatchEngine::inter8_call_`, gate 1
+  only): SSE2 has no signed byte max, byte blend or byte shuffle, and the tier was 3.4-4.4x
+  slower there than the int16 groups it replaces (nighthaven, level forced, us a pair, main ->
+  with the rule: miRNA 22 x 50 Local affine 0.935 -> 0.273, Global 1.106 -> 0.249, linear
+  Local 0.881 -> 0.211; DNA 60 x 100 Local affine 2.90 -> 1.35; SSE4 and AVX2 unchanged to
+  the third digit).  int64 keeps the tier there: its own SSE2 groups are slower still (DNA
+  60 x 100 Local 2.90 with it, 4.91 without; miRNA 0.86-0.98 without against 0.88-1.11 with).
 - **The inter-pair int8 score kernel** (`inter8_kernel_impl.inl`, branch `proto/int8-inter`):
   a score-only integer batch (`BatchEngine::score_only_`) first runs its short pairs in
   groups of `inter_w8` int8 lanes (16 SSE / NEON, 32 AVX2, 64 AVX-512BW), a plan of its own
