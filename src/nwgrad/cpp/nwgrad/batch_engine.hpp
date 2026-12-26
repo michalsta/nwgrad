@@ -1470,6 +1470,8 @@ private:
     // 0.81, L40 0.91-0.93, L50 1.00.  NEON unmeasured (narrowing is off there): the SSE values.
     static size_t float_shared_score_cells_(int level) noexcept {
         if constexpr (kFloatNarrow) {
+            static const int64_t env = env_nonneg_int("NWGRAD_FLOAT_SHARED_SCORE_CELLS");   // measuring
+            if (env >= 0) return static_cast<size_t>(env);
 #if !(defined(__aarch64__) || defined(_M_ARM64))
             if (level == static_cast<int>(SimdLevel::Avx512)) return sizeof(T) == 4 ? 11000 : 5000;
             if (level == static_cast<int>(SimdLevel::Avx2)) return sizeof(T) == 4 ? 4500 : 3000;
