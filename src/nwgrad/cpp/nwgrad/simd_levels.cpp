@@ -516,6 +516,14 @@ bool float_int_score(ScoreJob<F>& job, int level) {
         if (!have && prove && !proof_first) run_proof();
     }
     if (!have) {
+        // AArch64, float32, affine: int32 lanes are as many as float32's (4), and the float
+        // kernel is the faster one wherever its lazy-F has little to do.  spot (M1), on / off:
+        // related protein L3000-L10000 1.2-1.6, but DNA L5000-L10000 0.82-0.96 (Local, Glocal)
+        // and unrelated protein L3000 Local 0.78.  Linear rows (1.22-1.43) and double
+        // (1.4-2.8) keep int32.
+#if defined(__aarch64__) || defined(_M_ARM64)
+        if (sizeof(F) == 4 && !lin) return false;
+#endif
         score = float_int_kernel<int32_t, F>(fn32, job, sc.b32.data(), goa, gea, gob, geb, lin, sc.buf32);
         if (note) score16_note(key16, job.local == kScore8Local, static_cast<double>(score));
     }
