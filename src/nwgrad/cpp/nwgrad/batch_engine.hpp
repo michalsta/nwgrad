@@ -1457,20 +1457,39 @@ private:
         const size_t nn = static_cast<size_t>(o.p.matrix.size()) * o.p.matrix.size();
         return size() != 0 && ca_.size() * cb_.size() >= kFloatNarrowCellsPerEntry * nn * size();
     }
-    // Floating T, a score-only narrow group that NI's gate refused (alphabets over 8): its pairs
-    // run T's shared score kernel up to this many cells a pair, their own score (the float
-    // route's integer kernels) above.  For an integer T the own score is the narrowed kernel
-    // at every size; for a floating one the route's wrapper loses to the shared floating
-    // kernel on short pairs.  solace (AVX-512), protein, own / shared time: float32 L40 0.44-
-    // 0.53, L60 0.60, L80 0.73-0.77, L100 0.91-0.98, L120 1.11-1.22; double L40 0.57-0.62, L60
-    // 0.87-0.93, L80 1.11-1.22.  AVX2 (the same box): float32 L40 0.74-0.85, L60 0.92-1.03, L80
-    // 1.22-1.32; double L40 1.12.  SSE and NEON unmeasured: own.
+    // Floating T with integral parameters, score only, alphabets over 8: a pair that no int16
+    // group takes runs T's shared score kernel up to this many cells, and its OWN score above
+    // -- the float route's integer kernels, which beat the shared floating kernel from a
+    // length far below T's own gate (inter_score_ok<T>, measured against the floating own
+    // kernel).  For an integer T the own score is the narrowed kernel at every size.  Own /
+    // shared time, protein, 1 thread: solace AVX-512 float32 L40 0.44-0.53, L60 0.60, L80
+    // 0.73-0.77, L100 0.91-0.98, L120 1.11-1.22 (L300 2.6); double L40 0.57-0.62, L60 0.87-0.93,
+    // L80 1.11-1.22.  nighthaven AVX2 float32 L40 0.74-0.85 (solace), L60 0.88-0.92, L80
+    // 1.13-1.22, L100 1.4-1.5; double L50 0.90-0.96, L60 1.25-1.33.  nighthaven at sse4 float32
+    // L30 0.44-0.47, L40 0.50-0.53, L50 0.69-0.78, L60 0.93-1.04, L80 1.14-1.23; double L30
+    // 0.81, L40 0.91-0.93, L50 1.00.  NEON unmeasured (narrowing is off there): the SSE values.
     static size_t float_shared_score_cells_(int level) noexcept {
         if constexpr (kFloatNarrow) {
             if (level == static_cast<int>(SimdLevel::Avx512)) return sizeof(T) == 4 ? 11000 : 5000;
-            if (level == static_cast<int>(SimdLevel::Avx2)) return sizeof(T) == 4 ? 3700 : 0;
+            if (level == static_cast<int>(SimdLevel::Avx2)) return sizeof(T) == 4 ? 4500 : 3000;
+            return sizeof(T) == 4 ? 4500 : 2000;
         }
         return 0;
+    }
+    // ... and the plan's two questions about such a pair (rows plans, alphabets over 8): may it
+    // join an int16 group (only if NI's score gate would take it alone: a refused group runs
+    // its pairs in a row on one worker), and, left out, does it run its own score.
+    bool float_rows_narrow_ok_(size_t i, int nbackend, bool rows) const noexcept {
+        if constexpr (kFloatNarrow) {
+            if (!rows || alpha_->size() <= 8) return true;
+            return inter_score_ok<NI>(alpha_->size(), static_cast<int>(len_a(i)), static_cast<int>(len_b(i)),
+                                      GM == GapModel::Affine, AM == AlignMode::Local, s_.n_threads == 1, nbackend);
+        } else { (void)i; (void)nbackend; (void)rows; return true; }
+    }
+    bool float_rows_own_(size_t i, int level, bool rows) const noexcept {
+        if constexpr (kFloatNarrow)
+            return rows && alpha_->size() > 8 && (len_a(i) + 1) * (len_b(i) + 1) > float_shared_score_cells_(level);
+        else { (void)i; (void)level; (void)rows; return false; }
     }
     // Floating T, linear gaps: a pair the narrow groups left keeps T's shared fill where that
     // beats its own narrowed fill -- float32's 16 lanes on AVX-512, alphabets over 8, up to
@@ -3093,8 +3112,10 @@ private:
                                      s_.traceback != TracebackMode::Scores;
             for (size_t i = 0; i < N; ++i) {
                 if (unit_pair(i)) P.other.push_back(i);
-                else if (narrow_eligible_(i, KN, rows, own_narrows)) nkeys.push_back({len_b(i), len_a(i), i});
+                else if (narrow_eligible_(i, KN, rows, own_narrows) && float_rows_narrow_ok_(i, P.nbackend, rows))
+                    nkeys.push_back({len_b(i), len_a(i), i});
                 else if (own_narrows && own_narrow_holds_(i) && !float_linear_keeps_shared_(i, KN.level)) P.other.push_back(i);
+                else if (float_rows_own_(i, KN.level, rows)) P.other.push_back(i);
                 else rest.push_back(i);
             }
             std::sort(nkeys.begin(), nkeys.end(), by_len);
