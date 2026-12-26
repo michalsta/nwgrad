@@ -1856,6 +1856,14 @@ NB_MODULE(nwgrad_ext, m) {
               if (!count.is_none()) st.on.store(nb::cast<bool>(count));
               return r;
           }, nb::arg("reset") = false, nb::arg("count").none() = nb::none());
+    // The float route's counters (tests): (score, ptr, grid, gridbase, band).
+    m.def("_float_route_stats", [](bool reset, nb::handle count) {
+              FloatRouteStats& st = float_route_stats();
+              const std::vector<long long> r{st.score.load(), st.ptr.load(), st.grid.load(), st.gridbase.load(), st.band.load()};
+              if (reset) { st.score.store(0); st.ptr.store(0); st.grid.store(0); st.gridbase.store(0); st.band.store(0); }
+              if (!count.is_none()) st.on.store(nb::cast<bool>(count));
+              return r;
+          }, nb::arg("reset") = false, nb::arg("count").none() = nb::none());
     // The compiled defaults of the single-valued caps (0 = no cap);
     // linear_striped_min_n is per mode, type and level (Aligner::kLinearStripedMinN).
     m.def("_gate_defaults", []() {

@@ -21,6 +21,15 @@ run =scalar_fallback separately to exercise the scalar backend.
 """
 
 import os
+
+# The float route (simd_levels.cpp, float_int_score) sends float32 / double score-only
+# problems with integral parameters to the INTEGER score kernels.  Most fixtures have
+# integral parameters (BLOSUM62, +-1 matrices), and many tests use a float or double score
+# as the oracle of an integer one: with the route on, the floating score kernels would go
+# untested and those oracles would stop being independent.  So the suite runs with it off;
+# test_float_route.py turns it on in subprocesses.  Read once a process, at the first
+# score-only call: set here, before anything runs.
+os.environ.setdefault("NWGRAD_FLOAT_INT", "0")
 import re
 
 import pytest
