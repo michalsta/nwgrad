@@ -711,7 +711,7 @@ TEST_CASE("int16 proving score tier: exact at its boundaries", "[score][integer]
 TEST_CASE("float score-only with integral parameters equals the floating fill", "[score][floatroute]") {
     std::mt19937_64 rng(4242);
     auto ri = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); };
-    const long iters = fuzz_iters(160);
+    const long iters = fuzz_iters(60);   // (160 at first: 11 s of the suite's 32, and this case runs in two ctest entries)
     long n = 0;
     Score8Stats& st = score16_stats();
     st.on.store(true); st.runs.store(0);

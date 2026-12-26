@@ -4347,7 +4347,7 @@ off** (`tests/Python/conftest.py`, `tests/cpp/main.cpp`): most fixtures have int
 parameters, so with it on the floating score kernels would go untested, and the float /
 double oracles of the integer tests would stop being independent. The route is tested by
 `test_float_route.py` (subprocesses, off against on, the raw bytes of every score), by the
-`cpp_tests_float_route_<isa>` ctest entries (the `[score]` cases with it on) and by the
+`cpp_tests_float_route` / `cpp_tests_float_route_sse2` ctest entries (the `[floatroute]`, `[grid]` and `[traceback]` cases with it on; two entries, since the cases walk every backend themselves: one per level with all of `[score]` doubled CI's C++ test time) and by the
 tools, which run with the default (`fuzz_ab.py` against main).
 
 **Measured** (nighthaven, AVX2, 1 thread, one build, `NWGRAD_FLOAT_INT=0` against the
