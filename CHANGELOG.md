@@ -118,6 +118,8 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   thread, float32 1.0-2.3x, double 1.3-3.0x (protein L1000 affine Global 2029 -> 4015 /
   1438 -> 3959 Mcell/s). Not yet: the linear H-table fill, batches' shared groups of
   short pairs. `NWGRAD_FLOAT_INT=0` turns it off.
+  Local score-only calls also take the int8 tier (as the integer classes do): long
+  unrelated pairs 1.6-2.9x over the route without it.
 - **Adaptive band for Global alignment**: a Global problem with non-negative gap
   parameters and at least 300 residues a side is first filled on a diagonal band whose
   width is then proved sufficient; scores, paths and gradients are those of the full
@@ -216,6 +218,11 @@ M1 (NEON). All builds use release-wheel compiler flags.
 - **Wheel compiler (gcc) codegen fixes:** over 116 protein cells on AVX2, geometric
   mean speed 1.04×. Integer score-only gained 14–20 %.
 
+- **Short affine Global pairs at the integer types take the adaptive band more often.**
+  The reduced band budget for affine integer problems applied under 1000 residues at every
+  level; it now applies under 520 (scores) / 350 (paths) residues at AVX2, 700 / 450 at
+  AVX-512 and not at all at SSE or NEON. Same results. int32 DNA at 10 % substitutions + 2 % + 2 % indels, AVX2, 1 thread:
+  paths L500 4258 -> 8681, L990 6311 -> 10430 Mcell/s; scores L990 11388 -> 17110.
 - **Long Global pairs, paths with several threads: the adaptive band no longer steps
   aside.** A float32 / double path used to give up the band whenever the threads' code
   tables together passed 32 MiB, however narrow the band; now the band runs while its share

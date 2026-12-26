@@ -4472,8 +4472,14 @@ again with no engine or level unit changed:
   and a side whose gaps cost nothing (go == 0 and ge == 0: its border -(go + k ge) is -0.0
   and survives subtracting +0). With every extend positive a -0 cannot survive one DP step.
 - **Which integer type**: int16 where its quarter rule or saturating regime holds; else
-  int32. Not int16 for a dense-code request (int16 never writes them) nor for Grid at
-  AVX-512 (32 lanes lose there, "Narrowing"; untimed for this route). Grid in int32 lanes
+  int32. Not int16 for a dense-code request (int16 never writes them). Grid at AVX-512
+  takes int16 lanes too (since `perf/band-int-budget`; first kept out, on the int16 class's
+  own record there, where its Grid loses to hirschberg_pmax below ~1500 rows -- but what the
+  route replaces is the FLOATING Grid: solace, hard gradients, float32, off / int16 kept out
+  / int16 allowed, Mcell/s, 1 thread: protein L600 affine Global 1037 / 1033 / 2382, L1000
+  1253 / 1249 / 3076, DNA L3000 3282 / 3278 / 5995; double at 8 threads protein L1000 5946 /
+  5929 / 18120; worst cell against int32 lanes 0.91, double DNA L1000 at 1 thread, still
+  1.77-1.88 over off). Grid in int32 lanes
   is not taken for float32 (the same width plus the conversions: protein L3000 0.89-0.98)
   and, for affine double, only with one or two workers (nighthaven, protein L3000 / L5000,
   routed / not at 1, 2, 3, 4, 6 workers: 1.45 / 1.46, 1.40 / 1.29, 1.20 / 1.20, 1.06 /
@@ -4555,16 +4561,100 @@ for the floating kernels. With the route, the direction-code fill in int16 lanes
 Grid there: protein L200 / L400 affine Global, explicit `pointers` 2886 / 3511 Mcell/s
 against `auto` (Grid) 1739 / 2189 (float32; double the same), and the int32 class, which
 never takes Grid under 512 rows, 4718 / 4750. Grid at these sizes is 8-column blocks,
-filled by the aligner's scalar block. The choice is `Aligner::grid_ok_`'s, which does not
-know the parameters are integral. `_tuning.set_gate("grid_float_min_rows", None)` takes
+filled by the aligner's scalar block. (Tried in the wrapper and dropped: the integer base
+kernel taking every block from one segment, its codes handed back row-major as one lane.
+Bit-identical, and 0.80-0.85 of the time-before at L300, 0.91-0.94 at L600-L3000: tiny
+striped blocks lose to the scalar fill, which is what `kGridBaseMinSeg` = 2 already said.)
+Also tried, in the engine: `kGridMin` 32 instead of 8 (blocks at least two int16 segments
+wide at AVX2). Identical results; routed floats L300 1.13-1.26, L600 1.05, L1000 1.00,
+L3000 0.96-0.97; int32 L600 0.96, DNA L3000 0.90-0.92. Not the lever either.
+The choice is `Aligner::grid_ok_`'s, which does not know the parameters are integral. `_tuning.set_gate("grid_float_min_rows", None)` takes
 it by hand. TODO.md.
 
-**Open.** (1) The integer classes' band budget for short affine paths (above). (2) The
+**Open.** (1) (The integer classes' band budget for short affine paths, found here: done,
+`perf/band-int-budget`.) (2) The
 Grid floor for integral floating parameters (above). (3) The linear H-table fill and the
 shared (inter-pair) fills: both keep T-typed tables that the walk reads, so they need the
-engine. (4) Score-only pairs in a batch's shared groups. (5) The int8 tier is not in the score
-cascade. (6) AVX-512 and NEON are untimed; on AArch64 the proving tier is off by default,
-so the score cascade there is A and C.
+engine. (4) Score-only pairs in a batch's shared groups. (5) (The int8 tier: done, next
+paragraph.) (6) (NEON: measured, below.) On AArch64 the proving tier and the int8 tier are
+off by default, so the score cascade there is A and C.
+
+**NEON (spot, M1 under macOS, Homebrew gcc 16.2, 2026-12-26; the route's first execution
+on AArch64).** Bit-identity: the scores probe 300 parameter sets x 4 seeds (two of them
+also with the int8 and proving tiers forced), the paths probe 150 sets x 3 seeds: every
+hash equal, off against on; the route's test files 454 passed, the band / Grid / traceback
+/ glocal files with the route on 745 passed. Timing, off -> on, best of 2 alternated
+(background daemons at ~2 cores of load: read the ratios, not the last digit):
+- Score-only, 1 thread, the 36 cells: float32 1.25-4.4x, double 1.4-5.9x (protein L1000
+  affine Global 1456 -> 5120, double 1127 -> 5120; DNA L10000 linear Global through the
+  band 10807 -> 47099).
+- Hard gradients under `auto`, 48 cells x 2 types: 1 thread min 0.995, median 1.99, max
+  4.06 (protein L1000 affine Global 1188 -> 2630, double 971 -> 2592; linear L100-L300
+  1.00, the H table); 4 threads min 0.995, median 1.88, max 3.91.
+- **One loss, fixed by a rule.** float32, affine, a problem past int16's regimes: the
+  route fell to int32 lanes, which on NEON are as many as float32's (4), and the M1's
+  float32 kernel is the faster one wherever its lazy-F has little to do. on / off: related
+  protein L2400-L10000 1.21-1.69, but DNA L5000 Local 0.90, L8000 Glocal 0.91, L10000 0.82-
+  0.94, and unrelated protein L3000 Local 3000 -> 2329 (0.78). So on AArch64 a float32
+  affine score-only problem declines the int32 fallback (`float_int_score`, compile-time);
+  linear rows (1.22-1.43 at every length, unrelated pairs included) and double (1.4-2.8)
+  keep it. After: 232 score cells over three scripts, min 0.997. Given up: the related
+  protein cells above (TODO.md).
+- The int8 and proving tiers for the route on NEON (forced by `NWGRAD_INT8=1` /
+  `NWGRAD_INT16P=1`): int8 0.81-1.12 of the route without it (protein L3000 unrelated
+  affine alone 1.69, where the alternative was int32 lanes), the proving tier 0.46-1.00
+  on Local linear rows and 0.87 at protein L3000 affine. Both stay off there, as for the
+  integer classes.
+
+**The int8 tier first (2026-12-26, `perf/band-int-budget`).** `float_int_score` calls
+`score8_try` before everything else, with the integer engine's own policy: gate 1 = Local
+only, rows of `score_int8_min_segs`, the per-thread predictor (slot: int32's for the gap
+model and mode; the wide score is noted there afterwards, as `Aligner::score8_noted_`
+does). The kernel proves its score or refuses, so nothing new is argued. It serves long
+Local score-only pairs whose score stays under 127: unrelated ones (a database search's
+common case). Local score-only, own fills, Mcell/s, route off / route without int8 / with:
+
+| cell (unrelated pairs) | nighthaven AVX2, float32 | wloczykij SSE4, float32 | double (AVX2 / SSE4), with int8 |
+|---|---|---|---|
+| protein L1100 affine | 6209 / 9241 / 15387 | 875 / 2108 / 4114 | 15474 / 4118 |
+| protein L3000 affine | 3396 / 9515 / 22031 | 910 / 1888 / 3491 | 21902 / 3481 |
+| DNA L1100 affine | 6638 / 9390 / 21680 | 901 / 2151 / 5009 | 21658 / 5018 |
+| DNA L3000 affine | 3424 / 9382 / 26016 | 921 / 1900 / 5338 | 26028 / 5347 |
+| DNA L3000 linear | 7747 / 19050 / 34553 | 1608 / 3443 / 7046 | 34456 / 7034 |
+| protein L3000 linear | 7684 / 18199 / 18193 | 1584 / 3368 / 3362 | 18198 / 3379 |
+
+Related pairs (30 % mutated; the predictor holds int8 off) 0.99-1.06 of the route without
+it on both hosts; L600 on AVX2 is under the row floor (19 segments of 32 lanes) and
+unchanged, on SSE4 (16 lanes) it gains 1.6-2.1x. nighthaven 6 threads: the same ratios
+(protein L2100 affine 49975 -> 103631, DNA L3000 linear 87667 -> 156631), min 0.97
+(protein L3000 linear, where the int32 class reads the same 81055). One reading to
+discount: protein L600 float32 at 1 thread read 0.91-0.95 in one of two runs of the same
+wheel (8755, then 8304); int8 does not run there. solace AVX-512 (64 int8 lanes, portage
+frozen), without -> with: protein L1100 / L2100 / L3000 affine 9251 -> 12583 / 9907 -> 17507
+/ 8995 -> 19848, DNA L1100 / L3000 affine 9409 -> 20961 / 10207 -> 26118, DNA L1100 / L3000
+linear 11719 -> 26328 / 19255 -> 35281; L600 under the floor (1.00); related pairs 1.00;
+32 cells, min 0.997 at 1 thread and 0.975 at 8 (8 threads: protein L3000 affine 50292 ->
+109318). Bit-identity: the scores probe, 300
+parameter sets x 2 seeds, off against on, at avx2, and at sse4 / sse2 with the int8 gate at
+1 and at 2 (every mode tried), and at avx512 the same with both gates;
+`test_the_int8_tier_serves_floating_local_scores`.
+
+AVX-512 (solace, Tiger Lake under Gentoo, portage frozen, gcc 16.2 wheel built on cudak;
+2026-12-26). Bit-identity: the paths probe 150-300 parameter sets x 8 seeds and the scores
+probe, every hash equal off against on (with and without int16 Grid lanes); the route's
+tests 426 passed, the band / Grid / traceback / glocal files with the route on 743 passed.
+Score-only, 1 thread, the 36 cells: float32 1.43-7.36x, double 2.54-13.1x (protein L1000
+affine Global 1580 -> 10867, double 1293 -> 10947; DNA L10000 linear Global through the
+band 40002 -> 102315, double 7938 -> 103882). Global DNA paths through the band: L10000
+affine float32 11584 -> 23302, double 4299 -> 23262; linear 34237 -> 64777 / 7714 -> 66511;
+L400 affine 4885 -> 6366 / 3263 -> 6496. Hard gradients under `auto` (with int16 Grid
+lanes), off -> on, 1 thread: protein L100 affine 2.6-3.3x, L300 affine Global 1099 -> 4706
+(no floating Grid floor at this level, so the route's int16 code fill takes it), L600 1037
+-> 2382, L1000 1253 -> 3076, L3000 float32 1.00 (past int16's regimes) and double 2.4-2.7x;
+DNA L3000 affine 1.6-1.8x float32, 2.7-3.0x double; linear L600-L3000 1.1-1.3x float32,
+1.4-2.2x double; linear L100-L300 1.00 (the H table). 8 threads the same shape, double
+affine L600-L1000 2.4-3.1x. Best of three runs, no cell below 0.995 at 1 thread or 0.996 at
+8. Declining (learned-style parameters), 56 cells: 0.984-1.028, median 1.001.
 
 SSE4 (wloczykij, Piledriver, 1 thread, the score-only script; band cells apart): float32
 1.80-3.89x, double 3.33-6.59x (protein L1000 affine Global 602 -> 2340, double 397 ->
@@ -5604,10 +5694,11 @@ leaves it) or declines, in which case nothing has changed and the caller's own f
   past the pointer budget: there the band serves score-only calls and explicit
   `pointers` / `grid`; linear Global `auto` is Pointers-class throughout.
 - **Gates** (kept out of `GateTable`): `band_global` / `NWGRAD_BAND` 0 off, 1 the policy
-  (default on x86; 0 on AArch64, see below), 2 every Global problem at any length and
+  (the default at every level, AArch64 included since 2026-12-17: `kBandModeDefault`), 2 every Global problem at any length and
   width (the tests); `band_min_len` (300); `band_max_pct` (50: the band's cells against
-  the table's), times 0.4 for looked-up scores, times 0.6 for affine integer problems
-  under 1000 residues (the narrowed full fill is fast there); a path whose code table
+  the table's), times 0.4 for looked-up scores, times 0.6 for short affine integer
+  problems (the narrowed full fill is fast there; "short" per level and output since
+  2026-12-26, `band_affine_int_long`: below); a path whose code table
   leaves the cache with several workers is capped by share of the table and written with
   non-temporal stores ("Band paths with several workers" below; until 2026-12-25 a
   floating-type path declined outright past 32 MiB over the workers).  A process-wide predictor per (type, gap
@@ -5618,6 +5709,53 @@ leaves it) or declines, in which case nothing has changed and the caller's own f
   on wloczykij before this).  The probe itself must cost at most half the budget, a
   quarter with looked-up scores.  `_band_stats` counts; resetting it, or setting a band
   gate, clears the predictor.
+
+**The integer share, re-measured (branch `perf/band-int-budget`, 2026-12-26).** The 0.6
+share for affine integer problems applied under 1000 residues at every level, for scores
+and paths alike, from one score-only measurement on AVX2. Found through the float route:
+a float32 batch with integer parameters (floating budget, the same int16 lanes) outran the
+int32 class on the same pairs, 10689 against 7656 Mcell/s (L1000 paths), because the int32
+class had declined the band. `tools/bench_band_int.py` (int32, DNA 2 / -4, 4 + 2k, Global;
+five divergences from 5 % substitutions + 1 % + 1 % indels to 20 % + 6 % + 6 %; arms: band
+off, the compiled budget, `band_max_pct` 83, which times 0.6 is the whole budget), whole /
+reduced share, Mcell/s ratios:
+- nighthaven AVX2, 1 thread. Paths and hard gradients: L300 0.97-1.04 (int16 0.92), L400
+  1.08-1.46, L500 1.36-2.03, L600-L990 1.27-2.03. Scores: L300 0.78-0.89, L400 0.86-0.94,
+  L500 0.95-1.13, L600 1.03-1.23, L800 1.09-1.39, L990 1.23-1.46. 6 threads the same
+  shape (paths L400 0.98-1.46, scores L500 0.94-1.13, L600 1.03-1.22).
+- wloczykij SSE4 (8 int16 lanes: the full fill is slower against the band's cell), 1
+  thread: nothing loses from L300 up. Scores L300 1.00-1.12, L500 1.09-1.45, L990
+  1.53-1.98; paths L300 0.99-1.24, L400 1.12-1.68, L990 1.96-2.27.
+With the new default there (band off -> before -> after): scores L400 at 10 % + 2 % 2146 ->
+2147 -> 3144, L990 2361 -> 2394 -> 4434; paths L400 1207 -> 1175 -> 2060, L990 1188 -> 1331
+-> 2823; one cell below its "before": L300 scores at 15 % + 4 %, 0.95.
+- solace AVX-512 (Tiger Lake under Gentoo, portage frozen; 32 int16 lanes), 1 thread:
+  scores L300-L600 0.78-0.89 (the narrowed score kernel runs 11.8-15.8 Gcell/s there), L800
+  1.23-1.53, L990 1.38-1.59; paths L300 0.84-0.87, L400 0.93-1.12, L500 1.06-1.46, L600
+  1.20-1.43, L800-L990 1.38-1.96. 8 threads: scores L400 0.72-0.75, L600 0.79-0.89, L990
+  1.42-1.57; paths L400 0.90-1.20, L600 1.15-1.49, L990 1.73-1.99. With the limits below
+  compiled in (a second wheel, same host): scores L800 at 10 % + 2 % 11442 -> 18641, L990
+  11283 -> 19306; paths L500 5754 -> 8306, L990 5995 -> 12235; 8 threads L990 scores 71711 ->
+  108144, paths 39398 -> 68054. (The short score cells read 0.94-0.96 in that second run,
+  also where the band declines in both wheels; alternated, the wheels agree to 0.1 %: the
+  laptop's temperature.)
+- spot NEON (M1 under macOS, 8 int16 lanes), int16 and int32, 90 cells a run: 1 thread
+  L300-L500 0.97-1.93 (median 1.07), L600-L990 1.00-2.42 (10 % + 2 %: L600 scores 5131 ->
+  9974, paths 3029 -> 6423; L990 scores 6285 -> 13591, paths 4301 -> 8124); 4 threads
+  0.94-2.52 (median 1.14; the 0.94 is one L300 cell where both arms prove every pair). The
+  narrowed full fill is slow there (5.1 Gcell/s scores), so the band pays from L300.
+  (The band itself against no band on NEON, same run: L3000 at 5 % int32 score 5211 ->
+  29197, path 3974 -> 16608. It is on at every level: `kBandModeDefault` 1; the "off on
+  AArch64" in the adaptive-band section above predates that.)
+So `band_affine_int_long(level, path)`: AVX2 520 residues for scores, 350 for paths; the SSE
+levels and NEON 0 (no reduced share); AVX-512 700 for scores, 450 for paths. Results cannot change (the band is exact and its path is Pointers' own).
+With the new default, nighthaven, int32, band off -> before -> after, Mcell/s: paths L400
+at 10 % + 2 % 4733 -> 4740 -> 7267, L500 4249 -> 4258 -> 8681, L600 4281 -> 4357 -> 8804,
+L990 6339 -> 6311 -> 10430; scores L600 11746 -> 11017 -> 13728, L990 11394 -> 11388 ->
+17110; L300 and the L400-L500 scores as before.
+Not taken: a budget above 50 % for integer paths. At 100 % the band still wins at 20 % +
+6 % + 6 % (L400 1.09, L600 1.38, L990 1.06) and loses at 30 % + 8 % + 8 % (L400 0.94, L990
+0.92; scores 0.81-0.93): a crossover inside the fixtures' spread.
 
 **Exactness evidence.** `tests/Python/test_adaptive_band.py` (off / forced / policy:
 every type, both gap models, match and general matrices, rounding parameters, ties, the
@@ -5716,9 +5854,10 @@ of 3 % of the table, and the integer types, which had no rule, were losing on wi
   the 16 MiB threshold.  One thread: no rule; the band wins every cell (0.03-0.87).
   nighthaven suite 7883 passed, `fuzz_band.py 600` (sse2 / sse4 / avx2) 0 differ.
 
-**Not done / open** (TODO.md): AVX-512 and NEON untimed for the final kernel (spot, M1,
-the first int32-lane form only: linear L10000 1.9x, affine 3.0x, affine L1000 0.79 --
-hence off on AArch64); a batch's float32
+**Not done / open** (TODO.md): (AVX-512 and NEON, once listed here as untimed and the band
+as off on AArch64: both measured since, the band is on there -- the comment at
+`kBandModeDefault`, and "The integer share, re-measured" above for 2026-12-26's NEON and
+AVX-512 runs); a batch's float32
 score-only pairs under the inter-pair score kernel never reach the tier (L500-L1000
 affine float32: the shared kernel takes them first); splitting-Hirschberg paths; Local
 and the semi-global ends; a narrower code table (two bits a cell) for paths with many

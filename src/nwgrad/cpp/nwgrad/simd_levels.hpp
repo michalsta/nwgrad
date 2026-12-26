@@ -1063,6 +1063,42 @@ inline constexpr int kBandLookupPctOfMax = 40;
 // 0.83 / 0.65 / 0.57).
 inline constexpr int kBandAffineIntPctOfMax = 60;
 inline constexpr int kBandAffineIntLong = 1000;
+// Re-measured 2026-12-26 per level and output (`tools/bench_band_int.py`: int32, DNA 2 / -4,
+// 4 + 2k, Global, five divergences from 5 % + 1 % + 1 % to 20 % + 6 % + 6 %; the compiled
+// budget against band_max_pct 83, which times the share is the whole budget; time ratios
+// whole / reduced, the cells where both prove everything or nothing left out):
+//   nighthaven AVX2, 1 thread: paths and gradients L300 0.97-1.04 (int16 0.92), L400
+//   1.08-1.46, L500 1.36-2.03, L600-L990 1.27-2.03; scores L300 0.78-0.89, L400 0.86-0.94,
+//   L450 (at 80 %) 0.95-1.00, L500 0.95-1.13, L550 (at 80 %) 1.00-1.18, L600 1.03-1.23,
+//   L800 1.09-1.39, L990 1.23-1.46.  6 threads the same (paths L400 0.98-1.46, scores L500
+//   0.94-1.13, L600 1.03-1.22).
+//   wloczykij SSE4 (Piledriver, 8 int16 lanes: the full fill is slower against the band's
+//   cell), 1 thread: no cell loses from L300 up -- scores L300 1.00-1.12, L400 0.99-1.34,
+//   L500 1.09-1.45, L990 1.53-1.98; paths L300 0.99-1.24, L400 1.12-1.68, L990 1.96-2.27.
+//   solace AVX-512 (Tiger Lake, Gentoo, 32 int16 lanes), 1 thread: scores L300-L600
+//   0.78-0.89 (the narrowed score kernel runs 11.8-15.8 Gcell/s there), L800 1.23-1.53, L990
+//   1.38-1.59; paths L300 0.84-0.87, L400 0.93-1.12, L500 1.06-1.46, L600 1.20-1.43, L800-
+//   L990 1.38-1.96.  8 threads: scores L400 0.72-0.75, L600 0.79-0.89, L990 1.42-1.57; paths
+//   L400 0.90-1.20, L600 1.15-1.49, L990 1.73-1.99.
+// So the share applies under these lengths (min(m, n)) and nowhere at the SSE levels.
+inline constexpr int kBandAffineIntLongAvx2Score = 520, kBandAffineIntLongAvx2Path = 350;
+inline constexpr int kBandAffineIntLongAvx512Score = 700, kBandAffineIntLongAvx512Path = 450;
+inline int band_affine_int_long(int level, bool path) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    // NEON: none.  spot (M1, macOS, 2026-12-26), whole budget / reduced share, int16 and int32,
+    // scores, paths and hard gradients, five divergences: 1 thread L300-L500 0.97-1.93 (median
+    // 1.07), L600-L990 1.00-2.42 (10 % + 2 %: L600 score 5131 -> 9974, path 3029 -> 6423; L990
+    // 6285 -> 13591); 4 threads 0.94-2.52 (median 1.14).  The narrowed full fill is slow there
+    // (5.1 Gcell/s scores, 3.0-3.6 paths), so the band pays at every length.
+    (void)level; (void)path;
+    return 0;
+#else
+    if (level == static_cast<int>(SimdLevel::Avx2)) return path ? kBandAffineIntLongAvx2Path : kBandAffineIntLongAvx2Score;
+    if (level == static_cast<int>(SimdLevel::Sse4) || level == static_cast<int>(SimdLevel::Baseline)) return 0;
+    if (level == static_cast<int>(SimdLevel::Avx512)) return path ? kBandAffineIntLongAvx512Path : kBandAffineIntLongAvx512Score;
+    return kBandAffineIntLong;
+#endif
+}
 // A path on the band keeps one code byte per band cell.  A lone worker's floating-type
 // path declines past four times this many bytes (30 MB at 1 thread: band / full 0.62).
 inline constexpr std::size_t kBandFloatCodeBytes = std::size_t(32) << 20;
