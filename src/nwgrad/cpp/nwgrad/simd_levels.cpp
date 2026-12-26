@@ -759,11 +759,12 @@ int float_int_grid_regime(const JobT& J, int level, bool have16, bool have32, bo
     const FloatIntFacts<F>& f = float_int_facts(J.blk, J.nalpha, J.go_a, J.ge_a, J.go_b, J.ge_b);
     if (!f.ok) return 0;
     fp = &f;
-    bool allow16 = have16;
-#if !(defined(__aarch64__) || defined(_M_ARM64))
-    if (level == static_cast<int>(SimdLevel::Avx512)) allow16 = false;
-#endif
-    const int rg = float_int_regime(f, J.r1, J.c1, allow16, lo);
+    // int16 lanes at AVX-512 too.  (Kept out at first, on the int16 class's own record there:
+    // its Grid loses to hirschberg_pmax below ~1500 rows.  But what the route replaces is the
+    // FLOATING Grid, 1.0-1.5 Gcell/s for float32 at protein L600-L3000 on solace, against
+    // int16 Grid's 2.8-8.2.)
+    (void)level;
+    const int rg = float_int_regime(f, J.r1, J.c1, have16, lo);
     // float32 gains nothing from int32 lanes in Grid (the same width, and the lines'
     // conversions on top): nighthaven AVX2, protein L3000 (past int16's regimes), hard
     // gradient, routed / not: affine 0.89-0.98, linear Local 0.90.  Double does (1.36-1.92).

@@ -1075,10 +1075,14 @@ inline constexpr int kBandAffineIntLong = 1000;
 //   wloczykij SSE4 (Piledriver, 8 int16 lanes: the full fill is slower against the band's
 //   cell), 1 thread: no cell loses from L300 up -- scores L300 1.00-1.12, L400 0.99-1.34,
 //   L500 1.09-1.45, L990 1.53-1.98; paths L300 0.99-1.24, L400 1.12-1.68, L990 1.96-2.27.
+//   solace AVX-512 (Tiger Lake, Gentoo, 32 int16 lanes), 1 thread: scores L300-L600
+//   0.78-0.89 (the narrowed score kernel runs 11.8-15.8 Gcell/s there), L800 1.23-1.53, L990
+//   1.38-1.59; paths L300 0.84-0.87, L400 0.93-1.12, L500 1.06-1.46, L600 1.20-1.43, L800-
+//   L990 1.38-1.96.  8 threads: scores L400 0.72-0.75, L600 0.79-0.89, L990 1.42-1.57; paths
+//   L400 0.90-1.20, L600 1.15-1.49, L990 1.73-1.99.
 // So the share applies under these lengths (min(m, n)) and nowhere at the SSE levels.
-// AVX-512 keeps kBandAffineIntLong for both: unmeasured there, and its full fill has 32
-// lanes.
 inline constexpr int kBandAffineIntLongAvx2Score = 520, kBandAffineIntLongAvx2Path = 350;
+inline constexpr int kBandAffineIntLongAvx512Score = 700, kBandAffineIntLongAvx512Path = 450;
 inline int band_affine_int_long(int level, bool path) noexcept {
 #if defined(__aarch64__) || defined(_M_ARM64)
     (void)level; (void)path;
@@ -1086,6 +1090,7 @@ inline int band_affine_int_long(int level, bool path) noexcept {
 #else
     if (level == static_cast<int>(SimdLevel::Avx2)) return path ? kBandAffineIntLongAvx2Path : kBandAffineIntLongAvx2Score;
     if (level == static_cast<int>(SimdLevel::Sse4) || level == static_cast<int>(SimdLevel::Baseline)) return 0;
+    if (level == static_cast<int>(SimdLevel::Avx512)) return path ? kBandAffineIntLongAvx512Path : kBandAffineIntLongAvx512Score;
     return kBandAffineIntLong;
 #endif
 }

@@ -595,10 +595,16 @@ at `grid_float_min_rows`). Taking it needs the one-thread `grid_own` budget rule
 through L500 (0.65-0.74). Worth 10-20 % on double linear batches of 400-512 residues with
 several threads.
 
-- **The band's integer share on AVX-512** (2026-12-26). `band_affine_int_long` keeps the 0.6
-  share under 1000 residues there for scores and paths; AVX2 (520 / 350) and SSE (none) were
-  re-measured, AVX-512 not (solace off). `tools/bench_band_int.py 1` and `8`, then set the
-  level's two lengths.
+- **int16 Global `auto` on AVX-512 picks the slowest of three** (solace, 2026-12-26, int16
+  class, Global affine paths, own fills, Mcell/s, 1 thread; `tools/bench_int16_floor.py`
+  with `LD` / `LP`). `auto` is `hirschberg_pmax` below 2500 rows (`kInt16GridMinRows512`):
+  DNA L700 / L990 / L1500 / L2000 / L2400 3609 / 3967 / 3660 / 3880 / 3635. Explicit Grid:
+  2925 / 3178 / 6798 / 8046 / 7546. Explicit Pointers: 5780 / 5980 / 5897 / 5275 / 3786.
+  Protein the same shape (L700 2969 / 2799 / 5732, L1500 3097 / 6038 / 5854, L2000 3376 /
+  7222 / 5075); 8 threads the same ratios. So: Grid from ~1300 rows (1.8-2.1x), and
+  Pointers from the cutoff to there (1.5-1.6x), which needs a pointer budget for int16
+  Global at this level (`run_tb_`). And Grid's path is band-eligible (DNA at 10 %: 14902-
+  18544 from L1500). Tie paths change, as PR #91's do on AVX2: the owner's call.
 
 - **The floating types' Grid floor is wrong for integral parameters** (2026-12-26). With the
   float route for paths, a float32 / double pair with integer parameters runs the int16
