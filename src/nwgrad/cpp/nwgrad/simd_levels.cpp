@@ -775,10 +775,19 @@ int band_run(BandReq& q, double& score) {
     const double L = static_cast<double>(m) + n;
     const double vmax = (L + 2) * amax;
     double E = 0.0;
+    // Floating T with integral parameters inside the type's exact integers: T's own lanes
+    // then compute exact integers, so INTEGER lanes compute the same values, hence the same
+    // comparisons, codes and score (the float route's argument; float_int_score above).
+    // The fills below run int16 saturating lanes where the score proves them, else int32
+    // lanes; the widths' proof is unchanged (E = 0 either way).  A zero score is taken
+    // again in T's lanes at the end: its sign is theirs.
+    bool fint = false;
     if constexpr (std::is_floating_point_v<T>) {
         const double exact = std::is_same_v<T, float> ? 16777216.0 : 9007199254740992.0;
         if (!(integral && vmax < exact))
             E = (4 * L + 16) * static_cast<double>(std::numeric_limits<T>::epsilon()) * vmax;
+        else
+            fint = float_int_on();
     } else {
         if (!(vmax < 4503599627370496.0)) return decline();
     }
@@ -815,8 +824,9 @@ int band_run(BandReq& q, double& score) {
     // Integers: saturating int16 lanes where the score proves the run (see above the
     // namespace: "INT16 LANES").  Gpos: the most any path gains.
     bool sat16 = false;
+    bool fint32 = false;    // floating T, integral parameters: int32 lanes (their quarter rule holds)
     double gpos = 0.0;
-    if constexpr (std::is_integral_v<T>) {
+    if (std::is_integral_v<T> || fint) {
         double ga = 0.0, gb = 0.0;
         for (std::size_t c = 0; c < N; ++c) {
             if (ca[c]) ga += static_cast<double>(ca[c]) * std::max(ra[c], 0.0);
@@ -825,6 +835,11 @@ int band_run(BandReq& q, double& score) {
         gpos = std::min(ga, gb);
         sat16 = gpos <= 32766.0 && amax <= 32767.0 && level_kernels(q.backend).band_i16 != nullptr &&
                 (sizeof(T) > 2 || q.sat);
+        if (fint) {
+            fint32 = (L + 2 + 64) * amax <= static_cast<double>(nw_int_cap<int32_t>) &&
+                     level_kernels(q.backend).band_i32 != nullptr;
+            fint = sat16 || fint32;
+        }
     }
     if (std::is_same_v<T, int16_t> && q.sat && !sat16) return decline();   // the plain kernel cannot run it
 
@@ -836,7 +851,9 @@ int band_run(BandReq& q, double& score) {
     for (std::size_t c = 0; c < N; ++c) if (ca[c]) { if (nla < 8) la[nla++] = static_cast<unsigned char>(c); ++nla_all; }
     const int subk = (two_valued && have_match && have_mis) ? 1 : (nla_all <= 8 ? 2 : 0);
     if (subk == 0 && mode != 2) max_frac *= kBandLookupPctOfMax / 100.0;
-    if (std::is_integral_v<T> && !q.linear && mn < kBandAffineIntLong && mode != 2)
+    // (Score-only with integral floating parameters: what a decline falls back to is the
+    //  float route's integer kernel, so the integer types' budget is the right one.)
+    if ((std::is_integral_v<T> || (fint && q.hops == nullptr)) && !q.linear && mn < kBandAffineIntLong && mode != 2)
         max_frac *= kBandAffineIntPctOfMax / 100.0;
     // The probe must be cheap against what it can save: at most half the budget, a quarter
     // when its scores are looked up (that band cell runs 3-5x slower).
@@ -848,8 +865,13 @@ int band_run(BandReq& q, double& score) {
         if constexpr (std::is_same_v<K, T>) bk = blk;
         else {
             kblk.resize(N * N);
-            for (std::size_t k = 0; k < N * N; ++k)
-                kblk[k] = static_cast<K>(std::clamp<double>(static_cast<double>(blk[k]), -32767.0, 32767.0));
+            // (int16 lanes: |score| <= 32767 on the letters present, the clamp only meets
+            //  letters that are not; int32 lanes, a floating T's: integers within their range)
+            const double klim = std::is_same_v<K, int16_t> ? 32767.0 : static_cast<double>(nw_int_cap<int32_t>);
+            for (std::size_t k = 0; k < N * N; ++k) {
+                const double v = static_cast<double>(blk[k]);
+                kblk[k] = static_cast<K>(v == v ? std::clamp<double>(v, -klim, klim) : 0.0);
+            }
             bk = kblk.data();
         }
         BandJob<K> job{};
@@ -900,13 +922,14 @@ int band_run(BandReq& q, double& score) {
     };
     // A fill whose result is exact: int16 lanes when the score clears the test, else T's own.
     auto fill = [&](int ww, bool codes) -> double {
-        if constexpr (std::is_integral_v<T>) {
-            if (sat16) {
-                const double s16 = fill_k.template operator()<int16_t>(ww, codes, true);
-                if (s16 > (codes ? 2.0 : 1.0) * gpos - 32768.0) return s16;
-                if (std::is_same_v<T, int16_t>) return -1e300;   // (a saturating-regime int16 problem: no plain run)
-                sat16 = false;                                  // this problem's scores sit too low: T's lanes from here on
-            }
+        if (sat16) {
+            const double s16 = fill_k.template operator()<int16_t>(ww, codes, true);
+            if (s16 > (codes ? 2.0 : 1.0) * gpos - 32768.0) return s16;
+            if (std::is_same_v<T, int16_t>) return -1e300;   // (a saturating-regime int16 problem: no plain run)
+            sat16 = false;                                  // this problem's scores sit too low: wider lanes from here on
+        }
+        if constexpr (std::is_floating_point_v<T>) {
+            if (fint32) return fill_k.template operator()<int32_t>(ww, codes, false);
         }
         return fill_k.template operator()<T>(ww, codes, false);
     };
@@ -938,6 +961,11 @@ int band_run(BandReq& q, double& score) {
         return decline();
     }
     if (sfin == -1e300) return decline();
+    if (fint && sfin == 0.0) {   // the sign of a zero is the floating lanes' own
+        sat16 = fint32 = false;
+        sfin = fill(w_final, want_path);
+        if (sfin == -1e300) return decline();
+    }
     if (counting) {
         st.proved.fetch_add(1, std::memory_order_relaxed);
         st.last_w.store(w_final, std::memory_order_relaxed);
