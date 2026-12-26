@@ -478,7 +478,10 @@ bool float_int_score(ScoreJob<F>& job, int level) {
     };
     if (plain16) run16(false);
     else {
-        const bool proof_first = prove && lin && segs16 >= kScoreInt16pLinearFirstSegs;
+        // (48 segments, not the integer engine's 64: nighthaven, AVX2, L1000 = 63 segments,
+        // linear Local / Glocal, the proving kernel against the saturating one: DNA 14900 /
+        // 19400 against 11700 / 13400 Mcell/s, protein Glocal 14900 against 13500.)
+        const bool proof_first = prove && lin && segs16 >= 48;
         if (proof_first) run_proof();
         if (!have && sat16) run16(true);
         if (!have && prove && !proof_first) run_proof();
