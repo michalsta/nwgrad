@@ -613,3 +613,16 @@ several threads.
   It needs the aligner to know (a flag per params from the batch, or a per-thread
   predictor fed by the route: Grid and Pointers return the same path, so a stale guess
   costs time only). An engine change: the placement protocol applies.
+  No lever outside the engine does it: `grid_float_min_rows` is one value for both types,
+  both gap models and every level (switching it off would send linear double pairs back to
+  the unrouted H table: L300 3695 -> 2128), and the wrapper taking every base block at one
+  segment lost (AGENTS.md).
+  **The complete form is narrowing, not routing**: a float32 / double aligner with integral
+  parameters handing its fill to an int16 aligner, as `narrow_viterbi_` does for int32.
+  That reaches the int32 class's own speeds, which the wrappers do not: protein L300 affine
+  Global hard gradient, nighthaven, Mcell/s: float32 unrouted 1208, routed 1781, the int32
+  class 5462 (its narrowed run takes the int16 Scores fill and walks its own tables);
+  linear L300 2980 (H table, unrouted) against 5739. It instantiates int16 aligners in the
+  float engine units: a large engine change (unit sizes, inlining budgets, placement), the
+  owner's call. Until then a caller with integer parameters gets those speeds from the
+  integer classes.
