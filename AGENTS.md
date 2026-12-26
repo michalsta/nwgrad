@@ -5643,6 +5643,9 @@ reduced share, Mcell/s ratios:
 - wloczykij SSE4 (8 int16 lanes: the full fill is slower against the band's cell), 1
   thread: nothing loses from L300 up. Scores L300 1.00-1.12, L500 1.09-1.45, L990
   1.53-1.98; paths L300 0.99-1.24, L400 1.12-1.68, L990 1.96-2.27.
+With the new default there (band off -> before -> after): scores L400 at 10 % + 2 % 2146 ->
+2147 -> 3144, L990 2361 -> 2394 -> 4434; paths L400 1207 -> 1175 -> 2060, L990 1188 -> 1331
+-> 2823; one cell below its "before": L300 scores at 15 % + 4 %, 0.95.
 So `band_affine_int_long(level, path)`: AVX2 520 residues for scores, 350 for paths; the SSE
 levels 0 (no reduced share); AVX-512 the old 1000 for both (unmeasured, and its full fill
 has 32 lanes). Results cannot change (the band is exact and its path is Pointers' own).

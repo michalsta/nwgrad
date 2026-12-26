@@ -622,3 +622,13 @@ several threads.
   float engine units: a large engine change (unit sizes, inlining budgets, placement), the
   owner's call. Until then a caller with integer parameters gets those speeds from the
   integer classes.
+
+- **The int8 inter-pair score tier loses at the SSE2 level** (found 2026-12-26, on main
+  `f4a8acc`; nighthaven with the level forced, `tools/bench_int.py --isa sse2 sse4`, miRNA
+  22 x 50 Local affine score-only, us a pair). SSE2: 0.936 with the tier (the default),
+  0.275 with `NWGRAD_INTER_INT8=0`, float32 0.536: 3.4x slower, for int16, int32 and int64
+  alike. SSE4: 0.109 with it, 0.206 without (it wins 1.9x). SSE2 has no signed byte max,
+  no byte blend and no byte shuffle. Protein L200 is untouched (not on this path). The
+  fix is one level test in `BatchEngine::inter8_call_` (mode 1 only, so the tests' mode 2
+  still runs the SSE2 kernel), or a faster SSE2 kernel (biased unsigned bytes: `pmaxub`
+  exists). Left: it is an engine edit for a level only pre-SSE4.2 processors run.
