@@ -1658,6 +1658,17 @@ struct Aligner {
                 // Grid 2776, the int32 class 4125).
                 if constexpr (GM == GapModel::Linear)
                     if (m_ > hb_cutoff_ && run_tb_() == TracebackMode::Grid && grid_ok_(level_kernels(backend))) return false;
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+                // AVX-512, affine Local, long pairs: the floating fill stays.  float32 past
+                // hb_cutoff never gained (its Pointers fill, dense codes at 16 lanes, against
+                // int16's one-byte table), double lost at L2000.  solace, paths, narrowed /
+                // floating, 1 and 8 threads: float32 L600 1.00 / 0.95, L1000 1.00 / 0.92, L1500
+                // 0.83 / 0.83, DNA L2000 0.78 / 0.82; double L600 2.19 / 2.00, L1000 1.87 /
+                // 1.76, L1500 1.04 / 1.06, DNA L2000 0.66 / 0.71.  AVX2 gains throughout
+                // (nighthaven, L600-L2000: 1.17-1.47).
+                if constexpr (GM == GapModel::Affine && AM == AlignMode::Local)
+                    if (backend == static_cast<int>(SimdLevel::Avx512) && m_ > (sizeof(T) == 4 ? hb_cutoff_ : 1500)) return false;
+#endif
             } else {
                 const std::size_t nn = static_cast<std::size_t>(nalpha_) * nalpha_;
                 sc.blk.resize(nn);
