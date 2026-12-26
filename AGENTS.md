@@ -4768,6 +4768,20 @@ all integers now NARROWS, as int32 does to int16:
   with the int8 tier in front for score-only calls, exactly as an int32 batch's do. A pair
   the groups leave out runs its own fill, which narrows (linear too for floating T: its
   shared fill is the floating one, protein L100 linear path 1675 against 2231).
+- **Three places where the floating kernels are kept**, each from a measured loss:
+  (1) *score-only, alphabets over 8*: a pair no int16 group takes runs T's shared floating
+  score kernel up to `float_shared_score_cells_(level)` cells and its own score (the route's
+  integer kernels) above; a pair joins an int16 group only if int16's score gate would take
+  it alone (`float_rows_narrow_ok_`). Without it the plan sent short protein pairs to their
+  own score, 0.44-0.77 of the shared kernel at L40-L80 on AVX-512 (16 float lanes), 0.74-0.93
+  on AVX2 at L40-L60, 0.44-0.78 at sse4 L30-L50. Caps: AVX-512 float32 11000 cells / double
+  5000; AVX2 4500 / 3000; SSE 4500 / 2000.
+  (2) *float32 linear, AVX-512, alphabets over 8, up to 13000 cells* (~L110): the pair keeps
+  T's shared fill (`float_linear_keeps_shared_`); narrowed own / shared there was L80 0.83,
+  L100 0.90, L120 1.03.
+  (3) *past `hb_cutoff`*, where the floating type's `auto` is Grid: the narrowed run takes
+  Grid too (as int32 does). On int16's Pointers table instead, AVX-512 at 8 threads read
+  0.944 on L1000 affine Local paths.
 - **Exactness.** With integral parameters every value the floating fill forms is an integer
   of magnitude at most (m + n + 66) * step_max; while that is within the type's exact
   integers (2^24 float32, 2^53 double: `nw_float_exact`) the floating arithmetic is exact, so
@@ -4814,6 +4828,25 @@ the short pairs, 1.00 where the float route already served it (min 0.988). 6 thr
 paths / gradients median 1.5 (float32) and 1.9-2.0 (double), min 1.02; scores to 4.3x / 8.2x.
 What is left against the integer classes: protein L100 score-only (3350 against 4595: the
 own-fill score runs the route's wrapper, not a narrowed score kernel).
+Re-run on the final head (`894ca2e`, against main `bdef6b9`): the same medians (float32
+paths 1.71, gradients 1.74; double 2.36 / 2.39), min 0.994 at 1 thread; 6 threads paths 1.51 /
+1.95, min 0.989, score-only min 0.959 (DNA L300 linear Local double, one cell).
+**Lengths** (one binary, `NWGRAD_FLOAT_NARROW=0` against on, AVX2, protein L30-L200 and DNA
+L40 / L150; score-only, then the least path and gradient ratio of the row): float32 affine
+1.42-1.52 at L30, 1.00 at L50-L60, 1.13-2.14 at L80-L140, paths >= 1.41; linear score 1.00
+from L50, paths >= 1.15; double paths >= 1.52. Long pairs (L600-L2000): paths 1.08-1.47
+(affine), 1.00 linear (left to the route), nothing under 0.99 -- but **DNA L600 linear
+Global score-only at 6 threads 0.76** (both types; 1.10-1.12 at 1 thread): the benchmark's
+120 pairs are 8 int16 groups for 6 workers where the float batch had 120 tasks. The integer
+classes have always scheduled so; TODO.md.
+**AVX-512** (solace, Tiger Lake, Gentoo, portage frozen; one binary, off against on; 56
+cells): float32 1 thread score median 1.75, paths 1.67, gradients 1.61; double 3.09 / 2.27 /
+2.18; 8 threads float32 paths 1.34, double 1.80. Protein lengths L40-L200 after the three
+rules above, score / path: float32 affine Local 0.97/1.17, 1.01/1.34, 0.98/1.20, 1.01/0.95
+(L100), 1.28/1.14, 1.37/1.25, 1.76/1.56; linear 0.96-1.00 / 0.99-1.26 to L100, then up to
+2.5; double paths 1.02-3.96. Left: **float32 protein L100 affine Local paths 0.95** (1
+thread; 1.05 at 8), where 16 float lanes of the shared fill still edge the narrowed own
+fill; one length, not gated.
 **Controls** (the same harness): the float classes with a non-integral open (narrowing
 declines), 168 cells, branch / main median 1.000, 0.962-1.024; the integer classes, 168 cells,
 median 0.999, 0.915-1.035 -- the low one is DNA L1000 linear Local int16, a cell that is
@@ -4826,8 +4859,13 @@ units now instantiate the int16 / int32 aligners too, so the integer units' code
 `tests/Python/test_float_narrow.py`: both float classes, both gap models, three modes, every
 traceback, both fills, 1 and 3 threads, `set_params` between integral and non-integral
 parameters, kept paths, gradients, weighted sums, guides, a banded step): SAME on wloczykij
-(sse4, sse2: 12 runs of 60 batches), nighthaven (avx2: 9 runs); `fiprobe3.py` (single pairs,
-own fills) SAME at each. A wheel built on wloczykij does not load elsewhere (TBM instructions
+(sse4, sse2: 12 runs of 60 batches), nighthaven (avx2: 18 runs), cudak (sse4, sse2: 14),
+solace (avx512, avx2: 14); `fiprobe3.py` (single pairs, own fills) SAME at each. cudak, the
+merged head: the suite 7714 passed (it pins the switch off); with `NWGRAD_FLOAT_INT=1`
+7697 passed and 9 failed, every one an assertion on a float batch's plan or byte budget
+(`test_cache_budget` x2, `test_inter_regroup` x4, `test_tuning` x2, `test_int8`'s predictor
+count); `tools/fuzz_ab.py` against main 300 seeds off + 300 on, 0 differ; ctest 19 / 19.
+solace at avx512: the float, grid, fill, traceback and plan test files, 1262 passed. A wheel built on wloczykij does not load elsewhere (TBM instructions
 from its natively built system libraries): wheels for other hosts come from cudak.
 
 ### The soft path: scaled probability space (2026-10-05)

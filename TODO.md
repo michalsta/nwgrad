@@ -621,5 +621,12 @@ several threads.
   the int32 class's 4595 Mcell/s): a narrowed `compute_score` would close it. (3) The
   streaming `align()` has no narrow groups (as for the integer classes). (4) The integer
   classes' linear `auto` past hb_cutoff loses 2-4 % to the float route's int16-lane Grid
-  (L1000: 5128 against 5321): int32 linear `auto` could take that Grid too.
+  (L1000: 5128 against 5321): int32 linear `auto` could take that Grid too. (5) AVX-512,
+  float32 protein ~L100 affine Local paths: 0.95 of the unnarrowed shared fill at 1 thread
+  (solace; L80 1.20, L120 1.14): one length, ungated. (6) **Few groups, many threads**: a
+  small batch of long pairs in int16 groups gives the workers fewer tasks than pairs -- DNA
+  L600 linear Global score-only, 120 pairs, 6 threads on nighthaven: 0.76 of the float
+  batch's own scores (1.10 at 1 thread). True of the integer classes since they had groups;
+  `inter_plan_cut` splits only GATED groups by a thread's share. A rule on the share of
+  every score-only group past ~2^17 cells a pair would cover both.
 
