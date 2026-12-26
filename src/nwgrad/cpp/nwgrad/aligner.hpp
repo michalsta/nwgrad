@@ -1325,7 +1325,17 @@ struct Aligner {
             job.ge_b = static_cast<N>(params_->gap_extend_b);
             job.local = AM == AlignMode::Local ? 1 : (AM == AlignMode::Glocal ? 2 : 0);
             job.variant = score_variant_env();
+            // The narrower type's own gate.  (Until 2026-12-26 this read
+            // `lin && score_linear_env()`, which is false with the variable unset: every
+            // narrowed linear score ran the zero-open affine kernel, 0.79-0.86 of the
+            // one-row kernel's speed from ~L250 on AVX2.  The same score either way.)
+            // AArch64 keeps the old expression until it is timed there: its skip window
+            // above was measured against the affine route.
+#if defined(__aarch64__) || defined(_M_ARM64)
             job.linear = lin && score_linear_env();
+#else
+            job.linear = lin && (Aligner<GM, AM, AB, N>::linear_score_one_row(backend, n_));
+#endif
             job.buf = &sc.buf;
             fn(job);
             out = static_cast<double>(job.score);
