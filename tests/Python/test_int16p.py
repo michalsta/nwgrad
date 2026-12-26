@@ -225,6 +225,21 @@ def test_default_takes_what_the_a_priori_bound_refuses():
         assert E._score16_stats() == (0, 0), fn
 
 
+def _settle_rebase_backoff(fn, *args):
+    # The rebased kernel's back-off is per thread and problem type and outlives a test: a
+    # failed proof leaves up to 255 problems of the type that skip the tier (the last phase
+    # of the test below ends with four still owed).  Run a problem that only the rebased
+    # kernel proves until the tier sends it there DIRECTLY -- one run, no failure -- which
+    # it does only with nothing owed.  (A plain failure followed by the rebased run, (2, 1),
+    # does not pass through the back-off and proves nothing about it.)
+    E._score16_stats(True)
+    for _ in range(600):
+        fn(*args)
+        if E._score16_stats(True) == (1, 0):
+            return
+    raise AssertionError("the rebased kernel never ran directly")
+
+
 def test_the_predictor_holds_off_after_a_failed_proof():
     if not (SIMD and DEFAULT_ON):
         pytest.skip("the int16 proving tier is off by default at this level")
@@ -234,6 +249,7 @@ def test_the_predictor_holds_off_after_a_failed_proof():
     p = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet=DNA), 80.0, 40.0, 80.0, 40.0)
     a = "".join(rng.choice(list(DNA), 1200))
     u = "".join(rng.choice(list(DNA), 1200))
+    _settle_rebase_backoff(nwgrad.sw_score_affine_int32, a, a, p)
     with _tuning.override(score_int16=2):
         nwgrad.sw_score_affine_int32(a, u, p)                    # a low score re-arms the predictor
     nwgrad.sw_score_affine_int32(a, u, p)
@@ -256,6 +272,7 @@ def test_the_predictor_holds_off_after_a_failed_proof():
         want_u = nwgrad.nw_score_affine_int32(a, u, p2)
         want_r = nwgrad.nw_score_affine_int32(*r, p2)
     assert want_u <= 12000 - 32768 < want_r
+    _settle_rebase_backoff(nwgrad.nw_score_affine_int32, a, u, p2)
     with _tuning.override(score_int16=2):
         nwgrad.nw_score_affine_int32(*r, p2)
     nwgrad.nw_score_affine_int32(*r, p2)                         # a small rate: armed
@@ -278,6 +295,15 @@ def test_the_predictor_holds_off_after_a_failed_proof():
         assert nwgrad.nw_score_affine_int32(a, u, p3) == want_h
         seen.append(E._score16_stats(True))
     assert seen == [(2, 2), (0, 0), (1, 1), (0, 0), (0, 0), (0, 0), (1, 1), (0, 0), (0, 0), (0, 0)]
+
+
+def test_the_predictor_test_does_not_depend_on_what_ran_before():
+    # CI (an AVX-512 runner, the backend sweep) met the test above with its own previous
+    # round's back-off still owed on the thread: (9, 1) runs where it expects (11, 1).
+    if not (SIMD and DEFAULT_ON):
+        pytest.skip("the int16 proving tier is off by default at this level")
+    test_the_predictor_holds_off_after_a_failed_proof()
+    test_the_predictor_holds_off_after_a_failed_proof()
 
 
 def test_long_linear_rows_come_first_for_every_type():
