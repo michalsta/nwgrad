@@ -197,6 +197,17 @@ bool score8_own_impl(const Score8Req& q) {
 // gain at most min(sum_i rmax(a_i), sum_j cmax(b_j)), rmax / cmax the largest
 // non-negative score in a residue's row / column of the block -- for related proteins
 // about half of min(m, n) * smax_pos, which is what brings BLOSUM62 at L3000 under 32766.
+// Process-wide, per problem type: the plain kernel last failed where the rebased one then
+// proved the score, so the type's next problems go to the rebased kernel at once.  The
+// predictor (Score16Pred) is per thread and a batch call's workers are fresh threads:
+// without this every worker of every call paid the plain kernel's failed run first
+// (nighthaven, 6 threads, protein L10000 Local: 21700 Mcell/s against 43300 for Global).
+// Cleared when a problem so routed turns out to have fitted the plain kernel.
+static std::atomic<unsigned char>& score16_rb_first(int key) noexcept {
+    static std::atomic<unsigned char> v[18];
+    return v[key];
+}
+
 int score16_try_impl(const Score8Req& q, int& score) {
     const int mode = q.mode;
     if (q.m < 1 || q.n < 1) return 0;
@@ -276,6 +287,7 @@ int score16_try_impl(const Score8Req& q, int& score) {
             if (!rb_ok) return -1;
             rebase = true;
         }
+        if (!rebase && rb_ok && score16_rb_first(q.key).load(std::memory_order_relaxed)) rebase = true;
         if (rebase && rb_mode != 2 && pr.rb_skip[q.key]) { --pr.rb_skip[q.key]; return -1; }
     }
     Score16Job job{};
@@ -299,12 +311,13 @@ int score16_try_impl(const Score8Req& q, int& score) {
             if (job.overflow) st.overflows.fetch_add(1, std::memory_order_relaxed);
         }
     };
+    bool plain_failed = false;
     if (!rebase) {
         fn(job);
         count();
-        if (job.overflow && rb_ok) rebase = true;   // the plain kernel could not hold it: the rebased one may
+        if (job.overflow && rb_ok) rebase = plain_failed = true;   // the plain kernel could not hold it: the rebased one may
     }
-    if (rebase && (job.overflow || job.rebase == 0)) {
+    if (rebase) {
         job.rebase = rb_rows;
         job.gain = static_cast<int>(std::min<long long>(gb, std::numeric_limits<int>::max()));   // B's side of its bound
         job.overflow = 0;
@@ -313,6 +326,13 @@ int score16_try_impl(const Score8Req& q, int& score) {
         if (mode == 1) {
             if (job.overflow) pr.rb_skip[q.key] = pr.rb_pen[q.key] = static_cast<unsigned char>(std::min(2 * pr.rb_pen[q.key] + 1, 255));
             else              pr.rb_pen[q.key] = 0;
+            if (rb_mode != 2 && !job.overflow) {
+                // Would the plain kernel have held this one (with a margin)?
+                const bool fits = local ? job.score < 29000
+                                        : (gain <= 32766 && static_cast<long long>(job.score) > gain - 29000);
+                if (plain_failed) score16_rb_first(q.key).store(1, std::memory_order_relaxed);
+                else if (fits)    score16_rb_first(q.key).store(0, std::memory_order_relaxed);
+            }
         }
     }
     if (job.overflow) return mode == 2 ? 0 : -1;
