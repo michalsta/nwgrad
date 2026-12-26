@@ -42,6 +42,10 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 
 ### Changed defaults (results can differ from 0.7)
 
+- **int16 Global `traceback="auto"` at 513-999 rows on AVX2 runs Grid** (it kept
+  `hirschberg_pmax` below 1000 rows there). Scores are identical; where alignments tie the
+  path is now `traceback="pointers"`' one. 1.16-1.85x on DNA, 1.38-1.58x on protein, and
+  the adaptive band can now serve such pairs (to 3x).
 - **`traceback="auto"` now gives the exact optimum, Pointers' path, for affine
   alignments in float32 and float64.** Long pairs now run the new `"grid"` traceback
   (below). Local pairs of up to 2²⁵ cells (about 5800 × 5800) run as `"pointers"`,
@@ -91,6 +95,8 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   the result can be proven exact, and rerun wider otherwise, so scores never change.
   This is on by default for Local mode on x86 and off on ARM64. The batch inter-pair
   kernel has an int8 tier for alphabets of up to 8 letters and pairs up to 127 long.
+  At the SSE2 level int16 and int32 batches skip the inter-pair int8 tier (it was 3.4-4.4x
+  slower there than the int16 groups; SSE2 has no signed byte max or byte blend).
 - **int16 score-only lanes for long integer problems.** A long int32 / int64 score-only
   problem that is past int16's up-front bound (BLOSUM62 from about 2300 residues, DNA
   at 10000) now runs in 16-bit lanes where the result can be proven exact afterwards,
