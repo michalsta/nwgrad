@@ -349,7 +349,17 @@ TEST_CASE("auto takes Grid for integer T where it splits", "[grid][traceback]") 
         const bool c16grid = simd;
         const bool g16grid = simd && !is_avx512(kern);
         Aligner<GapModel::Affine, AlignMode::Global, AlignBand::Full, int16_t> g16, g16p;
-        run(g16, TracebackMode::Default, kern, A, B); run(g16p, TracebackMode::Pointers, kern, A, B);
+        {
+            // The adaptive band off for this run: it takes a Pointers-class Global pair of this
+            // length and leaves its path as Grid does (ran_grid() true), which would hide the
+            // AVX-512 rule (CI's AVX-512 runner, 2026-12-26).
+            struct BandOff {
+                int64_t was = band_gates()[0].exchange(0, std::memory_order_relaxed);
+                ~BandOff() { band_gates()[0].store(was, std::memory_order_relaxed); }
+            } band_off;
+            run(g16, TracebackMode::Default, kern, A, B);
+        }
+        run(g16p, TracebackMode::Pointers, kern, A, B);
         REQUIRE(g16.ran_grid() == g16grid);
         REQUIRE(g16.score() == g16p.score());
         if (simd) REQUIRE(g16.alignment() == g16p.alignment());
