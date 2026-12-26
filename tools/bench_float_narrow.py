@@ -30,6 +30,10 @@ PD = nwgrad.AlignParams(nwgrad.SubstMatrix(dm, alphabet="ACGT"), 4.0 + f, 2.0, 4
 PP = nwgrad.AlignParams(MT.BLOSUM62, 11.0 + f, 1.0, 11.0 + f, 1.0)
 FIX = [("mirna22x50", "ACGT", 22, 50, 20000, PD), ("dna100", "ACGT", 100, 100, 3000, PD), ("dna300", "ACGT", 300, 300, 600, PD),
        ("prot100", AA, 100, 100, 3000, PP), ("prot300", AA, 300, 300, 600, PP), ("dna1000", "ACGT", 1000, 1000, 60, PD), ("prot1000", AA, 1000, 1000, 60, PP)]
+import os
+if os.environ.get("FNB_L"):   # e.g. FNB_L="prot:60,prot:140,dna:200": square fixtures of these lengths instead
+    FIX = [(f"{a}{L}", AA if a == "prot" else "ACGT", int(L), int(L), max(40, 30000000 // (int(L) ** 2) // 10), PP if a == "prot" else PD)
+           for a, L in (x.split(":") for x in os.environ["FNB_L"].split(","))]
 CLS = {"int": (("f32", nwgrad.SeqPairBatch), ("f64", nwgrad.SeqPairBatchDouble)), "frac": (("f32", nwgrad.SeqPairBatch), ("f64", nwgrad.SeqPairBatchDouble)),
        "icls": (("i16", nwgrad.SeqPairBatchInt16), ("i32", nwgrad.SeqPairBatchInt32))}[kind]
 for name, alpha, la, lb, n, P in FIX:

@@ -1457,6 +1457,31 @@ private:
         const size_t nn = static_cast<size_t>(o.p.matrix.size()) * o.p.matrix.size();
         return size() != 0 && ca_.size() * cb_.size() >= kFloatNarrowCellsPerEntry * nn * size();
     }
+    // Floating T, a score-only narrow group that NI's gate refused (alphabets over 8): its pairs
+    // run T's shared score kernel up to this many cells a pair, their own score (the float
+    // route's integer kernels) above.  For an integer T the own score is the narrowed kernel
+    // at every size; for a floating one the route's wrapper loses to the shared floating
+    // kernel on short pairs.  solace (AVX-512), protein, own / shared time: float32 L40 0.44-
+    // 0.53, L60 0.60, L80 0.73-0.77, L100 0.91-0.98, L120 1.11-1.22; double L40 0.57-0.62, L60
+    // 0.87-0.93, L80 1.11-1.22.  AVX2 (the same box): float32 L40 0.74-0.85, L60 0.92-1.03, L80
+    // 1.22-1.32; double L40 1.12.  SSE and NEON unmeasured: own.
+    static size_t float_shared_score_cells_(int level) noexcept {
+        if constexpr (kFloatNarrow) {
+            if (level == static_cast<int>(SimdLevel::Avx512)) return sizeof(T) == 4 ? 11000 : 5000;
+            if (level == static_cast<int>(SimdLevel::Avx2)) return sizeof(T) == 4 ? 3700 : 0;
+        }
+        return 0;
+    }
+    // Floating T, linear gaps: a pair the narrow groups left keeps T's shared fill where that
+    // beats its own narrowed fill -- float32's 16 lanes on AVX-512, alphabets over 8, up to
+    // ~L110 (solace, protein linear path, narrowed own / shared: L80 0.83, L100 0.90, L120
+    // 1.03-1.04, L140 1.14; AVX2 1.29-2.5 at every length, double 1.02-3.4 at both levels).
+    bool float_linear_keeps_shared_(size_t i, int level) const noexcept {
+        if constexpr (kFloatNarrow && GM == GapModel::Linear && sizeof(T) == 4)
+            return level == static_cast<int>(SimdLevel::Avx512) && alpha_->size() > 8 &&
+                   (len_a(i) + 1) * (len_b(i) + 1) <= 13000;
+        else { (void)i; (void)level; return false; }
+    }
     // The verdict to hand a pair's aligner (null: none yet; the aligner decides by itself).
     const NwFloatPrep* float_prep_ptr_(const OwnedParams& o) const noexcept {
         if constexpr (kFloatNarrow) {
@@ -3069,7 +3094,7 @@ private:
             for (size_t i = 0; i < N; ++i) {
                 if (unit_pair(i)) P.other.push_back(i);
                 else if (narrow_eligible_(i, KN, rows, own_narrows)) nkeys.push_back({len_b(i), len_a(i), i});
-                else if (own_narrows && own_narrow_holds_(i)) P.other.push_back(i);
+                else if (own_narrows && own_narrow_holds_(i) && !float_linear_keeps_shared_(i, KN.level)) P.other.push_back(i);
                 else rest.push_back(i);
             }
             std::sort(nkeys.begin(), nkeys.end(), by_len);
@@ -3677,12 +3702,27 @@ private:
                     finish_(i, false, true);
                 }
             };
+            // A narrow group NI's kernel did not take: its pairs' own scores -- or, a floating
+            // T's short pairs, T's shared score kernel (float_shared_score_cells_).
+            auto narrow_refused = [&](const std::vector<size_t>& vec, size_t s0, size_t real) {
+                if constexpr (kFloatNarrow) {
+                    const size_t cap = Kp ? float_shared_score_cells_(Kp->level) : 0;
+                    size_t big = 0;
+                    for (size_t l = 0; l < real; ++l) big = std::max(big, (len_a(vec[s0 + l]) + 1) * (len_b(vec[s0 + l]) + 1));
+                    if (cap != 0 && big <= cap && PL.backend >= 0) {
+                        const size_t W = static_cast<size_t>(inter_w_(*Kp));
+                        for (size_t k = 0; k < real; k += W) run16(vec, s0 + k, std::min(W, real - k));
+                        return;
+                    }
+                }
+                for (size_t l = 0; l < real; ++l) own(vec[s0 + l]);
+            };
             for (size_t t; (t = idx.fetch_add(1, std::memory_order_relaxed)) < tasks; ) {
                 if (!inter) { own(t); continue; }
                 if (t < NG) {   // a narrow group (narrow_score_group_), else its pairs' own scores
                     const auto [ns, ne] = PL.ngroups[t];
                     if (!narrow_score_group_(PL.nbackend, PL.nelig.data() + ns, ne - ns, w))
-                        for (size_t l = ns; l < ne; ++l) own(PL.nelig[l]);
+                        narrow_refused(PL.nelig, ns, ne - ns);
                     continue;
                 }
                 t -= NG;
@@ -3697,7 +3737,7 @@ private:
                     auto back = [&](const std::vector<size_t>& vec, size_t s0, size_t real) {
                         if (!nar) { run16(vec, s0, real); return; }
                         if (!narrow_score_group_(PL.nbackend, vec.data() + s0, real, w))
-                            for (size_t l = 0; l < real; ++l) own(vec[s0 + l]);
+                            narrow_refused(vec, s0, real);
                     };
                     const size_t* ids8 = P8->elig8.data() + s;
                     const bool safe = inter8_safe_(ids8, e - s, c8);
