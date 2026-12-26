@@ -4317,6 +4317,13 @@ DNA 30 x 30 0.45-0.61, DNA 100 x 100 0.30-0.48, protein 60 x 60 0.61-0.76, 100 x
 A batch under the default fill shares these pairs in inter-pair groups, which the route
 does not reach (Open 3).
 
+6 threads (the same script, 12+ pairs a cell, best of 8), on / off: protein L300 float32
+2.09-3.19x, double 3.19-4.17x; L1000 1.78-3.04x / 3.12-7.99x; L3000 2.21-4.61x /
+4.18-7.88x (affine Global 11011 -> 50763, double 6689 -> 52719 Mcell/s); DNA Local /
+Glocal L300-L10000 1.77-2.98x / 3.29-7.47x. DNA L300 Global gains less in float32 than in
+double (1.48-1.72x against 1.98-2.17x; 1 thread 8790 against 10760 Mcell/s affine): at
+300 residues the band takes some float32 problems first.
+
 **What it costs when it declines** (non-integral parameters, own fills, ns a pair, off /
 on, best of 3 runs x 15): miRNA 22 x 50 1.002-1.010, DNA 100 x 100 1.000-1.002, protein
 30 x 30 and 100 x 100 0.998-1.005. (Both arms go through the table's wrapper, so this is
