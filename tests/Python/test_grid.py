@@ -144,11 +144,12 @@ def test_batch_grid_equals_pointers_integer_types(tname, mode, pi):
 @pytest.mark.parametrize("mode", ["global", "local", "glocal"])
 def test_auto_integer_takes_grid_where_it_split(tname, mode):
     # integer pairs past hb_cutoff that `auto` splits (hirschberg_pmax; Global int16 / int32
-    # and Glocal have no pointer budget): Grid, i.e. Pointers' result and ties.  int16
-    # Global / Glocal on AVX-512 take Grid from 2500 / 600 rows only (int16_grid_min_rows;
-    # Global on AVX2 took it from 1000 rows until 2026-12-26).
-    if tname == "int16" and mode != "local" and nwgrad.simd_isa() == "avx512":
-        pytest.skip("int16 Global / Glocal take Grid from 2500 / 600 rows on AVX-512")
+    # and Glocal have no pointer budget): Grid, i.e. Pointers' result and ties.  On AVX-512
+    # int16 Glocal takes Grid from 600 rows only (pmax below: skipped here), and int16 Global
+    # runs Pointers below 1300 rows and Grid from there (int16_grid_min_rows; until 2026-12-26
+    # pmax below 2500) -- Pointers' result either way.
+    if tname == "int16" and mode == "glocal" and nwgrad.simd_isa() == "avx512":
+        pytest.skip("int16 Glocal takes Grid from 600 rows on AVX-512")
     A, B = related_pairs(6, 200, 400, seed=3)
     cls, p = BATCHES[tname], PARAMS[0]
     _same(_run(cls, A, B, p, "auto", mode, 2, cutoff=64), _run(cls, A, B, p, "pointers", mode, 2, cutoff=64))
