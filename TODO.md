@@ -595,14 +595,23 @@ at `grid_float_min_rows`). Taking it needs the one-thread `grid_own` budget rule
 through L500 (0.65-0.74). Worth 10-20 % on double linear batches of 400-512 residues with
 several threads.
 
-- **The integer classes' adaptive-band budget for short affine paths looks too tight on
-  low-indel pairs** (2026-12-26, nighthaven AVX2, DNA 10 % substitutions + 2 % + 2 % indels,
-  affine 4 + 2k, paths): the int32 class (integer budget: `band_affine_int_narrow_frac`,
-  `kBandAffineIntPctOfMax`) sent 108 of 150 L1000 pairs and 10 of 64 L400 pairs to the band
-  and read 7656 / 4839 Mcell/s; the float32 class with integral parameters (floating
-  budget, the same integer lanes) sent every pair and read 10689 / 6593. Score-only at
-  L1000: 14178 with the policy, 16911 with the band forced. The budget was set on the
-  fleet's fixtures (6 % indels). Re-derive it over divergence, 1 and 6 threads.
+- **int16 Global `auto` on AVX-512 picks the slowest of three** (solace, 2026-12-26, int16
+  class, Global affine paths, own fills, Mcell/s, 1 thread; `tools/bench_int16_floor.py`
+  with `LD` / `LP`). `auto` is `hirschberg_pmax` below 2500 rows (`kInt16GridMinRows512`):
+  DNA L700 / L990 / L1500 / L2000 / L2400 3609 / 3967 / 3660 / 3880 / 3635. Explicit Grid:
+  2925 / 3178 / 6798 / 8046 / 7546. Explicit Pointers: 5780 / 5980 / 5897 / 5275 / 3786.
+  Protein the same shape (L700 2969 / 2799 / 5732, L1500 3097 / 6038 / 5854, L2000 3376 /
+  7222 / 5075); 8 threads the same ratios. So: Grid from ~1300 rows (1.8-2.1x), and
+  Pointers from the cutoff to there (1.5-1.6x), which needs a pointer budget for int16
+  Global at this level (`run_tb_`). And Grid's path is band-eligible (DNA at 10 %: 14902-
+  18544 from L1500). Tie paths change, as PR #91's do on AVX2: the owner's call.
+
+- **Float route on AArch64: float32 affine score-only past int16's regimes declines**
+  (2026-12-26). The int32 fallback won on related protein (spot, M1: L3000 Local 1602 ->
+  2329, L6000 Glocal 1370 -> 2310, 1.2-1.7x) and lost on long DNA (0.82-0.96 from L5000)
+  and unrelated protein (L3000 Local 0.78), so it is off for that case. A predictor (the
+  float kernel's lazy-F rounds, or the last pair's score density) could take the related
+  cells back; so could a proving int16 kernel that pays on NEON, which today's does not.
 
 - **The floating types' Grid floor is wrong for integral parameters** (2026-12-26). With the
   float route for paths, a float32 / double pair with integer parameters runs the int16
@@ -613,3 +622,26 @@ several threads.
   It needs the aligner to know (a flag per params from the batch, or a per-thread
   predictor fed by the route: Grid and Pointers return the same path, so a stale guess
   costs time only). An engine change: the placement protocol applies.
+  No lever outside the engine does it: `grid_float_min_rows` is one value for both types,
+  both gap models and every level (switching it off would send linear double pairs back to
+  the unrouted H table: L300 3695 -> 2128), and the wrapper taking every base block at one
+  segment lost (AGENTS.md).
+  **The complete form is narrowing, not routing**: a float32 / double aligner with integral
+  parameters handing its fill to an int16 aligner, as `narrow_viterbi_` does for int32.
+  That reaches the int32 class's own speeds, which the wrappers do not: protein L300 affine
+  Global hard gradient, nighthaven, Mcell/s: float32 unrouted 1208, routed 1781, the int32
+  class 5462 (its narrowed run takes the int16 Scores fill and walks its own tables);
+  linear L300 2980 (H table, unrouted) against 5739. It instantiates int16 aligners in the
+  float engine units: a large engine change (unit sizes, inlining budgets, placement), the
+  owner's call. Until then a caller with integer parameters gets those speeds from the
+  integer classes.
+
+- **The int8 inter-pair score tier loses at the SSE2 level** (found 2026-12-26, on main
+  `f4a8acc`; nighthaven with the level forced, `tools/bench_int.py --isa sse2 sse4`, miRNA
+  22 x 50 Local affine score-only, us a pair). SSE2: 0.936 with the tier (the default),
+  0.275 with `NWGRAD_INTER_INT8=0`, float32 0.536: 3.4x slower, for int16, int32 and int64
+  alike. SSE4: 0.109 with it, 0.206 without (it wins 1.9x). SSE2 has no signed byte max,
+  no byte blend and no byte shuffle. Protein L200 is untouched (not on this path). The
+  fix is one level test in `BatchEngine::inter8_call_` (mode 1 only, so the tests' mode 2
+  still runs the SSE2 kernel), or a faster SSE2 kernel (biased unsigned bytes: `pmaxub`
+  exists). Left: it is an engine edit for a level only pre-SSE4.2 processors run.

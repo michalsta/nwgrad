@@ -449,8 +449,25 @@ bool float_int_score(ScoreJob<F>& job, int level) {
     const auto fn32 = K.template of<int32_t>().score;
     if (!fn32) return false;
     long long score = 0;
-    bool have = false, note = false;
+    bool have = false, note = false, note8 = false;
     const int key16 = score8_key(4, lin, job.local);
+    // The int8 tier first, under the integer engine's own policy (score8_try: gate 1 = Local
+    // only, rows of score_int8_min_segs, its per-thread predictor; the result proved or
+    // refused).  The predictor's slot is int32's for this gap model and mode: the wide score
+    // noted below is the same integer whichever class computed it.
+    if (const int mode8 = score_int8_mode(); K.score8_try && mode8 != 0 && (mode8 == 2 || job.local == kScore8Local)) {
+        Score8Req q;
+        q.a = job.a; q.m = job.m;
+        q.b = job.b; q.n = job.n;
+        q.blk = sc.b32.data(); q.tbytes = 4; q.nalpha = na;
+        q.go_a = dgoa; q.ge_a = dgea; q.go_b = dgob; q.ge_b = dgeb;
+        q.smax_pos = spos; q.smax_neg = sneg;
+        q.backend = level; q.mode = mode8; q.am = job.local; q.linear = lin ? 1 : 0; q.key = key16;
+        int s8 = 0;
+        const int e = K.score8_try(q, s8);
+        if (e > 0) { score = s8; have = true; }
+        else note8 = e < 0;
+    }
     const auto fn16 = K.template of<int16_t>().score;
     const bool plain16 = fn16 && len <= static_cast<long long>(nw_int_cap<int16_t>) / step;
     // (an int16 problem's parameters never exceed nw_int_cap<int16_t>: the int16 kernels have seen no larger)
@@ -487,7 +504,8 @@ bool float_int_score(ScoreJob<F>& job, int level) {
             sc.skip[slot] = sc.pen[slot] = static_cast<unsigned char>(std::min(2 * sc.pen[slot] + 1, 255));
         }
     };
-    if (plain16) run16(false);
+    if (have) {}
+    else if (plain16) run16(false);
     else {
         // (48 segments, not the integer engine's 64: nighthaven, AVX2, L1000 = 63 segments,
         // linear Local / Glocal, the proving kernel against the saturating one: DNA 14900 /
@@ -498,9 +516,18 @@ bool float_int_score(ScoreJob<F>& job, int level) {
         if (!have && prove && !proof_first) run_proof();
     }
     if (!have) {
+        // AArch64, float32, affine: int32 lanes are as many as float32's (4), and the float
+        // kernel is the faster one wherever its lazy-F has little to do.  spot (M1), on / off:
+        // related protein L3000-L10000 1.2-1.6, but DNA L5000-L10000 0.82-0.96 (Local, Glocal)
+        // and unrelated protein L3000 Local 0.78.  Linear rows (1.22-1.43) and double
+        // (1.4-2.8) keep int32.
+#if defined(__aarch64__) || defined(_M_ARM64)
+        if (sizeof(F) == 4 && !lin) return false;
+#endif
         score = float_int_kernel<int32_t, F>(fn32, job, sc.b32.data(), goa, gea, gob, geb, lin, sc.buf32);
         if (note) score16_note(key16, job.local == kScore8Local, static_cast<double>(score));
     }
+    if (note8) score8_pred().last[key16] = static_cast<float>(score);   // (what Aligner::score8_noted_ does)
     if (score == 0) return false;
     job.score = static_cast<F>(score);
     if (FloatRouteStats& fs = float_route_stats(); fs.on.load(std::memory_order_relaxed)) fs.score.fetch_add(1, std::memory_order_relaxed);
@@ -759,11 +786,12 @@ int float_int_grid_regime(const JobT& J, int level, bool have16, bool have32, bo
     const FloatIntFacts<F>& f = float_int_facts(J.blk, J.nalpha, J.go_a, J.ge_a, J.go_b, J.ge_b);
     if (!f.ok) return 0;
     fp = &f;
-    bool allow16 = have16;
-#if !(defined(__aarch64__) || defined(_M_ARM64))
-    if (level == static_cast<int>(SimdLevel::Avx512)) allow16 = false;
-#endif
-    const int rg = float_int_regime(f, J.r1, J.c1, allow16, lo);
+    // int16 lanes at AVX-512 too.  (Kept out at first, on the int16 class's own record there:
+    // its Grid loses to hirschberg_pmax below ~1500 rows.  But what the route replaces is the
+    // FLOATING Grid, 1.0-1.5 Gcell/s for float32 at protein L600-L3000 on solace, against
+    // int16 Grid's 2.8-8.2.)
+    (void)level;
+    const int rg = float_int_regime(f, J.r1, J.c1, have16, lo);
     // float32 gains nothing from int32 lanes in Grid (the same width, and the lines'
     // conversions on top): nighthaven AVX2, protein L3000 (past int16's regimes), hard
     // gradient, routed / not: affine 0.89-0.98, linear Local 0.90.  Double does (1.36-1.92).
@@ -1218,9 +1246,8 @@ int band_run(BandReq& q, double& score) {
     //  the float route's integer kernel: tried, and on wloczykij (sse4) DNA L1000 affine
     //  Global score fell from 2972 to 2468 Mcell/s, the declined pairs landing on the tier
     //  and the predictor then skipping the band for the L10000 pairs behind them.  The
-    //  floating types keep exactly the band decisions they had; the integer budget itself
-    //  is in question on low-indel pairs: TODO.md.)
-    if (std::is_integral_v<T> && !q.linear && mn < kBandAffineIntLong && mode != 2)
+    //  floating types keep exactly the band decisions they had.)
+    if (std::is_integral_v<T> && !q.linear && mn < band_affine_int_long(q.backend, q.hops != nullptr) && mode != 2)
         max_frac *= kBandAffineIntPctOfMax / 100.0;
     // The probe must be cheap against what it can save: at most half the budget, a quarter
     // when its scores are looked up (that band cell runs 3-5x slower).
