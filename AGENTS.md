@@ -5694,7 +5694,7 @@ leaves it) or declines, in which case nothing has changed and the caller's own f
   past the pointer budget: there the band serves score-only calls and explicit
   `pointers` / `grid`; linear Global `auto` is Pointers-class throughout.
 - **Gates** (kept out of `GateTable`): `band_global` / `NWGRAD_BAND` 0 off, 1 the policy
-  (default on x86; 0 on AArch64, see below), 2 every Global problem at any length and
+  (the default at every level, AArch64 included since 2026-12-17: `kBandModeDefault`), 2 every Global problem at any length and
   width (the tests); `band_min_len` (300); `band_max_pct` (50: the band's cells against
   the table's), times 0.4 for looked-up scores, times 0.6 for short affine integer
   problems (the narrowed full fill is fast there; "short" per level and output since
@@ -5854,9 +5854,10 @@ of 3 % of the table, and the integer types, which had no rule, were losing on wi
   the 16 MiB threshold.  One thread: no rule; the band wins every cell (0.03-0.87).
   nighthaven suite 7883 passed, `fuzz_band.py 600` (sse2 / sse4 / avx2) 0 differ.
 
-**Not done / open** (TODO.md): AVX-512 and NEON untimed for the final kernel (spot, M1,
-the first int32-lane form only: linear L10000 1.9x, affine 3.0x, affine L1000 0.79 --
-hence off on AArch64); a batch's float32
+**Not done / open** (TODO.md): (AVX-512 and NEON, once listed here as untimed and the band
+as off on AArch64: both measured since, the band is on there -- the comment at
+`kBandModeDefault`, and "The integer share, re-measured" above for 2026-12-26's NEON and
+AVX-512 runs); a batch's float32
 score-only pairs under the inter-pair score kernel never reach the tier (L500-L1000
 affine float32: the shared kernel takes them first); splitting-Hirschberg paths; Local
 and the semi-global ends; a narrower code table (two bits a cell) for paths with many
