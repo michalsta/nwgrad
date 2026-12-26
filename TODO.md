@@ -623,7 +623,10 @@ several threads.
   classes' linear `auto` past hb_cutoff loses 2-4 % to the float route's int16-lane Grid
   (L1000: 5128 against 5321): int32 linear `auto` could take that Grid too. (5) AVX-512,
   float32 protein ~L100 affine Local paths: 0.95 of the unnarrowed shared fill at 1 thread
-  (solace; L80 1.20, L120 1.14): one length, ungated. (6) **Few groups, many threads**: a
+  (solace; L80 1.20, L120 1.14): one length, ungated; and double DNA L600 linear Global paths 0.93 at 1
+  thread there (1.00 at 8), cause not looked for. Long affine Local pairs on AVX-512 are not
+  narrowed at all (float32 past hb_cutoff, double past 1500 rows): an int16 Local fill with
+  dense codes, or Grid tuned for 32 lanes, would be needed to gain there. (6) **Few groups, many threads**: a
   small batch of long pairs in int16 groups gives the workers fewer tasks than pairs -- DNA
   L600 linear Global score-only, 120 pairs, 6 threads on nighthaven: 0.76 of the float
   batch's own scores (1.10 at 1 thread). True of the integer classes since they had groups;
