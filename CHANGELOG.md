@@ -116,8 +116,15 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   Paths and hard gradients elsewhere run the integer direction-code fills and Grid
   kernels, with the same alignments, ties included: own fills under `auto`, AVX2, 1
   thread, float32 1.0-2.3x, double 1.3-3.0x (protein L1000 affine Global 2029 -> 4015 /
-  1438 -> 3959 Mcell/s). Not yet: the linear H-table fill, batches' shared groups of
-  short pairs. `NWGRAD_FLOAT_INT=0` turns it off.
+  1438 -> 3959 Mcell/s). `NWGRAD_FLOAT_INT=0` turns it off.
+- **Float batches with integer parameters run as integer batches do** (x86; off on ARM64
+  until timed there). A float32 / double batch whose parameters are all integers forms the
+  int16 groups of short pairs (with the int8 score tier in front) and hands its own fills to
+  an integer aligner: the speeds of the integer classes, the floating results bit for bit.
+  AVX2, 1 thread: short pairs score-only 3-5x in float32 and 6-9x in double (miRNA 22 x 50:
+  4719 -> 15172 Mcell/s), paths and hard gradients 1.7x (float32) and 2.4x (double) in the
+  median, up to 3.2x / 5.7x (protein L300 affine Global hard gradient 1702 -> 5322).
+  `NWGRAD_FLOAT_NARROW=0` turns it off.
   Local score-only calls also take the int8 tier (as the integer classes do): long
   unrelated pairs 1.6-2.9x over the route without it.
 - **Adaptive band for Global alignment**: a Global problem with non-negative gap
