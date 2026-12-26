@@ -4559,6 +4559,9 @@ filled by the aligner's scalar block. (Tried in the wrapper and dropped: the int
 kernel taking every block from one segment, its codes handed back row-major as one lane.
 Bit-identical, and 0.80-0.85 of the time-before at L300, 0.91-0.94 at L600-L3000: tiny
 striped blocks lose to the scalar fill, which is what `kGridBaseMinSeg` = 2 already said.)
+Also tried, in the engine: `kGridMin` 32 instead of 8 (blocks at least two int16 segments
+wide at AVX2). Identical results; routed floats L300 1.13-1.26, L600 1.05, L1000 1.00,
+L3000 0.96-0.97; int32 L600 0.96, DNA L3000 0.90-0.92. Not the lever either.
 The choice is `Aligner::grid_ok_`'s, which does not know the parameters are integral. `_tuning.set_gate("grid_float_min_rows", None)` takes
 it by hand. TODO.md.
 
