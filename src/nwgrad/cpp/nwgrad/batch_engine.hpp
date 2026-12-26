@@ -3704,6 +3704,12 @@ private:
         else {
             const int mode = inter8_mode_();
             if (mode == 0 || (mode == 1 && !kInter8Default)) return false;
+            // SSE2 has no signed byte max, byte blend or byte shuffle: there the tier is 3.4-4.4x
+            // SLOWER than the int16 groups it replaces for int16 and int32 (nighthaven, level
+            // forced, us a pair, with / without: miRNA 22 x 50 Local affine 0.935 / 0.273, Global
+            // 1.106 / 0.249, DNA 60 x 100 Local 2.90 / 1.35; SSE4 0.108 / 0.205).  int64 keeps it:
+            // its own SSE2 groups are slower still (DNA 60 x 100 Local 2.90 / 4.91).
+            if (mode == 1 && sizeof(T) < 8 && PL.backend == static_cast<int>(SimdLevel::Baseline)) return false;
             if (PL.backend < 0 || tracked_ || grad_mode_ != GradMode::None || alpha_->size() > 8) return false;
             const LevelKernels& K = level_kernels(PL.backend);
             if (!K.inter_score_i8 || !has_inter_score_(K) || !linear_fill_ok_(K)) return false;
