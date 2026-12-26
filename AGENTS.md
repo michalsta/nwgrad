@@ -4247,8 +4247,21 @@ the whole problem from the `ScoreJob` it is handed.
 two), a negative gap parameter, tracked problems, the runtime semi-global ends (their own
 table), `NWGRAD_SCORE_VARIANT`'s forms, alphabets over 8 letters under 2000 cells (the
 int16 profile's 24 rows cost more than the cells: protein 30 x 30 read 1.01-1.33 before
-the gate), and whatever does not reach the slot: the scalar backend, Global problems the
-adaptive band takes first, and a batch's short pairs in shared (inter-pair) groups.
+the gate), and whatever does not reach the slot: the scalar backend and a batch's short
+pairs in shared (inter-pair) groups. Global problems the adaptive band takes first get
+their integer lanes there (next paragraph).
+
+**The adaptive band, the same idea, paths included.** `band_run` (simd_levels.cpp) already
+knew when every parameter is an integer inside the type's exact range (its rounding slack
+E is 0 then). For a floating problem in that case its fills now run the integer lanes: the
+saturating int16 ones where the score proves them (the integer types' rule), else int32
+(when `(m + n + 66) * amax` fits its quarter rule), else T's own. The values are the same
+integers, so every comparison and direction code is, and the walk over the band's bytes
+returns the same path: scores, paths and hard gradients are bit-identical, ties included.
+The widths' proof does not change. A zero score is taken again in T's lanes (its sign).
+Score-only, the integer types' budget applies (`kBandAffineIntPctOfMax`): what a decline
+falls back to is now the float route's integer kernel. With paths the floating budget
+stays: there a decline still means the floating fill.
 
 **The saturating bound is a copy.** `nw_int16_sat_regime_ok` restates
 `nw_int_bound_check<int16_t>` (aligner.hpp) for one set and non-negative gaps, because the
@@ -4307,9 +4320,38 @@ linear 2; related pairs):
 | dna L10000 linear | glocal | 8039 -> 24001 (2.99x) | 3214 -> 23957 (7.45x) | 23929 |
 
 The six "(band)" cells never reach the route: the adaptive band takes a long related Global
-DNA pair first, in floating lanes (Open 1). Their 0.92-1.02 is this script's 1 ms passes
-(three pairs, best of 4); 16 pairs and 25 passes, three alternated runs: affine float32
-11638-11815 off, 11803-11825 on; linear 17438-17846 / 17732-17837; double the same.
+DNA pair first. This table was measured BEFORE the band ran integer lanes for them (their
+0.92-1.02 is this script's 1 ms passes); with those lanes, the next table.
+
+Global DNA through the band (`bandvs.py` / `bandpath.py`: 10 % substitutions, 2 % + 2 %
+indels, DNA 2 / -4, 4 + 2k or linear 2; 12-1100 pairs, best of 6; Mcell/s of the full
+table; the int32 class beside it), route off -> on:
+
+| cell | float32 | double | int32 class |
+|---|---|---|---|
+| L10000 affine score | 20580 -> 34375 | 5164 -> 34453 | 34384 |
+| L10000 linear score | 38078 -> 65512 | 17010 -> 67974 | 67310 |
+| L3000 affine / linear score | 16361 / 30081 -> 26508 / 46899 | 8623 / 14491 -> 26444 / 47947 | 26265 / 47545 |
+| L1000 affine / linear score | 12171 / 19416 -> 14235 / 23808 | 7267 / 11599 -> 14391 / 27816 | 14363 / 27918 |
+| L10000 affine path | 8690 -> 16056 | 4236 -> 16066 | 16195 |
+| L10000 linear path | 20047 -> 47195 | 10753 -> 47925 | 48254 |
+| L3000 affine / linear path | 8321 / 18273 -> 14858 / 37442 | 4304 / 9928 -> 14749 / 37256 | 14825 / 38237 |
+| L1000 affine / linear path | 6555 / 12853 -> 10689 / 22216 | 3803 / 8034 -> 10741 / 22690 | 7656 / 22404 |
+| L400 affine / linear path | 4546 / 7673 -> 6593 / 10502 | 3054 / 5741 -> 6835 / 10430 | 4839 / 10577 |
+
+Hard gradients read as the paths. 6 threads, paths, off -> on: L10000 affine float32
+25926 -> 30654, double 16774 -> 31391; L3000 affine 33069 -> 54413 / 18651 -> 49019,
+linear 65155 -> 116819 / 39714 -> 103083; L1000 affine 34382 -> 53611 / 20098 -> 53853;
+L400 affine 24191 -> 34623 / 16654 -> 35218; no cell below its off arm. Before these lanes
+the band had become the SLOW path for double once the route existed (L10000 affine score:
+5164 in the band, 8481 with the band off).
+
+A finding for the integer classes, not acted on here: at L400-L1000 affine PATHS the
+floating classes (floating budget: the band takes every pair) now beat the int32 class
+(integer budget: 108 of 150 pairs at L1000, 10 of 64 at L400): 10689 against 7656, 6593
+against 4839. On this fixture the integer path budget (`band_affine_int_narrow_frac`,
+`kBandAffineIntPctOfMax`) declines pairs the band would win; it was set on the fleet's
+fixtures (6 % indels, a wider band). TODO.md.
 
 Short pairs, own fills (`fill="striped"`), ns a pair, on / off: miRNA 22 x 50 0.44-0.68,
 DNA 30 x 30 0.45-0.61, DNA 100 x 100 0.30-0.48, protein 60 x 60 0.61-0.76, 100 x 100
@@ -4329,9 +4371,8 @@ on, best of 3 runs x 15): miRNA 22 x 50 1.002-1.010, DNA 100 x 100 1.000-1.002, 
 30 x 30 and 100 x 100 0.998-1.005. (Both arms go through the table's wrapper, so this is
 the cost of the tests, not of the indirect call.)
 
-**Open.** (1) Global problems the band takes: there a floating problem with integral
-parameters still runs the band's floating lanes (DNA L10000 linear Global: float32 36700,
-int32 77000 Mcell/s; affine double 3900 against 8500). (2) Paths and gradients: the same
+**Open.** (1) The integer classes' band budget for short affine paths (above). (2) Paths
+and gradients outside the band (Local, Glocal, protein, unrelated pairs): the same
 argument holds for the fills (the integer types' contract is bit-identity with double,
 ties included), but it needs the engine. (3) A batch's shared groups of short pairs.
 (4) The int8 tier is not in the cascade. (5) AVX-512, SSE4 and NEON are untimed; on

@@ -595,3 +595,11 @@ at `grid_float_min_rows`). Taking it needs the one-thread `grid_own` budget rule
 through L500 (0.65-0.74). Worth 10-20 % on double linear batches of 400-512 residues with
 several threads.
 
+- **The integer classes' adaptive-band budget for short affine paths looks too tight on
+  low-indel pairs** (2026-12-26, nighthaven AVX2, DNA 10 % substitutions + 2 % + 2 % indels,
+  affine 4 + 2k, paths): the int32 class (integer budget: `band_affine_int_narrow_frac`,
+  `kBandAffineIntPctOfMax`) sent 108 of 150 L1000 pairs and 10 of 64 L400 pairs to the band
+  and read 7656 / 4839 Mcell/s; the float32 class with integral parameters (floating
+  budget, the same integer lanes) sent every pair and read 10689 / 6593. Score-only at
+  L1000: 14178 with the policy, 16911 with the band forced. The budget was set on the
+  fleet's fixtures (6 % indels). Re-derive it over divergence, 1 and 6 threads.

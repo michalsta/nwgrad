@@ -110,8 +110,11 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   score is the floating kernel's bit for bit: its own arithmetic is exact on such
   problems, and the route declines where it would not be. AVX2, 1 thread, own fills:
   float32 1.8-4.6x, double 2.5-7.5x (protein and DNA, L300-L10000, Local /
-  Glocal / protein Global). Not yet for Global problems the adaptive band takes, paths,
-  gradients, or batches' shared groups of short pairs. `NWGRAD_FLOAT_INT=0` turns it off.
+  Glocal / protein Global). Long related Global pairs, which the adaptive band takes,
+  run its integer lanes: there paths and hard gradients gain too (DNA L10000 affine path
+  float32 8690 -> 16056, double 4236 -> 16066 Mcell/s; score double 5164 -> 34453). Not
+  yet: paths and gradients outside the band, batches' shared groups of short pairs.
+  `NWGRAD_FLOAT_INT=0` turns it off.
 - **Adaptive band for Global alignment**: a Global problem with non-negative gap
   parameters and at least 300 residues a side is first filled on a diagonal band whose
   width is then proved sufficient; scores, paths and gradients are those of the full
