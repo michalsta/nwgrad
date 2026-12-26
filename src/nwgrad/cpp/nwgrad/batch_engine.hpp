@@ -1470,10 +1470,14 @@ private:
     // 0.81, L40 0.91-0.93, L50 1.00.  NEON unmeasured (narrowing is off there): the SSE values.
     static size_t float_shared_score_cells_(int level) noexcept {
         if constexpr (kFloatNarrow) {
+#if !(defined(__aarch64__) || defined(_M_ARM64))
             if (level == static_cast<int>(SimdLevel::Avx512)) return sizeof(T) == 4 ? 11000 : 5000;
             if (level == static_cast<int>(SimdLevel::Avx2)) return sizeof(T) == 4 ? 4500 : 3000;
+#endif
+            (void)level;
             return sizeof(T) == 4 ? 4500 : 2000;
         }
+        (void)level;
         return 0;
     }
     // ... and the plan's two questions about such a pair (rows plans, alphabets over 8): may it
@@ -1496,10 +1500,12 @@ private:
     // ~L110 (solace, protein linear path, narrowed own / shared: L80 0.83, L100 0.90, L120
     // 1.03-1.04, L140 1.14; AVX2 1.29-2.5 at every length, double 1.02-3.4 at both levels).
     bool float_linear_keeps_shared_(size_t i, int level) const noexcept {
+#if !(defined(__aarch64__) || defined(_M_ARM64))
         if constexpr (kFloatNarrow && GM == GapModel::Linear && sizeof(T) == 4)
             return level == static_cast<int>(SimdLevel::Avx512) && alpha_->size() > 8 &&
                    (len_a(i) + 1) * (len_b(i) + 1) <= 13000;
-        else { (void)i; (void)level; return false; }
+#endif
+        (void)i; (void)level; return false;
     }
     // The verdict to hand a pair's aligner (null: none yet; the aligner decides by itself).
     const NwFloatPrep* float_prep_ptr_(const OwnedParams& o) const noexcept {
