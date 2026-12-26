@@ -4173,19 +4173,20 @@ indels; DNA 2 / -4, 4 + 2k or linear 2):
 
 | cell | off | on | |
 |---|---|---|---|
-| protein L6000 affine Global / Glocal, int32 | 3738 / 3757 | 10575 / 10608 | 2.83 / 2.82 |
-| protein L10000 affine Global / Local / Glocal, int32 | 3511 / 3523 / 3538 | 8498 / 7377 / 8508 | 2.42 / 2.09 / 2.40 |
-| protein L10000 affine Global / Glocal, int64 | 3516 / 3538 | 8466 / 8458 | 2.41 / 2.39 |
-| protein L20000 affine Global / Local / Glocal, int32 | 3627 / 3573 / 3609 | 8497 / 7455 / 8461 | 2.34 / 2.09 / 2.34 |
-| protein L6000 linear Global / Glocal, int32 | 7949 / 7955 | 10585 / 10614 | 1.33 / 1.33 |
-| protein L10000 linear Global / Local / Glocal, int64 | 3522 / 3516 / 3535 | 8304 / 7374 / 8419 | 2.36 / 2.10 / 2.38 |
-| protein L10000-L20000 linear Global / Glocal, int32 | 7990-8134 | 8351-8434 | 1.03-1.05 |
-| DNA L20000 / L40000 affine Glocal, int32 | 3631 / 3660 | 8544 / 9208 | 2.35 / 2.52 |
-| DNA L40000 affine Local, int32 | 3489 | 8010 | 2.30 |
-| DNA L40000 linear Glocal, int32 | 8082 | 9214 | 1.14 |
+| protein L6000 affine Global / Glocal, int32 | 3737 / 3768 | 10334 / 10551 | 2.77 / 2.80 |
+| protein L10000 affine Global / Local / Glocal, int32 | 3516 / 3519 / 3530 | 8413 / 7371 / 8410 | 2.39 / 2.09 / 2.38 |
+| protein L10000 affine Global / Glocal, int64 | 3520 / 3537 | 8307 / 8484 | 2.36 / 2.40 |
+| protein L20000 affine Global / Local / Glocal, int32 | 3627 / 3562 / 3610 | 8473 / 7465 / 8518 | 2.34 / 2.10 / 2.36 |
+| protein L6000 linear Global / Glocal, int32 | 7947 / 7950 | 10505 / 10565 | 1.32 / 1.33 |
+| protein L10000 linear Global / Local / Glocal, int64 | 3525 / 3524 / 3535 | 8355 / 7363 / 8484 | 2.37 / 2.09 / 2.40 |
+| protein L10000-L20000 linear Glocal, int32 | 7864-8128 | 8476-8517 | 1.05-1.08 |
+| DNA L20000 / L40000 affine Glocal, int32 | 3634 / 3323 | 8589 / 9246 | 2.36 / 2.78 |
+| DNA L40000 affine Local, int32 | 3271 | 8012 | 2.45 |
+| DNA L40000 linear Glocal, int32 | 8134 | 9251 | 1.14 |
 
-(DNA Global at these lengths is the adaptive band's and does not reach the tier; every cell
-the plain kernels already took reads 0.98-1.02.) Six threads, protein L10000 affine int32:
+(55 cells in all, L3000-L40000; DNA Global at these lengths is the adaptive band's and does
+not reach the tier; every cell not listed reads 0.97-1.03, linear Global int32 at
+L10000-L20000 among them.) Six threads, protein L10000 affine int32:
 Global 17800 -> 41500, Local 13600 -> 37600. The fleet's lost cell (protein L10000 Global
 affine score int32, 1 thread): 0.43 of main's time, three alternated runs.
 Block length (protein L6000 / L10000 Global, rows 8 / 16 / 64 / 256): 10179 / 10320 /
