@@ -4330,9 +4330,12 @@ saturating int16 ones where the score proves them (the integer types' rule), els
 integers, so every comparison and direction code is, and the walk over the band's bytes
 returns the same path: scores, paths and hard gradients are bit-identical, ties included.
 The widths' proof does not change. A zero score is taken again in T's lanes (its sign).
-Score-only, the integer types' budget applies (`kBandAffineIntPctOfMax`): what a decline
-falls back to is now the float route's integer kernel. With paths the floating budget
-stays: there a decline still means the floating fill.
+The band's decisions are unchanged: the floating types keep their own budget, so the same
+problems go to the band as before, each now in integer lanes. (The integer types' tighter
+budget for short affine problems, `kBandAffineIntPctOfMax`, was tried for score-only
+calls, whose fallback is now the float route's integer kernel: on wloczykij, sse4, DNA
+L1000 affine Global score fell 2972 -> 2468 Mcell/s, and the predictor then kept the
+L10000 pairs behind them off the band. Dropped.)
 
 **The saturating bound is a copy.** `nw_int16_sat_regime_ok` restates
 `nw_int_bound_check<int16_t>` (aligner.hpp) for one set and non-negative gaps, because the

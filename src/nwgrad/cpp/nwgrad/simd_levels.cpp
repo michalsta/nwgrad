@@ -1194,9 +1194,13 @@ int band_run(BandReq& q, double& score) {
     for (std::size_t c = 0; c < N; ++c) if (ca[c]) { if (nla < 8) la[nla++] = static_cast<unsigned char>(c); ++nla_all; }
     const int subk = (two_valued && have_match && have_mis) ? 1 : (nla_all <= 8 ? 2 : 0);
     if (subk == 0 && mode != 2) max_frac *= kBandLookupPctOfMax / 100.0;
-    // (Score-only with integral floating parameters: what a decline falls back to is the
-    //  float route's integer kernel, so the integer types' budget is the right one.)
-    if ((std::is_integral_v<T> || (fint && q.hops == nullptr)) && !q.linear && mn < kBandAffineIntLong && mode != 2)
+    // (Not for a floating T with integral parameters, though its score-only fallback is now
+    //  the float route's integer kernel: tried, and on wloczykij (sse4) DNA L1000 affine
+    //  Global score fell from 2972 to 2468 Mcell/s, the declined pairs landing on the tier
+    //  and the predictor then skipping the band for the L10000 pairs behind them.  The
+    //  floating types keep exactly the band decisions they had; the integer budget itself
+    //  is in question on low-indel pairs: TODO.md.)
+    if (std::is_integral_v<T> && !q.linear && mn < kBandAffineIntLong && mode != 2)
         max_frac *= kBandAffineIntPctOfMax / 100.0;
     // The probe must be cheap against what it can save: at most half the budget, a quarter
     // when its scores are looked up (that band cell runs 3-5x slower).
