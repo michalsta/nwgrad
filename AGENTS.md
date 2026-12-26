@@ -2704,6 +2704,42 @@ round): NEON and AVX-512 are to be checked before merging.
   is a store-forwarding stall per column, which cost float32 / double / int32 3-6 % in the
   first form.  DNA int16: score 0.955 (avx2) / 0.983 (sse4), hard 0.969 / 0.965; the other
   types 0.98-1.01.
+  **In registers, IW columns at a time (x86, 2026-12-25, branch `perf/mask-blocks`).**  On
+  x86 from 4 lanes (`kMaskBlocks`; `kMaskTranspose` is off there now) the masks are built
+  in blocks of IW columns: each lane's IW residues are one byte-vector load, the IW x IW
+  block is transposed by `ivtranspose` (punpck*), each column widened and shifted.  Nothing
+  is stored and read back, so there is no stall to avoid.  The last block is moved back to
+  end at the group's shortest B (a few columns built twice), so only a B shorter than IW,
+  and a ragged group's columns past its shortest B, keep the lane-by-lane build; the loads
+  stay within the sequences.  It serves the blend tree alone (`Lv` 2 / 3: non-integral or
+  tracked parameters, 5-8 letters, the SSE2 level), which is the learned-parameter case;
+  the byte table (`kLvLut`) builds no masks.  Found by perf on a PosimiR-style step
+  (tracked glocal linear float32, 100k Manakov pairs, set_params + score_and_grad +
+  scores + weighted_grad): the lane-by-lane build was ~5 % of it.
+  First at the lane counts that had kept that build (4, and 8 with 4-byte lanes).
+  nighthaven, the step, new / main (best of 3 alternated, control arm 0.99-1.02), AVX2 1
+  thread: tracked glocal linear float32 0.951 (instructions a pair 10525 -> 9755, cycles
+  2879 -> 2728), glocal affine 0.959, local linear 0.958, global affine 0.986, glocal
+  linear double (4 lanes) 0.968; untracked glocal linear 0.938, glocal affine 0.966, local
+  affine 0.952, global linear 0.957; 6 threads 0.943-0.995; the sse4 level (4 float lanes)
+  0.964-0.980, double there (2 lanes, not taken) 0.998.  wloczykij (Piledriver, sse4)
+  0.954-0.992.  solace (AVX-512, generated 22 x 50 pairs, control 0.997-1.004): double (8
+  lanes) 0.928-0.946 at 1 thread and 0.926-0.954 at 8.
+  Then in place of the two-loop transposition too (16 lanes and up, int16 at 8), which the
+  2026-10-31 round had measured against the lane-by-lane build only.  solace, float32 at
+  16 lanes: 0.959-0.974 of the step at 1 thread, 0.965-0.974 at 8 (the transposition:
+  1.00).  Integer tree cells (22 x 50 pairs over 6 letters, hard step, 1 thread, time /
+  main): nighthaven AVX2 int16 0.979 / 0.958 / 0.967 (global affine / local linear /
+  glocal affine), int32 (narrowed) 0.980 / 0.958; sse4 0.980 / 0.966 / 0.976; sse2 0.985 /
+  0.978 / 0.985; solace AVX-512 (32 int16 lanes) 0.986-0.999.  No cell lost.
+  Off on AArch64: gcc 16 builds the byte transpose lane by lane there (ubfx / ins).
+  Tried with it and REVERTED: the Glocal end column of an adopted table (`glocal_end_
+  linear_` / `_affine_`) as two branch-free passes over the row by pointer, because
+  `perf report --sort srcline` put 6.2 % of that step on the scan's line.  It saved 29
+  instructions a pair of 10525 and read 1.01-1.02 on every glocal cell: the attribution
+  was wrong.  perf's SYMBOL names in this extension are also off by one function in
+  places (the linker script's sections); check a hot line by instruction counts before
+  rewriting it.
 - **int16 past the quarter rule: a saturating regime** (`nw_sat`, scalar_traits.hpp;
   `Sat` on every int16 kernel, `job.sat`, `Aligner::sat_`; `NwIntBound` /
   `nw_int_bound_check`, aligner.hpp).  See the paragraph below.
