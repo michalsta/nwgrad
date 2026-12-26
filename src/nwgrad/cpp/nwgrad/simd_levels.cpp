@@ -449,8 +449,25 @@ bool float_int_score(ScoreJob<F>& job, int level) {
     const auto fn32 = K.template of<int32_t>().score;
     if (!fn32) return false;
     long long score = 0;
-    bool have = false, note = false;
+    bool have = false, note = false, note8 = false;
     const int key16 = score8_key(4, lin, job.local);
+    // The int8 tier first, under the integer engine's own policy (score8_try: gate 1 = Local
+    // only, rows of score_int8_min_segs, its per-thread predictor; the result proved or
+    // refused).  The predictor's slot is int32's for this gap model and mode: the wide score
+    // noted below is the same integer whichever class computed it.
+    if (const int mode8 = score_int8_mode(); K.score8_try && mode8 != 0 && (mode8 == 2 || job.local == kScore8Local)) {
+        Score8Req q;
+        q.a = job.a; q.m = job.m;
+        q.b = job.b; q.n = job.n;
+        q.blk = sc.b32.data(); q.tbytes = 4; q.nalpha = na;
+        q.go_a = dgoa; q.ge_a = dgea; q.go_b = dgob; q.ge_b = dgeb;
+        q.smax_pos = spos; q.smax_neg = sneg;
+        q.backend = level; q.mode = mode8; q.am = job.local; q.linear = lin ? 1 : 0; q.key = key16;
+        int s8 = 0;
+        const int e = K.score8_try(q, s8);
+        if (e > 0) { score = s8; have = true; }
+        else note8 = e < 0;
+    }
     const auto fn16 = K.template of<int16_t>().score;
     const bool plain16 = fn16 && len <= static_cast<long long>(nw_int_cap<int16_t>) / step;
     // (an int16 problem's parameters never exceed nw_int_cap<int16_t>: the int16 kernels have seen no larger)
@@ -487,7 +504,8 @@ bool float_int_score(ScoreJob<F>& job, int level) {
             sc.skip[slot] = sc.pen[slot] = static_cast<unsigned char>(std::min(2 * sc.pen[slot] + 1, 255));
         }
     };
-    if (plain16) run16(false);
+    if (have) {}
+    else if (plain16) run16(false);
     else {
         // (48 segments, not the integer engine's 64: nighthaven, AVX2, L1000 = 63 segments,
         // linear Local / Glocal, the proving kernel against the saturating one: DNA 14900 /
@@ -501,6 +519,7 @@ bool float_int_score(ScoreJob<F>& job, int level) {
         score = float_int_kernel<int32_t, F>(fn32, job, sc.b32.data(), goa, gea, gob, geb, lin, sc.buf32);
         if (note) score16_note(key16, job.local == kScore8Local, static_cast<double>(score));
     }
+    if (note8) score8_pred().last[key16] = static_cast<float>(score);   // (what Aligner::score8_noted_ does)
     if (score == 0) return false;
     job.score = static_cast<F>(score);
     if (FloatRouteStats& fs = float_route_stats(); fs.on.load(std::memory_order_relaxed)) fs.score.fetch_add(1, std::memory_order_relaxed);

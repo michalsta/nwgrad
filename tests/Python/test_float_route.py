@@ -142,3 +142,35 @@ def test_route_runs_for_integral_parameters_only():
     runs_real = out[1].split()[0]
     assert int(runs_int) == 2 and float(s32) == float(s64)      # float32 and double both ran int16 lanes
     assert int(runs_real) == 0                                   # +0.5 on every score: the floating kernels
+
+
+_LIVE8 = r"""
+import numpy as np, nwgrad
+from nwgrad import nwgrad_ext as E
+rng = np.random.default_rng(5)
+AA = "ARNDCQEGHILKMFPSTWYV"
+def seq(n): return "".join(AA[i] for i in rng.integers(0, 20, n))
+P = nwgrad.AlignParams(nwgrad.matrices.BLOSUM62, 11.0, 1.0, 11.0, 1.0)
+PL = nwgrad.AlignParams(nwgrad.matrices.BLOSUM62, 0.0, 4.0, 0.0, 4.0)
+out = []; E._score8_stats(True, True)
+for k in range(6):                      # unrelated pairs: Local scores well under 127
+    a, b = seq(2100 + 37 * k), seq(2200 - 41 * k)
+    out += [nwgrad.sw_score_affine(a, b, P), nwgrad.sw_score_affine_double(a, b, P),
+            nwgrad.sw_score(a, b, PL), nwgrad.sw_score_double(a, b, PL)]
+a = seq(2100); out += [nwgrad.sw_score_affine(a, a, P), nwgrad.sw_score_affine(seq(2100), seq(2100), P)]   # one that overflows int8, one after it
+print(int(E._score8_stats()[0]), " ".join(repr(float(x)) for x in out))
+"""
+
+
+@pytest.mark.skipif(not (SIMD and X86), reason="the int8 score tier is on by default on x86 simd levels only")
+def test_the_int8_tier_serves_floating_local_scores():
+    # Local score-only on long unrelated pairs: the integer classes run these in int8 lanes
+    # (proved per problem), and so does the route.  Same bits as the floating kernels; the
+    # tier's counter shows it ran; a self-pair (score far past 127) is refused and still right.
+    outs = []
+    for v in ("0", "1"):
+        e = dict(os.environ, NWGRAD_FLOAT_INT=v)
+        outs.append(subprocess.run([sys.executable, "-c", _LIVE8], env=e, capture_output=True, text=True, check=True).stdout.split())
+    assert outs[0][1:] == outs[1][1:]
+    assert int(outs[0][0]) == 0 and int(outs[1][0]) >= 12
+
