@@ -9,6 +9,11 @@
 // simd_levels.hpp.
 
 #include "simd_levels.hpp"
+#include "dp_buffer.hpp"   // the float route's integer score buffers (float_int_score)
+
+// A floating type's score kernel is registered behind the float route (below, at
+// float_int_score); every other type's as it is.
+template <class T> typename TypedKernels<T>::score_fn float_route_wrap(int level, typename TypedKernels<T>::score_fn raw);
 
 template <class T>
 void register_level_typed(SimdLevel l,
@@ -35,7 +40,7 @@ void register_level_typed(SimdLevel l,
     k.hb_sweep_pmax     = hb_sweep_pmax;
     k.hb_base           = hb_base;
     k.hb_scan           = hb_scan;
-    k.score             = score;
+    k.score             = float_route_wrap<T>(static_cast<int>(l), score);
 }
 
 template <class T>
@@ -341,6 +346,151 @@ int score16_try_impl(const Score8Req& q, int& score) {
     return 1;
 }
 }   // namespace
+
+// ── Floating problems with integral parameters: the integer score kernels ─────────
+// A float32 / double score-only problem whose substitution scores and gap parameters are
+// all integers runs the INTEGER score kernels and returns their score converted back.
+// Exact, bit for bit: while every value a path can reach, (m + n + 2 + 64) * step_max, is
+// below 2^24 (float32) / 2^53 (double), the floating kernel's own arithmetic is exact
+// integer arithmetic, so it computes the same integer; the integer kernels compute it by
+// their own bounds or proofs.  A zero score is left to the floating kernel (the sign of a
+// zero is its own).  The route sits in the kernel TABLE: a floating type's `score` slot
+// holds float_route<F, level>, which tries this and else calls the level's own kernel --
+// so neither the engine nor any level unit changed.  A learned (non-integral) matrix
+// leaves at the first test or two.
+//   A  the int16 kernel under its a-priori bound (the quarter rule, plain regime);
+//   B  else the proving int16 lanes (score16_try: plain or rebased), with a back-off of
+//      its own per thread and problem type after a failed proof;
+//   C  else the int32 kernel (its quarter rule always holds under the bounds above).
+// Not routed: tracked problems, negative gap parameters, the runtime semi-global ends
+// (their own table), NWGRAD_SCORE_VARIANT's measuring forms.  NWGRAD_FLOAT_INT=0 turns
+// it off (the A/B switch).
+namespace {
+inline bool float_int_on() noexcept {
+    static const int64_t v = env_nonneg_int("NWGRAD_FLOAT_INT");
+    return v != 0;
+}
+template <class F>
+typename TypedKernels<F>::score_fn& float_raw_score(int level) noexcept {
+    static typename TypedKernels<F>::score_fn t[4] = {};
+    return t[level];
+}
+struct FloatIntScratch {
+    std::vector<int32_t> b32; std::vector<int16_t> b16;
+    DpBufferT<int16_t> buf16; DpBufferT<int32_t> buf32;
+    unsigned char skip[6] = {}, pen[6] = {};   // B's back-off, per (linear, mode)
+};
+template <class N, class F>
+N float_int_kernel(typename TypedKernels<N>::score_fn fn, const ScoreJob<F>& job, const N* blk,
+                   long long goa, long long gea, long long gob, long long geb, bool lin, DpBufferT<N>& buf) {
+    ScoreJob<N> j{}; j.sat = false;
+    j.a = job.a; j.m = job.m;
+    j.b = job.b; j.n = job.n;
+    j.blk = blk; j.nalpha = job.nalpha;
+    j.go_a = static_cast<N>(goa); j.ge_a = static_cast<N>(gea);
+    j.go_b = static_cast<N>(gob); j.ge_b = static_cast<N>(geb);
+    j.local = job.local;
+    j.variant = 0;
+    j.linear = lin ? 1 : 0;
+    j.buf = &buf;
+    fn(j);
+    return j.score;
+}
+template <class F>
+bool float_int_score(ScoreJob<F>& job, int level) {
+    if (job.tr.on() || job.variant != 0 || job.m < 1 || job.n < 1) return false;
+    if (job.local == 2 && job.sg != kSgGlocal) return false;
+    const double dgoa = job.go_a, dgea = job.ge_a, dgob = job.go_b, dgeb = job.ge_b;
+    constexpr double kMax = 1e9;
+    if (!(dgea >= 0 && dgeb >= 0 && dgoa >= 0 && dgob >= 0 && dgea <= kMax && dgeb <= kMax && dgoa <= kMax && dgob <= kMax)) return false;
+    if (dgea != std::floor(dgea) || dgeb != std::floor(dgeb) || dgoa != std::floor(dgoa) || dgob != std::floor(dgob)) return false;
+    static thread_local FloatIntScratch sc;
+    const int na = job.nalpha;
+    const std::size_t nn = static_cast<std::size_t>(na) * na;
+    if (sc.b32.size() < nn) sc.b32.resize(nn);
+    long long spos = 0, sneg = 0;
+    for (std::size_t k = 0; k < nn; ++k) {
+        const F x = job.blk[k];
+        if (!(x >= F(-kMax) && x <= F(kMax))) return false;   // (NaN and infinities too)
+        const int32_t v = static_cast<int32_t>(x);
+        if (static_cast<F>(v) != x) return false;
+        sc.b32[k] = v;
+        spos = std::max<long long>(spos, v); sneg = std::max<long long>(sneg, -static_cast<long long>(v));
+    }
+    const long long goa = static_cast<long long>(dgoa), gea = static_cast<long long>(dgea);
+    const long long gob = static_cast<long long>(dgob), geb = static_cast<long long>(dgeb);
+    const long long step = std::max({spos, sneg, goa + gea, gob + geb});
+    if (step <= 0) return false;
+    const long long len = static_cast<long long>(job.m) + job.n + 2 + nw_int_pad_cols;
+    const long long exact = sizeof(F) == 4 ? (1LL << 24) : (1LL << 53);
+    if (len > (exact - 1) / step) return false;                                    // the floating kernel itself exact
+    if (len > static_cast<long long>(nw_int_cap<int32_t>) / step) return false;    // C's quarter rule
+    const bool lin = goa == 0 && gob == 0;
+    const LevelKernels& K = level_kernels(level);
+    const auto fn32 = K.template of<int32_t>().score;
+    if (!fn32) return false;
+    long long score = 0;
+    bool have = false, note = false;
+    const int key16 = score8_key(4, lin, job.local);
+    if (const auto fn16 = K.template of<int16_t>().score; fn16 && len <= static_cast<long long>(nw_int_cap<int16_t>) / step) {
+        if (sc.b16.size() < nn) sc.b16.resize(nn);
+        for (std::size_t k = 0; k < nn; ++k) sc.b16[k] = static_cast<int16_t>(sc.b32[k]);
+        score = float_int_kernel<int16_t, F>(fn16, job, sc.b16.data(), goa, gea, gob, geb, lin, sc.buf16);
+        have = true;
+    } else if (const int mode16 = score_int16p_mode(level); K.score16_try && mode16 != 0) {
+        const int slot = (lin ? 3 : 0) + job.local;
+        if (sc.skip[slot]) --sc.skip[slot];
+        else {
+            Score8Req q;
+            q.a = job.a; q.m = job.m;
+            q.b = job.b; q.n = job.n;
+            q.blk = sc.b32.data(); q.tbytes = 4; q.nalpha = na;
+            q.go_a = dgoa; q.ge_a = dgea; q.go_b = dgob; q.ge_b = dgeb;
+            q.smax_pos = spos; q.smax_neg = sneg;
+            q.backend = level; q.am = job.local; q.linear = lin ? 1 : 0; q.key = key16;
+            q.real = 0;
+            // Long rows take the tier's own predictor (gate 1); short ones run it outright.
+            const int W = score_int16_lanes(level);
+            q.mode = (mode16 == 1 && (job.n + W - 1) / W >= kScoreInt16pMinSegs) ? 1 : 2;
+            int s16 = 0;
+            const int e = K.score16_try(q, s16);
+            if (e > 0) { score = s16; have = true; sc.pen[slot] = 0; }
+            else {
+                note = e < 0;
+                sc.skip[slot] = sc.pen[slot] = static_cast<unsigned char>(std::min(2 * sc.pen[slot] + 1, 255));
+            }
+        }
+    }
+    if (!have) {
+        score = float_int_kernel<int32_t, F>(fn32, job, sc.b32.data(), goa, gea, gob, geb, lin, sc.buf32);
+        if (note) score16_note(key16, job.local == kScore8Local, static_cast<double>(score));
+    }
+    if (score == 0) return false;
+    job.score = static_cast<F>(score);
+    return true;
+}
+template <class F, int LV>
+void float_route(ScoreJob<F>& job) {
+    if (float_int_on() && float_int_score(job, LV)) return;
+    float_raw_score<F>(LV)(job);
+}
+}   // namespace
+template <class T>
+typename TypedKernels<T>::score_fn float_route_wrap(int level, typename TypedKernels<T>::score_fn raw) {
+    if constexpr (std::is_floating_point_v<T>) {
+        if (!raw) return raw;
+        float_raw_score<T>(level) = raw;
+        switch (level) {
+            case 0: return &float_route<T, 0>;
+            case 1: return &float_route<T, 1>;
+            case 2: return &float_route<T, 2>;
+            default: return &float_route<T, 3>;
+        }
+    } else {
+        (void)level;
+        return raw;
+    }
+}
 
 void register_level_common(SimdLevel l, int row_block, score8_fn score_i8) {
     LevelKernels& k = level_table()[(int)l];
