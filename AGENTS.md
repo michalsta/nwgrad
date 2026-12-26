@@ -4575,9 +4575,36 @@ it by hand. TODO.md.
 `perf/band-int-budget`.) (2) The
 Grid floor for integral floating parameters (above). (3) The linear H-table fill and the
 shared (inter-pair) fills: both keep T-typed tables that the walk reads, so they need the
-engine. (4) Score-only pairs in a batch's shared groups. (5) The int8 tier is not in the score
-cascade. (6) NEON is untimed; on AArch64 the proving tier is off by default,
-so the score cascade there is A and C.
+engine. (4) Score-only pairs in a batch's shared groups. (5) (The int8 tier: done, next
+paragraph.) (6) NEON is untimed; on AArch64 the proving tier and the int8 tier are off by
+default, so the score cascade there is A and C.
+
+**The int8 tier first (2026-12-26, `perf/band-int-budget`).** `float_int_score` calls
+`score8_try` before everything else, with the integer engine's own policy: gate 1 = Local
+only, rows of `score_int8_min_segs`, the per-thread predictor (slot: int32's for the gap
+model and mode; the wide score is noted there afterwards, as `Aligner::score8_noted_`
+does). The kernel proves its score or refuses, so nothing new is argued. It serves long
+Local score-only pairs whose score stays under 127: unrelated ones (a database search's
+common case). Local score-only, own fills, Mcell/s, route off / route without int8 / with:
+
+| cell (unrelated pairs) | nighthaven AVX2, float32 | wloczykij SSE4, float32 | double (AVX2 / SSE4), with int8 |
+|---|---|---|---|
+| protein L1100 affine | 6209 / 9241 / 15387 | 875 / 2108 / 4114 | 15474 / 4118 |
+| protein L3000 affine | 3396 / 9515 / 22031 | 910 / 1888 / 3491 | 21902 / 3481 |
+| DNA L1100 affine | 6638 / 9390 / 21680 | 901 / 2151 / 5009 | 21658 / 5018 |
+| DNA L3000 affine | 3424 / 9382 / 26016 | 921 / 1900 / 5338 | 26028 / 5347 |
+| DNA L3000 linear | 7747 / 19050 / 34553 | 1608 / 3443 / 7046 | 34456 / 7034 |
+| protein L3000 linear | 7684 / 18199 / 18193 | 1584 / 3368 / 3362 | 18198 / 3379 |
+
+Related pairs (30 % mutated; the predictor holds int8 off) 0.99-1.06 of the route without
+it on both hosts; L600 on AVX2 is under the row floor (19 segments of 32 lanes) and
+unchanged, on SSE4 (16 lanes) it gains 1.6-2.1x. nighthaven 6 threads: the same ratios
+(protein L2100 affine 49975 -> 103631, DNA L3000 linear 87667 -> 156631), min 0.97
+(protein L3000 linear, where the int32 class reads the same 81055). One reading to
+discount: protein L600 float32 at 1 thread read 0.91-0.95 in one of two runs of the same
+wheel (8755, then 8304); int8 does not run there. Bit-identity: the scores probe, 300
+parameter sets x 2 seeds, off against on, at avx2, and at sse4 / sse2 with the int8 gate at
+1 and at 2 (every mode tried); `test_the_int8_tier_serves_floating_local_scores`.
 
 AVX-512 (solace, Tiger Lake under Gentoo, portage frozen, gcc 16.2 wheel built on cudak;
 2026-12-26). Bit-identity: the paths probe 150-300 parameter sets x 8 seeds and the scores

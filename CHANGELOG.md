@@ -118,6 +118,8 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   thread, float32 1.0-2.3x, double 1.3-3.0x (protein L1000 affine Global 2029 -> 4015 /
   1438 -> 3959 Mcell/s). Not yet: the linear H-table fill, batches' shared groups of
   short pairs. `NWGRAD_FLOAT_INT=0` turns it off.
+  Local score-only calls also take the int8 tier (as the integer classes do): long
+  unrelated pairs 1.6-2.9x over the route without it.
 - **Adaptive band for Global alignment**: a Global problem with non-negative gap
   parameters and at least 300 residues a side is first filled on a diagonal band whose
   width is then proved sufficient; scores, paths and gradients are those of the full
