@@ -306,6 +306,7 @@ int score16_try_impl(const Score8Req& q, int& score) {
     }
     if (rebase && (job.overflow || job.rebase == 0)) {
         job.rebase = rb_rows;
+        job.gain = static_cast<int>(std::min<long long>(gb, std::numeric_limits<int>::max()));   // B's side of its bound
         job.overflow = 0;
         fnr(job);
         count();

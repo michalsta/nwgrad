@@ -34,10 +34,15 @@
 // (B_r the base of row r's block), S(c) <= max(V(c), L(r)) for every cell c of row r --
 // a bottom clamp in row r yields exactly B_r - 32768, a value bounded by L(r-1) gains at
 // most rmax(a_r) on its way into row r and nothing along it, and a rebase's own clamps
-// are the new block's B - 32768.  L never decreases.  So:
-//   * Global: the end cell's S > L(m)  =>  S <= V, hence S == V.
-//   * Glocal: the largest S of row m > L(m): that cell is exact and every other V <= S.
-//   * Local: the largest S over all rows > L(m) >= L(its row): the same argument.  (The
+// are the new block's B - 32768.  L never decreases.  The same value is also bounded from
+// B's side: its path's diagonals take distinct residues of B, so it gains at most
+// GB = sum_j cmax(b_j) in all (job.gain, the caller's), and with Bmax the largest base so
+// far, S(c) <= max(V(c), Bmax - 32768 + GB).  The kernel tests against the smaller of the
+// two, L*(m) = min(L(m), Bmax - 32768 + GB) -- what lets a Global pair of very different
+// lengths through, whose rows keep "gaining" on A's side long after B is used up.  So:
+//   * Global: the end cell's S > L*(m)  =>  S <= V, hence S == V.
+//   * Glocal: the largest S of row m > L*(m): that cell is exact and every other V <= S.
+//   * Local: the largest S over all rows > L*(m) >= L*(its row): the same argument.  (The
 //     free start, true 0, is stored as 0 - B clamped: an over-estimate bounded by L.)
 // Else `overflow`, and the caller runs the wide kernel: the score is always the int32 /
 // int64 kernel's integer.
@@ -109,6 +114,7 @@ static void score16_rebase(Score16Job& job) {
     int next;                                           // the next block's first row
     long long B = -static_cast<long long>(kRbTop - block(1, next));   // row 0's largest true value is 0
     long long L = B - 32768;
+    long long Bmax = B;                                 // the largest base so far
     // A true value in the current base (never above the top: see (top)).
     auto stv = [&](long long t) {
         return static_cast<int16_t>(std::clamp<long long>(t - B, -32768, 32767));
@@ -157,6 +163,7 @@ static void score16_rebase(Score16Job& job) {
                 c -= step;
             }
             L = std::max(L, B - 32768);
+            Bmax = std::max(Bmax, B);
             vzero = V(stv(0));
         }
         L += rmax[a[i - 1]];
@@ -204,12 +211,14 @@ static void score16_rebase(Score16Job& job) {
         score = Hp[static_cast<std::size_t>(j % seg) * W + j / seg] + B;
     }
     const bool fits = score > std::numeric_limits<int>::lowest() && score < std::numeric_limits<int>::max();
+    L = std::min(L, Bmax - 32768 + static_cast<long long>(job.gain));   // B's side of the bound
     job.overflow = (score > L && fits) ? 0 : 1;
     job.score = fits ? static_cast<int>(score) : 0;
 }
 
 // The registered entry (LevelKernels::score_i16r): job.rebase = the most rows a block may
-// hold (> 0).  Linear gaps run it with zero opens.
+// hold (> 0); job.gain = GB, the sum of cmax(b_j) (>= 0, capped at INT_MAX).  Linear gaps
+// run it with zero opens.
 static void score16_rebase_entry(Score16Job& job) {
     const bool sym = job.go_a == job.go_b && job.ge_a == job.ge_b;
     if (job.local == 1)      { if (sym) score16_rebase<true, false, true>(job);  else score16_rebase<true, false, false>(job); }
