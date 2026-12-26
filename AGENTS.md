@@ -1800,6 +1800,77 @@ and fill, path and hard; `test_grid.cpp` "floating auto takes Grid below hb_cuto
   integral fixture), real alignment, `g·params == score`; a mutation forcing the middle
   split fails 10 of them.
 
+### The linear path walk without branches: measured, NOT adopted (2026-12-26)
+
+**Do not rebuild this without reading the table below.** I went looking for the one cell
+solace still lost to SeqAn3 (miRNA Global int16 paths, one thread, 1.22-1.27) and found
+the traceback, not the fill: on 22 x 50 related pairs a linear Global path has 50 moves in
+18.5 runs, `walk_linear_impl` decides each move by branches (diagonal, then up, then left,
+then the path sink's "same run?"), and it mispredicted 20.8 of them a pair. nighthaven,
+int16, perf: the walk was 72 % of a path call, 2026 cycles a pair.
+
+**What was built** (branch `perf/linear-walk`, commit `4ee9a5b`, backed out in the same
+PR; the Glocal form and the table-free loop on `perf/linear-walk-glocal`): the same tests
+taken as flags (`nd = H != H(diag) + s`, `nu = H != H(up) - ge_b`, move
+`k = nd + (nd & nu)`), the cell's substitution row and B code carried in registers with
+the next ones loaded ahead, the guide's entry written at every move (a left move's wrong
+value is always overwritten when the path leaves the row), and a run-length sink without
+its branch. Same path, ties included. Mispredicted branches 20.8 -> 2.9 a pair.
+
+**Why it is not in.** The loop is ~65 instructions and ~20 cycles a move whatever the
+data; the old walk, when its branches predict, is about half that (estimated from the
+50 x 50 cells: 530 cycles a pair apart over 50 moves). So the new walk wins
+only where a path changes direction about every third move, and loses everywhere else.
+nighthaven (AVX2), 1 thread, `keep_paths`, Global linear, 40000 related pairs (A a mutated
+piece of B), new / main:
+
+| pair | runs / moves | int16 | float32 |
+|---|---|---|---|
+| miRNA fixture, 22 x 50 | 0.37 | 0.83 | 0.90 |
+| 20 x 50 | 0.31 | 0.881 | 0.951 |
+| 30 x 50 | 0.23 | 1.011 | 1.065 |
+| 22 x 30 | 0.22 | 1.071 | 1.114 |
+| 40 x 50 | 0.16 | 1.162 | 1.162 |
+| 50 x 50 | 0.07 | 1.373 | 1.273 |
+| 60 x 100 | 0.22 | 1.062 | 1.071 |
+| 100 x 100 | 0.05 | 1.332 | 1.173 |
+| 100 x 200 | 0.27 | 1.060 | 1.045 |
+
+solace (AVX-512) agreed on the cells it ran (miRNA 0.81-0.83 / 0.90). Glocal (22 x 50,
+0.27 runs a move at extend 2, 0.11 at extend 5): 1.08-1.12 and 1.21-1.25; the tracked
+Global training step (0.25): 1.03-1.04; the tracked Glocal step (0.14): 1.10-1.12. No
+shape rule separates the cases (100 x 200 loses, 20 x 50 wins); runs per move does, with
+the crossover near 0.3.
+
+**What is left to try, if that corner ever matters:** both walks give the same path, so
+the choice can be made at run time without touching results: walk every 32nd or 64th
+pair with the branch-free loop, count its runs, and take it for the following pairs
+while runs / moves stays above ~0.33. Gain 10-17 % on length-mismatched linear Global
+paths, nothing elsewhere.
+
+**What gcc needed, for whoever writes the next branch-free loop here** (each read off the
+disassembly):
+- The loop had to be a function of its own, everything it reads copied to locals, the
+  sink a local copy. Inlined beside the other walks gcc kept the loop's own chain (cell
+  index, substitution row, B code) on the stack.
+- Selects written as masks (`a ^ ((a ^ b) & m)`) become `cmov`; written as `?:` gcc made
+  branches of them and the mispredictions came back.
+- Marking the batch's `OpsSink` `kLocalCopy` changed how the untouched Glocal walk
+  compiled (1.03).
+- Two loops (decide the moves into a buffer, then sink and guide) were slower than one;
+  deltas from tables indexed by the move put a load on the chain; per-pair padded tables
+  cost more in setup than they saved.
+- Judge by `perf stat` cycles a pair on SEVERAL fixtures: I tuned for hours on one, and
+  it was the favourable one.
+
+**Also dropped: the affine walk's gap runs** (branch `perf/gap-runs-exp`). A gap run
+scanned in one loop, its emits in one call: 2 % fewer instructions, up to 4 % more cycles
+on the int16 Global affine path cell. Affine paths have few, long runs (7.2 a pair).
+
+`tests/Python/test_linear_global_walk.py` stays: it pins the contract any walk there must
+meet (the H walk's path is the Pointers walk's, Global and Glocal, every type, tracked and
+not). A planted "up wins a tie with the diagonal" failed 83 of its then 86 cases.
+
 ### Integer scalar types: int16 / int32 / int64 (branch `integer`, 2026-10-22)
 
 `Aligner<GM, AM, AB, T>` takes `T` = `int16_t`, `int32_t` or `int64_t` beside `double` and
