@@ -4576,8 +4576,35 @@ it by hand. TODO.md.
 Grid floor for integral floating parameters (above). (3) The linear H-table fill and the
 shared (inter-pair) fills: both keep T-typed tables that the walk reads, so they need the
 engine. (4) Score-only pairs in a batch's shared groups. (5) (The int8 tier: done, next
-paragraph.) (6) NEON is untimed; on AArch64 the proving tier and the int8 tier are off by
-default, so the score cascade there is A and C.
+paragraph.) (6) (NEON: measured, below.) On AArch64 the proving tier and the int8 tier are
+off by default, so the score cascade there is A and C.
+
+**NEON (spot, M1 under macOS, Homebrew gcc 16.2, 2026-12-26; the route's first execution
+on AArch64).** Bit-identity: the scores probe 300 parameter sets x 4 seeds (two of them
+also with the int8 and proving tiers forced), the paths probe 150 sets x 3 seeds: every
+hash equal, off against on; the route's test files 454 passed, the band / Grid / traceback
+/ glocal files with the route on 745 passed. Timing, off -> on, best of 2 alternated
+(background daemons at ~2 cores of load: read the ratios, not the last digit):
+- Score-only, 1 thread, the 36 cells: float32 1.25-4.4x, double 1.4-5.9x (protein L1000
+  affine Global 1456 -> 5120, double 1127 -> 5120; DNA L10000 linear Global through the
+  band 10807 -> 47099).
+- Hard gradients under `auto`, 48 cells x 2 types: 1 thread min 0.995, median 1.99, max
+  4.06 (protein L1000 affine Global 1188 -> 2630, double 971 -> 2592; linear L100-L300
+  1.00, the H table); 4 threads min 0.995, median 1.88, max 3.91.
+- **One loss, fixed by a rule.** float32, affine, a problem past int16's regimes: the
+  route fell to int32 lanes, which on NEON are as many as float32's (4), and the M1's
+  float32 kernel is the faster one wherever its lazy-F has little to do. on / off: related
+  protein L2400-L10000 1.21-1.69, but DNA L5000 Local 0.90, L8000 Glocal 0.91, L10000 0.82-
+  0.94, and unrelated protein L3000 Local 3000 -> 2329 (0.78). So on AArch64 a float32
+  affine score-only problem declines the int32 fallback (`float_int_score`, compile-time);
+  linear rows (1.22-1.43 at every length, unrelated pairs included) and double (1.4-2.8)
+  keep it. After: 232 score cells over three scripts, min 0.997. Given up: the related
+  protein cells above (TODO.md).
+- The int8 and proving tiers for the route on NEON (forced by `NWGRAD_INT8=1` /
+  `NWGRAD_INT16P=1`): int8 0.81-1.12 of the route without it (protein L3000 unrelated
+  affine alone 1.69, where the alternative was int32 lanes), the proving tier 0.46-1.00
+  on Local linear rows and 0.87 at protein L3000 affine. Both stay off there, as for the
+  integer classes.
 
 **The int8 tier first (2026-12-26, `perf/band-int-budget`).** `float_int_score` calls
 `score8_try` before everything else, with the integer engine's own policy: gate 1 = Local

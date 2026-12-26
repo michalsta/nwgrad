@@ -606,6 +606,13 @@ several threads.
   Global at this level (`run_tb_`). And Grid's path is band-eligible (DNA at 10 %: 14902-
   18544 from L1500). Tie paths change, as PR #91's do on AVX2: the owner's call.
 
+- **Float route on AArch64: float32 affine score-only past int16's regimes declines**
+  (2026-12-26). The int32 fallback won on related protein (spot, M1: L3000 Local 1602 ->
+  2329, L6000 Glocal 1370 -> 2310, 1.2-1.7x) and lost on long DNA (0.82-0.96 from L5000)
+  and unrelated protein (L3000 Local 0.78), so it is off for that case. A predictor (the
+  float kernel's lazy-F rounds, or the last pair's score density) could take the related
+  cells back; so could a proving int16 kernel that pays on NEON, which today's does not.
+
 - **The floating types' Grid floor is wrong for integral parameters** (2026-12-26). With the
   float route for paths, a float32 / double pair with integer parameters runs the int16
   direction-code fill wherever `auto` picks Pointers, and that beats Grid up to 512 rows
