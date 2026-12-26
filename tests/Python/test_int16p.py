@@ -325,3 +325,104 @@ def test_batches_take_the_tier():
                         assert list(b.scores()) == list(ref.scores()), (mode, gm, cls, gate)
                         if SIMD and gate == 2:
                             assert E._score16_stats()[0] == len(A)
+
+
+# ── The rebased scan (score16_rebase_impl.inl) ─────────────────────────────────────
+# NWGRAD_INT16P_REBASE is read once a process, so each setting runs in its own.
+_REBASE_CODE = r"""
+import sys, zlib, numpy as np, nwgrad
+from nwgrad import _tuning, nwgrad_ext as E
+FN = {("linear", "global"): "nw_score", ("linear", "local"): "sw_score", ("linear", "glocal"): "glocal_score",
+      ("affine", "global"): "nw_score_affine", ("affine", "local"): "sw_score_affine", ("affine", "glocal"): "glocal_score_affine"}
+_tuning.set_gate("score_int8", 0)
+if "band_global" in _tuning.GATES: _tuning.set_gate("band_global", 0)
+rng = np.random.default_rng(11)
+out = []; E._score16_stats(True, True)
+for it in range(int(sys.argv[1])):
+    na = int(rng.choice([4, 6, 20])); alpha = "ACGTDEFHIKLMNPQRSVWY"[:na]
+    scale = int(rng.choice([1, 3, 20, 100, 400])); eye = np.eye(na, dtype=bool)
+    if rng.random() < 0.5: M = np.where(eye, scale * int(rng.integers(1, 12)), -scale * int(rng.integers(0, 6)))
+    else: M = rng.integers(-6 * scale, 7 * scale, (na, na))
+    go = [int(rng.integers(0, 12 * scale)) for _ in range(2)]; ge = [int(rng.integers(0, 3 * scale)) for _ in range(2)]
+    if rng.random() < 0.5: go[1] = go[0]; ge[1] = ge[0]
+    P = nwgrad.AlignParams(nwgrad.SubstMatrix(M.astype(float), alphabet=alpha), go[0], ge[0], go[1], ge[1])
+    m = int(rng.choice([1, 2, 5, 33, 150, 400, 1100])); n = max(1, int(m * rng.choice([1.0, 1.0, 0.5, 2.0, 0.05, 1.1])))
+    a = rng.integers(0, na, m)
+    if rng.random() < 0.7:
+        b = np.resize(a, n).copy(); f = rng.random(n) < rng.choice([0.02, 0.15, 0.4]); b[f] = rng.integers(0, na, int(f.sum()))
+    else: b = rng.integers(0, na, n)
+    A = "".join(alpha[i] for i in a); B = "".join(alpha[i] for i in b)
+    for gm in ("affine", "linear"):
+        for mode in ("global", "local", "glocal"):
+            for suf in ("_int32", "_int64"):
+                f = getattr(nwgrad, FN[(gm, mode)] + suf)
+                for gate in (2, None):
+                    _tuning.set_gate("score_int16", gate); out.append(int(f(A, B, P)))
+r, o = E._score16_stats()
+print(zlib.crc32(np.array(out, dtype=np.int64).tobytes()), r, o)
+"""
+
+
+def _rebase_run(env, n=60):
+    e = dict(os.environ, **env)
+    out = subprocess.run([sys.executable, "-c", _REBASE_CODE, str(n)], env=e, capture_output=True, text=True, check=True)
+    h, runs, over = out.stdout.split()
+    return int(h), int(runs), int(over)
+
+
+def test_rebased_scan_gives_the_wide_scores():
+    # Every score, with the tier forced and at its default, under: the tier off (the wide
+    # kernels: the reference), the rebased kernel never / where needed / everywhere, and
+    # everywhere with blocks of 1 and 3 rows (the base moves at every row, ...).
+    ref = _rebase_run({"NWGRAD_INT16P": "0"})
+    assert ref[1] == 0
+    seen = {}
+    for env in ({"NWGRAD_INT16P_REBASE": "0"}, {}, {"NWGRAD_INT16P_REBASE": "2"},
+                {"NWGRAD_INT16P_REBASE": "2", "NWGRAD_INT16P_REBASE_ROWS": "1"},
+                {"NWGRAD_INT16P_REBASE": "2", "NWGRAD_INT16P_REBASE_ROWS": "3"}):
+        got = _rebase_run(env)
+        assert got[0] == ref[0], env
+        seen[tuple(sorted(env.items()))] = got
+    if SIMD:
+        off = seen[(("NWGRAD_INT16P_REBASE", "0"),)]
+        on = seen[()]
+        # the rebased kernel runs problems the plain ones cannot take at all
+        assert off[1] > 0 and on[1] > off[1], (off, on)
+
+
+_REBASE_LIVE = r"""
+import numpy as np, nwgrad
+from nwgrad import _tuning, nwgrad_ext as E
+_tuning.set_gate("score_int8", 0)
+if "band_global" in _tuning.GATES: _tuning.set_gate("band_global", 0)
+_tuning.set_gate("score_int16", 2)
+rng = np.random.default_rng(5)
+P = nwgrad.AlignParams(nwgrad.SubstMatrix(np.where(np.eye(4, dtype=bool), 60.0, -45.0), alphabet="ACGT"), 70.0, 9.0, 70.0, 9.0)
+a = rng.integers(0, 4, 1500); b = a.copy(); f = rng.random(1500) < 0.1; b[f] = rng.integers(0, 4, int(f.sum()))
+A = "".join("ACGT"[i] for i in a); B = "".join("ACGT"[i] for i in b)
+for fn in ("nw_score_affine", "glocal_score_affine", "sw_score_affine", "nw_score", "glocal_score"):
+    want = getattr(nwgrad, fn + "_double")(A, B, P)
+    E._score16_stats(True, True)
+    got = getattr(nwgrad, fn + "_int32")(A, B, P)
+    r, o = E._score16_stats()
+    print(fn, int(got == want), int(want), r, o)
+"""
+
+
+@pytest.mark.skipif(not SIMD, reason="the tier needs a simd level")
+def test_rebased_scan_takes_what_the_plain_kernels_refuse():
+    # 1500 residues at +60 a match: the gain bound is 90000 and the scores ~60000, far past
+    # int16.  With the rebased kernel every one is proved in int16 lanes (a run, no failed
+    # proof for Global / Glocal; Local's plain run fails first and the rebased one follows);
+    # without it Global / Glocal are not run at all and Local's proof fails.
+    def run(env):
+        e = dict(os.environ, **env)
+        out = subprocess.run([sys.executable, "-c", _REBASE_LIVE], env=e, capture_output=True, text=True, check=True)
+        return {l.split()[0]: tuple(int(x) for x in l.split()[1:]) for l in out.stdout.splitlines()}
+    on, off = run({}), run({"NWGRAD_INT16P_REBASE": "0"})
+    for fn, (ok, want, runs, over) in on.items():
+        assert ok == 1 and want > 40000, (fn, want)
+        assert (runs, over) == ((2, 1) if fn.startswith("sw") else (1, 0)), (fn, runs, over)
+    for fn, (ok, want, runs, over) in off.items():
+        assert ok == 1
+        assert (runs, over) == ((1, 1) if fn.startswith("sw") else (0, 0)), (fn, runs, over)
