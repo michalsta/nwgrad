@@ -330,6 +330,7 @@ struct Score16Job {
     std::vector<int16_t>* scratch;
     int score;                              // out
     int overflow;                           // out: 1 = re-run wider
+    int rebase;                             // the rebased kernel only (score16_rebase_impl.inl): rows a block may hold
 };
 using score16_fn = void (*)(Score16Job&);
 // Its out-of-line entry (simd_levels.cpp; the request is the int8 tier's, mode =
@@ -994,7 +995,10 @@ inline Score8Stats& score16_stats() noexcept { static Score8Stats s; return s; }
 // score) / (m + n)), and the next problem of the type runs the tier only when that rate,
 // at its own G and lengths, stays within the int16 range.  `g` / `len` hold the pending
 // problem's until the caller notes the wide score (score16_note).
-struct Score16Pred { float rate[18]; float g, len; };
+// `rb_skip` / `rb_pen`: the rebased kernel's own back-off (score16_rebase_impl.inl; its
+// proof fails on other grounds than the plain kernel's): after a failure the next
+// rb_pen problems of the type skip it, rb_pen doubling up to 255; a success clears it.
+struct Score16Pred { float rate[18]; float g, len; unsigned char rb_skip[18], rb_pen[18]; };
 inline Score16Pred& score16_pred() noexcept { static thread_local Score16Pred p{}; return p; }
 inline void score16_note(int key, bool local, double wide) noexcept {
     Score16Pred& p = score16_pred();
@@ -2194,6 +2198,7 @@ struct LevelKernels {
     band_fn_t<int64_t> band_i64 = nullptr;
     band_try_fn        band_try = nullptr;
     bitpar_pass_fn     bitpar = nullptr;    // the unit-cost tier's pass (bitpar_kernel_impl.inl); null: the scalar one
+    score16_fn         score_i16r = nullptr;   // the proving int16 scan, rebased (score16_rebase_impl.inl, the band unit)
     template <class T> band_fn_t<T> band_of() const noexcept {
         if constexpr (std::is_same_v<T, double>)        return band_d;
         else if constexpr (std::is_same_v<T, float>)    return band_f;
@@ -2273,6 +2278,7 @@ void register_level_profile(SimdLevel l, typename TypedKernels<T>::profile_fn pr
 NWGRAD_BASELINE_ONLY
 void register_level_band(SimdLevel l, band_fn_t<double> d, band_fn_t<float> f, band_fn_t<int16_t> i16,
                          band_fn_t<int32_t> i32, band_fn_t<int64_t> i64, bitpar_pass_fn bitpar);
+void register_level_score16r(SimdLevel l, score16_fn f);
 NWGRAD_BASELINE_ONLY
 void register_level_common(SimdLevel l, int row_block, score8_fn score_i8);
 // The int16 proving score kernel (score16_kernel_impl.inl), from the level's typed unit.

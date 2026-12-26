@@ -240,12 +240,29 @@ int score16_try_impl(const Score8Req& q, int& score) {
             if (v > rmax[c]) rmax[c] = v;
             if (v > cmax[d]) cmax[d] = v;
         }
-    long long ga = 0, gb = 0;
-    for (int i = 0; i < q.m; ++i) ga += rmax[q.a[i]];
+    long long ga = 0, gb = 0, rtop = 0;
+    for (int i = 0; i < q.m; ++i) { ga += rmax[q.a[i]]; rtop = std::max(rtop, rmax[q.a[i]]); }
     for (int j = 0; j < q.n; ++j) gb += cmax[q.b[j]];
     const long long gain = std::min(ga, gb);
     const bool local = q.am == kScore8Local;
-    if (!local && gain > 32766) return 0;
+    // The rebased scan (score16_rebase_impl.inl) takes what the plain kernels cannot hold:
+    // Global / Glocal with G > 32766, and whatever the predictor expects to overflow.
+    // NWGRAD_INT16P_REBASE: 0 never (the tier as it was), 1 (default) those, 2 every
+    // problem it can run (the tests); NWGRAD_INT16P_REBASE_ROWS: rows a block may hold (64).
+    static const int64_t rb_env = env_nonneg_int("NWGRAD_INT16P_REBASE");
+    static const int64_t rb_rows_env = env_nonneg_int("NWGRAD_INT16P_REBASE_ROWS");
+    static const int64_t rb_lin_env = env_nonneg_int("NWGRAD_INT16P_REBASE_LINEAR");
+    const int rb_mode = rb_env < 0 ? 1 : static_cast<int>(std::min<int64_t>(rb_env, 2));
+    const int rb_rows = rb_rows_env > 0 ? static_cast<int>(std::min<int64_t>(rb_rows_env, 1 << 20)) : 64;
+    const score16_fn fnr = level_kernels(q.backend).score_i16r;
+    const bool rb_ok = rb_mode > 0 && fnr && rtop <= 8191 &&
+                       static_cast<long long>((q.n + W - 1) / W) * gea <= 32767 &&
+                       (!q.linear || rb_mode == 2 || rb_lin_env != 0);
+    bool rebase = rb_mode == 2 && rb_ok;
+    if (!local && gain > 32766) {
+        if (!rb_ok) return 0;
+        rebase = true;
+    }
     Score16Pred& pr = score16_pred();
     if (mode == 1) {
         // Local with G < 32767 cannot overflow at all; else the last problem's rate decides.
@@ -253,7 +270,11 @@ int score16_try_impl(const Score8Req& q, int& score) {
         const bool hold = local ? (gain >= 32767 && r * static_cast<double>(gain) >= 32767.0 * 0.97)
                                 : r * (static_cast<double>(q.m) + q.n) >= 32768.0 * 0.97;
         pr.g = static_cast<float>(gain); pr.len = static_cast<float>(q.m) + static_cast<float>(q.n);
-        if (hold) return -1;
+        if (hold && !rebase) {
+            if (!rb_ok) return -1;
+            rebase = true;
+        }
+        if (rebase && rb_mode != 2 && pr.rb_skip[q.key]) { --pr.rb_skip[q.key]; return -1; }
     }
     Score16Job job{};
     job.a = q.a; job.m = q.m;
@@ -269,11 +290,27 @@ int score16_try_impl(const Score8Req& q, int& score) {
         job.variant = lazy == 1 ? 1 : 0;
     }
     job.scratch = &sc.rows;
-    fn(job);
     Score8Stats& st = score16_stats();
-    if (st.on.load(std::memory_order_relaxed)) {
-        st.runs.fetch_add(1, std::memory_order_relaxed);
-        if (job.overflow) st.overflows.fetch_add(1, std::memory_order_relaxed);
+    const auto count = [&] {
+        if (st.on.load(std::memory_order_relaxed)) {
+            st.runs.fetch_add(1, std::memory_order_relaxed);
+            if (job.overflow) st.overflows.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+    if (!rebase) {
+        fn(job);
+        count();
+        if (job.overflow && rb_ok) rebase = true;   // the plain kernel could not hold it: the rebased one may
+    }
+    if (rebase && (job.overflow || job.rebase == 0)) {
+        job.rebase = rb_rows;
+        job.overflow = 0;
+        fnr(job);
+        count();
+        if (mode == 1) {
+            if (job.overflow) pr.rb_skip[q.key] = pr.rb_pen[q.key] = static_cast<unsigned char>(std::min(2 * pr.rb_pen[q.key] + 1, 255));
+            else              pr.rb_pen[q.key] = 0;
+        }
     }
     if (job.overflow) return mode == 2 ? 0 : -1;
     if (mode == 1) score16_note(q.key, local, static_cast<double>(job.score));
@@ -754,6 +791,7 @@ void band_pred_reset() noexcept {
     for (auto& x : p.skip) x.store(0, std::memory_order_relaxed);
     for (auto& x : p.busy) x.store(0, std::memory_order_relaxed);
 }
+void register_level_score16r(SimdLevel l, score16_fn f) { level_table()[(int)l].score_i16r = f; }
 void register_level_band(SimdLevel l, band_fn_t<double> d, band_fn_t<float> f, band_fn_t<int16_t> i16,
                          band_fn_t<int32_t> i32, band_fn_t<int64_t> i64, bitpar_pass_fn bitpar) {
     LevelKernels& k = level_table()[(int)l];
