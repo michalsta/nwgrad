@@ -342,14 +342,11 @@ TEST_CASE("auto takes Grid for integer T where it splits", "[grid][traceback]") 
         REQUIRE(c.ran_grid() == simd);
         if (simd) REQUIRE(c.alignment() == cp.alignment());
         // int16 Global / Glocal (2026-11-10): Grid past hb_cutoff, except AVX-512, where they
-        // keep hirschberg_pmax below 2500 / 600 rows (Global / Glocal; it beat Grid at 32 lanes),
-        // and AVX2 Global below 1000 rows (DNA L600 on nighthaven); these pairs have 800, so
-        // Glocal takes Grid on every simd level and Global on none of AVX2 / AVX-512
+        // keep hirschberg_pmax below 2500 / 600 rows (Global / Glocal; it beat Grid at 32 lanes).
+        // (AVX2 Global kept it below 1000 rows until 2026-12-26.)  These pairs have 800, so
+        // Glocal takes Grid on every simd level and Global on all but AVX-512.
         const bool c16grid = simd;
-        bool g16grid = simd && !is_avx512(kern);
-#if !(defined(__aarch64__) || defined(_M_ARM64))
-        if (kern == static_cast<int>(SimdLevel::Avx2)) g16grid = false;
-#endif
+        const bool g16grid = simd && !is_avx512(kern);
         Aligner<GapModel::Affine, AlignMode::Global, AlignBand::Full, int16_t> g16, g16p;
         run(g16, TracebackMode::Default, kern, A, B); run(g16p, TracebackMode::Pointers, kern, A, B);
         REQUIRE(g16.ran_grid() == g16grid);

@@ -3855,7 +3855,7 @@ private:
     // (results/spot.md "Round 2"); nighthaven AVX2 L1000 0.84-0.91; skynet-class sse4 see
     // AGENTS.md "int16 Global auto takes Grid".  So hb_cutoff there; AVX-512 below
     // (kInt16GridMinRows512).  Local: 0 (Grid past the budget, as before).
-    // AVX2, Global only: from 1000 rows.  nighthaven (2026-11-10, PR #55) grid / pmax DNA L600
+    // AVX2, Global only: from 1000 rows UNTIL 2026-12-26 (below).  nighthaven (2026-11-10, PR #55) grid / pmax DNA L600
     // 1.013 at 1 thread, 1.038 at 6 (Grid's scalar base case: 0.300 vs pmax's 0.295 ns/cell),
     // protein L600 0.83-0.85, L1000 up wins; Glocal wins everywhere (0.25-0.56), so it keeps
     // hb_cutoff.  PR #45's striped Grid base case should let this floor drop to hb_cutoff.
@@ -3871,8 +3871,15 @@ private:
         !std::is_same_v<T, int16_t> ? 0
         : AM == AlignMode::Global   ? 2500
         : AM == AlignMode::Glocal   ? 600 : 0;
-    static constexpr int kInt16GridMinRowsAvx2 =
-        (std::is_same_v<T, int16_t> && AM == AlignMode::Global) ? 1000 : 0;
+    // AVX2 Global re-measured 2026-12-26, with the striped base block (PR #45) on main:
+    // nighthaven, `auto` (pmax) against explicit Grid, own fills, paths, Mcell/s, 1 thread:
+    // DNA 2 / -4, 4 + 2k at 10 % substitutions L550 3327 / 3857, L700 3245 / 4822, L850 3366 /
+    // 5503, L990 3419 / 6326 (30 % substitutions the same); protein BLOSUM62 10 + k L550
+    // 2554 / 3527, L700 2777 / 4384.  6 threads: DNA L550-L990 1.13-1.78x, protein L550-L700
+    // 1.33-1.49x.  And Grid's path is Pointers', so the adaptive band may serve the pair
+    // (DNA at 10 %: 8128 at L550, 10377 at L850), which a splitting Hirschberg's cannot.
+    // So the floor is hb_cutoff there too.
+    static constexpr int kInt16GridMinRowsAvx2 = 0;
     static int int16_grid_min_rows(int backend) noexcept {
 #if !(defined(__aarch64__) || defined(_M_ARM64))
         if (backend == static_cast<int>(SimdLevel::Avx512)) return kInt16GridMinRows512;
