@@ -46,6 +46,9 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   `hirschberg_pmax` below 1000 rows there). Scores are identical; where alignments tie the
   path is now `traceback="pointers"`' one. 1.16-1.85x on DNA, 1.38-1.58x on protein, and
   the adaptive band can now serve such pairs (to 3x).
+- **int16 Global `traceback="auto"` on AVX-512 runs Pointers at 513-1299 rows and Grid
+  from 1300** (it kept `hirschberg_pmax` below 2500 rows). Scores are identical; where
+  alignments tie the path is now `traceback="pointers"`' one. 1.5-2.0x.
 - **`traceback="auto"` now gives the exact optimum, Pointers' path, for affine
   alignments in float32 and float64.** Long pairs now run the new `"grid"` traceback
   (below). Local pairs of up to 2²⁵ cells (about 5800 × 5800) run as `"pointers"`,
