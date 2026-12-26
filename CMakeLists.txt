@@ -687,6 +687,24 @@ if (NWGRAD_BUILD_TESTS)
             PROPERTIES ENVIRONMENT "NWGRAD_ISA=${isa}")
     endforeach()
 
+    # ── the float route, once per instruction set ────────────────────────────────
+    #
+    # The suite runs with the float route off (tests/cpp/main.cpp), so that fixtures with
+    # integral parameters keep testing the floating score kernels.  These run the
+    # score-only cases with it ON (float32 / double scores through the integer kernels,
+    # against the same type's own fills), and the Grid and traceback-mode cases (the
+    # direction-code fills and Grid's kernels behind the route, against the Scores fill and
+    # the scalar backend, which the route does not touch).
+    # Two entries, not one per level: these cases walk every backend the CPU has
+    # themselves, so NWGRAD_ISA only moves the default one.  (Five entries of all three
+    # tags doubled the C++ test time: CI's clang job 50 -> 96 min, the sanitizer jobs
+    # past 4 h.)
+    add_test(NAME cpp_tests_float_route COMMAND nwgrad_tests "[floatroute],[grid],[traceback]")
+    set_tests_properties(cpp_tests_float_route PROPERTIES ENVIRONMENT "NWGRAD_FLOAT_INT=1")
+    add_test(NAME cpp_tests_float_route_sse2 COMMAND nwgrad_tests "[grid],[traceback]")
+    set_tests_properties(cpp_tests_float_route_sse2
+        PROPERTIES ENVIRONMENT "NWGRAD_ISA=sse2;NWGRAD_FLOAT_INT=1")
+
     # ── tracks, once per instruction set ─────────────────────────────────────────
     #
     # Every tracked leveled kernel against the scalar tracked fill (test_tracks.cpp).

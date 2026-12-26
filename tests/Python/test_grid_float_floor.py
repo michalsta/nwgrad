@@ -110,4 +110,9 @@ def test_double_one_thread_budget_follows_the_floor():
     assert out["default"][1:] == out[0][1:]
     cells = (L + 1) * (L + 1)
     if 8192 * 1024 < cells * w * 24 <= 16384 * 1024:
-        assert out["default"][0][0] == 0 and out[0][0][0] > 0, out
+        assert out["default"][0][0] == 0, out
+        # With the floor off they share -- except at the SSE levels, where the one-thread
+        # float budget also follows the machine's cache (cache_half_kb) and may keep them
+        # on their own fills either way (cudak: 5.4 MiB).
+        if w != 2:
+            assert out[0][0][0] > 0, out

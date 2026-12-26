@@ -175,3 +175,63 @@ def test_int64_narrow_groups_at_sse4(mode, threads):
     assert _plan("int64", "dna", 60, mode, threads, kernel="sse4") == [32, 0]
     assert _plan("int64", "dna", 120, mode, threads, kernel="sse4")[0] == 0
     assert _plan("int64", "dna", 120, mode, threads, kernel="sse4", inter_group_bytes=None) == [32, 0]
+
+
+def _has(level):
+    try:
+        _plan("int16", "dna", 20, "global", 1, n=2, kernel=level)
+    except ValueError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("mode", ["global", "local"])
+def test_avx512_budgets(mode):
+    if not _has("avx512"):
+        pytest.skip("needs the avx512 level")
+    two = (os.cpu_count() or 1) >= 4       # two threads that do not share a core
+    # Affine, int16 lanes (192 B a cell): small alphabets share to 3072 KiB with several
+    # threads (L126), protein to 1536 KiB (L88).
+    if two:
+        assert _plan("int16", "dna", 110, mode, 2, kernel="avx512") == [32, 0]
+        assert _plan("int32", "dna", 110, mode, 2, kernel="avx512") == [32, 0]
+        assert _plan("int16", "dna", 150, mode, 2, kernel="avx512")[0] == 0
+        assert _plan("int16", "protein", 80, mode, 2, kernel="avx512") == [32, 0]
+        assert _plan("int16", "protein", 110, mode, 2, kernel="avx512")[0] == 0
+        # int64: int32-lane groups to 2048 KiB (L102), then the int16-lane own fill.
+        assert _plan("int64", "dna", 90, mode, 2, kernel="avx512") == [32, 0]
+        assert _plan("int64", "dna", 130, mode, 2, kernel="avx512")[0] == 0
+        # Linear, int16 lanes: 49000 cells (L220).
+        assert _plan("int16", "dna", 200, mode, 2, gap="linear", kernel="avx512") == [32, 0]
+        assert _plan("int32", "dna", 200, mode, 2, gap="linear", kernel="avx512") == [32, 0]
+        assert _plan("int16", "dna", 260, mode, 2, gap="linear", kernel="avx512")[0] == 0
+    # One thread: int64 leaves its groups past 2048 KiB; linear int16 shares through L700.
+    assert _plan("int64", "dna", 200, mode, 1, kernel="avx512")[0] == 0
+    assert _plan("int16", "dna", 600, mode, 1, n=32, gap="linear", kernel="avx512") == [32, 0]
+    # One thread, floats (192 B a cell): float32 to 32 MiB over small alphabets (L413), 64 MiB
+    # otherwise (L584); double to 24 MiB (L357).
+    assert _plan("float32", "dna", 380, mode, 1, n=16, kernel="avx512") == [16, 0]
+    assert _plan("float32", "dna", 460, mode, 1, n=16, kernel="avx512")[0] == 0
+    assert _plan("float32", "protein", 500, mode, 1, n=16, kernel="avx512") == [16, 0]
+    assert _plan("double", "dna", 330, mode, 1, n=16, kernel="avx512") == [16, 0]
+    assert _plan("double", "dna", 400, mode, 1, n=16, kernel="avx512")[0] == 0
+    # One thread, Global: an int16 group over a small alphabet stops at 5632 KiB (L170).
+    want = 0 if mode == "global" else 32
+    assert _plan("int16", "dna", 220, mode, 1, kernel="avx512")[0] == want
+
+
+def test_neon_budgets():
+    if "neon" not in LEVELS:
+        pytest.skip("needs the neon level")
+    # int64: int32-lane groups (4 lanes, 48 B a cell) to 400 KiB (L91), then the own fill.
+    for mode in ("global", "local"):
+        assert _plan("int64", "dna", 80, mode, 1, kernel="neon") == [32, 0]
+        assert _plan("int64", "dna", 140, mode, 1, kernel="neon")[0] == 0
+        assert _plan("int32", "dna", 140, mode, 1, kernel="neon") == [32, 0]
+    # Linear over a small alphabet: Local floats leave the shared fill past 25000 cells
+    # (L157), float32 Global past 200000 (L446); the integers stay.
+    assert _plan("float32", "dna", 200, "local", 1, gap="linear", kernel="neon")[0] == 0
+    assert _plan("double", "dna", 200, "local", 1, gap="linear", kernel="neon")[0] == 0
+    assert _plan("float32", "dna", 300, "global", 1, gap="linear", kernel="neon") == [32, 0]
+    assert _plan("float32", "dna", 500, "global", 1, gap="linear", kernel="neon")[0] == 0
+    assert _plan("int16", "dna", 400, "local", 1, gap="linear", kernel="neon") == [32, 0]

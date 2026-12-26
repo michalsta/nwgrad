@@ -98,6 +98,28 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   type. Scores never change. Measured on AVX2: 2.3-2.8x on those problems (protein
   L3000, DNA L10000), 1.2-1.9x on linear gaps at L1000; on AVX-512 1.5-3.0x on the long
   problems. On by default on x86, off on ARM64 (mixed there); gate `score_int16`.
+  Problems whose values leave the 16-bit range altogether (protein Global from about
+  5800 residues, DNA from 16000, Local scores past 32767) run the same lanes with a
+  moving base: every few dozen rows the row is shifted to keep its largest value under
+  the top, and the result is again proven or rerun wider. AVX2, 1 thread: protein
+  L6000-L20000 affine 2.1-2.8x (Global, Glocal, Local), long DNA Glocal / Local 2.3-2.5x,
+  int64 linear 2.1-2.4x; 6 threads, protein L10000: 2.3-2.8x.
+- **Integer speed for the float classes when the parameters are integers.** A float32 /
+  double score-only problem whose substitution scores and gap parameters are all
+  integers (BLOSUM62 with 11 + k, DNA +2 / -4) now runs the integer score kernels. The
+  score is the floating kernel's bit for bit: its own arithmetic is exact on such
+  problems, and the route declines where it would not be. AVX2, 1 thread, own fills:
+  float32 1.8-4.6x, double 2.5-7.5x (protein and DNA, L300-L10000, Local /
+  Glocal / protein Global). Long related Global pairs, which the adaptive band takes,
+  run its integer lanes: there paths and hard gradients gain too (DNA L10000 affine path
+  float32 8690 -> 16056, double 4236 -> 16066 Mcell/s; score double 5164 -> 34453).
+  Paths and hard gradients elsewhere run the integer direction-code fills and Grid
+  kernels, with the same alignments, ties included: own fills under `auto`, AVX2, 1
+  thread, float32 1.0-2.3x, double 1.3-3.0x (protein L1000 affine Global 2029 -> 4015 /
+  1438 -> 3959 Mcell/s). Not yet: the linear H-table fill, batches' shared groups of
+  short pairs. `NWGRAD_FLOAT_INT=0` turns it off.
+  Local score-only calls also take the int8 tier (as the integer classes do): long
+  unrelated pairs 1.6-2.9x over the route without it.
 - **Adaptive band for Global alignment**: a Global problem with non-negative gap
   parameters and at least 300 residues a side is first filled on a diagonal band whose
   width is then proved sufficient; scores, paths and gradients are those of the full
@@ -165,6 +187,10 @@ M1 (NEON). All builds use release-wheel compiler flags.
   gradient 0.67–0.74 for miRNA and 0.84–0.85 for DNA L100. Score-only: 0.64 from
   table-lookup substitution scores in the inter-pair kernels. On AVX-512, int8 lanes
   bring miRNA score-only to 0.81 for int16 and 0.47 for int32 (1 thread).
+- **Short pairs with learned parameters.** The shared fill builds its B-residue masks
+  several columns at a time in registers on x86. A training step on 22 x 50 pairs with
+  real-valued or tracked parameters takes 0.94–0.99× the time on AVX2, 0.96–0.98× at SSE4
+  and 0.93–0.97× on AVX-512. Results are bit-identical.
 - **Long Global DNA score-only batches in float32 / double** now take the per-pair route
   where the adaptive band serves it, instead of the inter-pair kernel that bypassed the
   band. Related DNA L1000 pairs on AVX2: 0.25–0.56 of the time (1 and 6 threads); on SSE4
@@ -194,6 +220,11 @@ M1 (NEON). All builds use release-wheel compiler flags.
 - **Wheel compiler (gcc) codegen fixes:** over 116 protein cells on AVX2, geometric
   mean speed 1.04×. Integer score-only gained 14–20 %.
 
+- **Short affine Global pairs at the integer types take the adaptive band more often.**
+  The reduced band budget for affine integer problems applied under 1000 residues at every
+  level; it now applies under 520 (scores) / 350 (paths) residues at AVX2, 700 / 450 at
+  AVX-512 and not at all at SSE or NEON. Same results. int32 DNA at 10 % substitutions + 2 % + 2 % indels, AVX2, 1 thread:
+  paths L500 4258 -> 8681, L990 6311 -> 10430 Mcell/s; scores L990 11388 -> 17110.
 - **Long Global pairs, paths with several threads: the adaptive band no longer steps
   aside.** A float32 / double path used to give up the band whenever the threads' code
   tables together passed 32 MiB, however narrow the band; now the band runs while its share
@@ -213,9 +244,16 @@ M1 (NEON). All builds use release-wheel compiler flags.
   which int16 `auto` uses for short pairs, no longer moves stale tables before each pair**
   (results unchanged): about 9 % on such batches, and 1.5-1.7x where a batch also had a
   few shared groups.
-
-### Platforms and packaging
-
+- **AVX-512: batches of short and medium pairs are routed by measured budgets** (results
+  unchanged). The shared fill's integer budgets there predated the narrowed own fills:
+  int16 / int32 DNA batches of 80-120 residues ran 1.2-2.5x slower than they could with
+  several threads, linear ones of 160-200 residues 1.7-2.7x, int64 batches of 200-300
+  residues 1.3-2.0x with one thread, float32 batches of 400 residues 1.2-1.6x with one
+  thread. On Apple Silicon int64 batches past ~100 residues (1.1-1.9x) and linear-gap float
+  Local batches (1.1-2.2x) leave a shared fill that lost there.
+- **Older x86 CPUs (the SSE levels), one thread, float32 / double pairs of about 280-500
+  residues** no longer share a fill whose tables overflow the cache: the limit now follows
+  the machine's L2 + L3 sizes. On an AMD Piledriver, 1.2-2.5x faster there. Same results.
 - **Integer batches on AVX2 pick the shared or the own fill where each wins** (results
   unchanged; int64 on the SSE levels too: up to 1.9x at 100-250 residues on an Intel core,
   more on older AMD ones). DNA-sized alphabets in int16 / int32 lanes share their fill up to ~160
@@ -227,6 +265,9 @@ M1 (NEON). All builds use release-wheel compiler flags.
   (integers 1.2-1.8x at 200-300 residues, up to 2.4x with more threads than cores), and
   double leaves the shared fill where its own Grid fill wins (local: 1.2-1.6x from 200
   residues).
+
+### Platforms and packaging
+
 - **Python:** `requires-python >= 3.10`. Wheels for CPython 3.10–3.15 and the
   free-threaded 3.14t / 3.15t builds (Linux and macOS).
 - **Wheels:** Linux x86_64 and aarch64 (manylinux_2_28 and musllinux_1_2), macOS arm64
