@@ -5739,8 +5739,16 @@ With the new default there (band off -> before -> after): scores L400 at 10 % + 
   108144, paths 39398 -> 68054. (The short score cells read 0.94-0.96 in that second run,
   also where the band declines in both wheels; alternated, the wheels agree to 0.1 %: the
   laptop's temperature.)
+- spot NEON (M1 under macOS, 8 int16 lanes), int16 and int32, 90 cells a run: 1 thread
+  L300-L500 0.97-1.93 (median 1.07), L600-L990 1.00-2.42 (10 % + 2 %: L600 scores 5131 ->
+  9974, paths 3029 -> 6423; L990 scores 6285 -> 13591, paths 4301 -> 8124); 4 threads
+  0.94-2.52 (median 1.14; the 0.94 is one L300 cell where both arms prove every pair). The
+  narrowed full fill is slow there (5.1 Gcell/s scores), so the band pays from L300.
+  (The band itself against no band on NEON, same run: L3000 at 5 % int32 score 5211 ->
+  29197, path 3974 -> 16608. It is on at every level: `kBandModeDefault` 1; the "off on
+  AArch64" in the adaptive-band section above predates that.)
 So `band_affine_int_long(level, path)`: AVX2 520 residues for scores, 350 for paths; the SSE
-levels 0 (no reduced share); AVX-512 700 for scores, 450 for paths. Results cannot change (the band is exact and its path is Pointers' own).
+levels and NEON 0 (no reduced share); AVX-512 700 for scores, 450 for paths. Results cannot change (the band is exact and its path is Pointers' own).
 With the new default, nighthaven, int32, band off -> before -> after, Mcell/s: paths L400
 at 10 % + 2 % 4733 -> 4740 -> 7267, L500 4249 -> 4258 -> 8681, L600 4281 -> 4357 -> 8804,
 L990 6339 -> 6311 -> 10430; scores L600 11746 -> 11017 -> 13728, L990 11394 -> 11388 ->

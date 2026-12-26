@@ -1085,8 +1085,13 @@ inline constexpr int kBandAffineIntLongAvx2Score = 520, kBandAffineIntLongAvx2Pa
 inline constexpr int kBandAffineIntLongAvx512Score = 700, kBandAffineIntLongAvx512Path = 450;
 inline int band_affine_int_long(int level, bool path) noexcept {
 #if defined(__aarch64__) || defined(_M_ARM64)
+    // NEON: none.  spot (M1, macOS, 2026-12-26), whole budget / reduced share, int16 and int32,
+    // scores, paths and hard gradients, five divergences: 1 thread L300-L500 0.97-1.93 (median
+    // 1.07), L600-L990 1.00-2.42 (10 % + 2 %: L600 score 5131 -> 9974, path 3029 -> 6423; L990
+    // 6285 -> 13591); 4 threads 0.94-2.52 (median 1.14).  The narrowed full fill is slow there
+    // (5.1 Gcell/s scores, 3.0-3.6 paths), so the band pays at every length.
     (void)level; (void)path;
-    return kBandAffineIntLong;
+    return 0;
 #else
     if (level == static_cast<int>(SimdLevel::Avx2)) return path ? kBandAffineIntLongAvx2Path : kBandAffineIntLongAvx2Score;
     if (level == static_cast<int>(SimdLevel::Sse4) || level == static_cast<int>(SimdLevel::Baseline)) return 0;
