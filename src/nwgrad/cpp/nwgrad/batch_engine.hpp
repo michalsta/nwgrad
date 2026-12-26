@@ -1472,13 +1472,14 @@ private:
     // own / shared: AVX2 float32 L40 0.90-0.96, L50 0.91-1.04, L60 1.20-1.34 (3100 cells);
     // double L30 1.00, L40 1.09-1.18, L50 1.38-1.57 (1300); sse4 float32 L30 0.76-0.82, L40
     // 0.92-1.02, L50 1.10-1.22 (2000); double L30 1.31-1.34 affine, 1.00 linear (0).
-    // AVX-512's values are still the wrapper's (to re-measure on solace).
+    // solace AVX-512 (1 / 8 threads): float32 L70 0.77-0.89, L80 0.87-1.04, L100 1.04-1.25
+    // (8000 cells); double L40 0.82-0.93, L50 0.81-1.05, L60 1.01-1.34 (3100).
     static size_t float_shared_score_cells_(int level) noexcept {
         if constexpr (kFloatNarrow) {
             static const int64_t env = env_nonneg_int("NWGRAD_FLOAT_SHARED_SCORE_CELLS");   // measuring
             if (env >= 0) return static_cast<size_t>(env);
 #if !(defined(__aarch64__) || defined(_M_ARM64))
-            if (level == static_cast<int>(SimdLevel::Avx512)) return sizeof(T) == 4 ? 11000 : 5000;
+            if (level == static_cast<int>(SimdLevel::Avx512)) return sizeof(T) == 4 ? 8000 : 3100;
             if (level == static_cast<int>(SimdLevel::Avx2)) return sizeof(T) == 4 ? 3100 : 1300;
 #endif
             (void)level;
