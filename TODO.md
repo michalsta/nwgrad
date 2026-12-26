@@ -595,3 +595,21 @@ at `grid_float_min_rows`). Taking it needs the one-thread `grid_own` budget rule
 through L500 (0.65-0.74). Worth 10-20 % on double linear batches of 400-512 residues with
 several threads.
 
+- **The integer classes' adaptive-band budget for short affine paths looks too tight on
+  low-indel pairs** (2026-12-26, nighthaven AVX2, DNA 10 % substitutions + 2 % + 2 % indels,
+  affine 4 + 2k, paths): the int32 class (integer budget: `band_affine_int_narrow_frac`,
+  `kBandAffineIntPctOfMax`) sent 108 of 150 L1000 pairs and 10 of 64 L400 pairs to the band
+  and read 7656 / 4839 Mcell/s; the float32 class with integral parameters (floating
+  budget, the same integer lanes) sent every pair and read 10689 / 6593. Score-only at
+  L1000: 14178 with the policy, 16911 with the band forced. The budget was set on the
+  fleet's fixtures (6 % indels). Re-derive it over divergence, 1 and 6 threads.
+
+- **The floating types' Grid floor is wrong for integral parameters** (2026-12-26). With the
+  float route for paths, a float32 / double pair with integer parameters runs the int16
+  direction-code fill wherever `auto` picks Pointers, and that beats Grid up to 512 rows
+  (nighthaven AVX2, protein L200 / L400 affine Global hard gradient: `pointers` 2886 / 3511,
+  `auto` = Grid 1739 / 2189, the int32 class 4718 / 4750 Mcell/s). `Aligner::grid_ok_`
+  takes Grid from `grid_float_min_rows` (150 / 200 rows) without knowing the parameters.
+  It needs the aligner to know (a flag per params from the batch, or a per-thread
+  predictor fed by the route: Grid and Pointers return the same path, so a stale guess
+  costs time only). An engine change: the placement protocol applies.

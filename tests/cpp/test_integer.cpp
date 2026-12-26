@@ -26,6 +26,7 @@
 #include "align_params.hpp"
 #include "aligner.hpp"
 #include "simd_levels.hpp"
+#include "int16_sat_bound.hpp"
 
 namespace {
 
@@ -472,4 +473,45 @@ TEMPLATE_TEST_CASE("integer path narrowing is bit-identical to the wide fill", "
         if (backends[k] == kBackendScalar) CHECK(st.narrowed == 0);   // the scalar backend never narrows
         else                               CHECK(st.narrowed > st.compared / 4);
     }
+}
+
+
+// The float route (simd_levels.cpp, float_int_score) decides the int16 saturating regime
+// from a copy of the aligner's bound; the two must agree wherever the route asks.
+TEST_CASE("the float route's int16 bound is the aligner's", "[integer]") {
+    std::uint64_t st = 0x9E3779B97F4A7C15ull;
+    auto rnd = [&](long long lo, long long hi) {
+        st ^= st << 13; st ^= st >> 7; st ^= st << 17;
+        return lo + static_cast<long long>(st % static_cast<std::uint64_t>(hi - lo + 1));
+    };
+    int sat = 0, refused = 0, plain = 0;
+    for (int it = 0; it < 400000; ++it) {
+        const long long scale = std::vector<long long>{1, 1, 2, 5, 20, 100, 1000}[rnd(0, 6)];
+        const long long spos = rnd(0, 12) * scale, sneg = rnd(0, 12) * scale;
+        const bool lin = rnd(0, 2) == 0;
+        const long long goa = lin ? 0 : rnd(0, 14) * scale, gob = lin ? 0 : rnd(0, 14) * scale;
+        const long long gea = rnd(0, 4) * scale, geb = rnd(0, 4) * scale;
+        const long long m = rnd(1, rnd(0, 3) ? 3000 : 40000), n = rnd(1, rnd(0, 3) ? 3000 : 40000);
+        if (spos > 32767 || sneg > 32767 || goa + gea > 32767 || gob + geb > 32767) continue;
+        const long long step = std::max({spos, sneg, goa + gea, gob + geb});
+        if (step <= 0 || step > 8191) continue;   // (step_max is capped at nw_int_cap<int16_t>)
+        NwIntBound<std::int16_t> ib;
+        ib.step_max = static_cast<std::int16_t>(step);
+        ib.smax_pos = static_cast<std::int16_t>(spos); ib.smax_neg = static_cast<std::int16_t>(sneg);
+        ib.goa_pos = static_cast<std::int16_t>(goa); ib.gob_pos = static_cast<std::int16_t>(gob);
+        ib.gea_pos = static_cast<std::int16_t>(gea); ib.geb_pos = static_cast<std::int16_t>(geb);
+        for (const bool local : {false, true}) {
+            const int why = local ? nw_int_bound_check<std::int16_t, true, false>(ib, static_cast<int>(m), static_cast<int>(n))
+                                  : nw_int_bound_check<std::int16_t, false, false>(ib, static_cast<int>(m), static_cast<int>(n));
+            const bool quarter = m + n + 2 + nw_int_pad_cols <= static_cast<long long>(nw_int_cap<std::int16_t>) / step;
+            REQUIRE((why == 0) == quarter);
+            if (quarter) { ++plain; continue; }
+            const bool ok = nw_int16_sat_regime_ok(m, n, spos, sneg, goa, gea, gob, geb);
+            REQUIRE(ok == (why == 1));
+            ok ? ++sat : ++refused;
+        }
+    }
+    REQUIRE(plain > 1000);
+    REQUIRE(sat > 1000);
+    REQUIRE(refused > 1000);
 }

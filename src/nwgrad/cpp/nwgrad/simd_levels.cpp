@@ -8,7 +8,22 @@
 // SIGILLs at load on a CPU without AVX512.  See the note on the declaration in
 // simd_levels.hpp.
 
+#include <cstring>
+#include <cmath>
+#include <limits>
 #include "simd_levels.hpp"
+#include "dp_buffer.hpp"   // the float route's integer score buffers (float_int_score)
+#include "int16_sat_bound.hpp"
+#include "parallel.hpp"   // nw_concurrent_workers
+
+// A floating type's score kernel is registered behind the float route (below, at
+// float_int_score); every other type's as it is.
+template <class T> typename TypedKernels<T>::score_fn float_route_wrap(int level, typename TypedKernels<T>::score_fn raw);
+// ... and its direction-code fills and Grid kernels behind the float route for paths
+// (below, at "THE FLOAT ROUTE FOR PATHS").
+template <class T> typename TypedKernels<T>::viterbi_fn float_ptr_wrap(int level, typename TypedKernels<T>::viterbi_fn raw, bool linear);
+template <class T> typename TypedKernels<T>::grid_fn float_grid_wrap(int level, typename TypedKernels<T>::grid_fn raw);
+template <class T> typename TypedKernels<T>::gridbase_fn float_gridbase_wrap(int level, typename TypedKernels<T>::gridbase_fn raw);
 
 template <class T>
 void register_level_typed(SimdLevel l,
@@ -25,9 +40,9 @@ void register_level_typed(SimdLevel l,
                           typename TypedKernels<T>::score_fn score) {
     TypedKernels<T>& k = level_table()[(int)l].template of<T>();
     k.viterbi           = viterbi;
-    k.viterbi_ptr       = viterbi_ptr;
+    k.viterbi_ptr       = float_ptr_wrap<T>(static_cast<int>(l), viterbi_ptr, false);
     k.linear            = linear;
-    k.linear_ptr        = linear_ptr;
+    k.linear_ptr        = float_ptr_wrap<T>(static_cast<int>(l), linear_ptr, true);
     k.lhb               = lhb;
     k.banded_row_global = banded_row_global;
     k.banded_row_local  = banded_row_local;
@@ -35,7 +50,7 @@ void register_level_typed(SimdLevel l,
     k.hb_sweep_pmax     = hb_sweep_pmax;
     k.hb_base           = hb_base;
     k.hb_scan           = hb_scan;
-    k.score             = score;
+    k.score             = float_route_wrap<T>(static_cast<int>(l), score);
 }
 
 template <class T>
@@ -64,8 +79,8 @@ void register_level_inter(SimdLevel l, typename TypedKernels<T>::inter_fn inter_
 template <class T>
 void register_level_grid(SimdLevel l, typename TypedKernels<T>::grid_fn grid_fwd,
                          typename TypedKernels<T>::gridbase_fn grid_base) {
-    level_table()[(int)l].template of<T>().grid_fwd = grid_fwd;
-    level_table()[(int)l].template of<T>().grid_base = grid_base;
+    level_table()[(int)l].template of<T>().grid_fwd = float_grid_wrap<T>(static_cast<int>(l), grid_fwd);
+    level_table()[(int)l].template of<T>().grid_base = float_gridbase_wrap<T>(static_cast<int>(l), grid_base);
 }
 
 template <class T>
@@ -342,6 +357,529 @@ int score16_try_impl(const Score8Req& q, int& score) {
 }
 }   // namespace
 
+// ── Floating problems with integral parameters: the integer score kernels ─────────
+// A float32 / double score-only problem whose substitution scores and gap parameters are
+// all integers runs the INTEGER score kernels and returns their score converted back.
+// Exact, bit for bit: while every value a path can reach, (m + n + 2 + 64) * step_max, is
+// below 2^24 (float32) / 2^53 (double), the floating kernel's own arithmetic is exact
+// integer arithmetic, so it computes the same integer; the integer kernels compute it by
+// their own bounds or proofs.  A zero score is left to the floating kernel (the sign of a
+// zero is its own).  The route sits in the kernel TABLE: a floating type's `score` slot
+// holds float_route<F, level>, which tries this and else calls the level's own kernel --
+// so neither the engine nor any level unit changed.  A learned (non-integral) matrix
+// leaves at the first test or two.
+//   A  the int16 kernel under its a-priori bound: the quarter rule (plain regime) or the
+//      saturating regime's (nw_int16_sat_regime_ok);
+//   B  else the proving int16 lanes (score16_try: plain or rebased), with a back-off of
+//      its own per thread and problem type after a failed proof -- and BEFORE the
+//      saturating regime for long linear rows, as the integer engine orders them;
+//   C  else the int32 kernel (its quarter rule always holds under the bounds above).
+// Alphabets over 8 letters need 2000 cells: below, the int16 profile's 24 rows cost more
+// than the cells (nighthaven, protein 30 x 30, own fills: 1.01-1.33; 60 x 60 0.61-0.76;
+// DNA 22 x 50 and 30 x 30 0.45-0.68).
+// Not routed: tracked problems, negative gap parameters, the runtime semi-global ends
+// (their own table), NWGRAD_SCORE_VARIANT's measuring forms.  NWGRAD_FLOAT_INT=0 turns
+// it off (the A/B switch).
+namespace {
+inline bool float_int_on() noexcept {
+    static const int64_t v = env_nonneg_int("NWGRAD_FLOAT_INT");
+    return v != 0;
+}
+template <class F>
+typename TypedKernels<F>::score_fn& float_raw_score(int level) noexcept {
+    static typename TypedKernels<F>::score_fn t[4] = {};
+    return t[level];
+}
+struct FloatIntScratch {
+    std::vector<int32_t> b32; std::vector<int16_t> b16;
+    DpBufferT<int16_t> buf16; DpBufferT<int32_t> buf32;
+    unsigned char skip[6] = {}, pen[6] = {};   // B's back-off, per (linear, mode)
+};
+template <class N, class F>
+N float_int_kernel(typename TypedKernels<N>::score_fn fn, const ScoreJob<F>& job, const N* blk,
+                   long long goa, long long gea, long long gob, long long geb, bool lin, DpBufferT<N>& buf,
+                   bool sat = false) {
+    ScoreJob<N> j{}; j.sat = sat;
+    j.a = job.a; j.m = job.m;
+    j.b = job.b; j.n = job.n;
+    j.blk = blk; j.nalpha = job.nalpha;
+    j.go_a = static_cast<N>(goa); j.ge_a = static_cast<N>(gea);
+    j.go_b = static_cast<N>(gob); j.ge_b = static_cast<N>(geb);
+    j.local = job.local;
+    j.variant = 0;
+    j.linear = lin ? 1 : 0;
+    j.buf = &buf;
+    fn(j);
+    return j.score;
+}
+template <class F>
+bool float_int_score(ScoreJob<F>& job, int level) {
+    if (job.tr.on() || job.variant != 0 || job.m < 1 || job.n < 1) return false;
+    if (job.local == 2 && job.sg != kSgGlocal) return false;
+    if (job.nalpha > 8 && static_cast<long long>(job.m) * job.n < 2000) return false;
+    const double dgoa = job.go_a, dgea = job.ge_a, dgob = job.go_b, dgeb = job.ge_b;
+    constexpr double kMax = 1e9;
+    if (!(dgea >= 0 && dgeb >= 0 && dgoa >= 0 && dgob >= 0 && dgea <= kMax && dgeb <= kMax && dgoa <= kMax && dgob <= kMax)) return false;
+    // (in range: a round trip through int32 instead of std::floor, a libm call at this unit's baseline)
+    if (static_cast<double>(static_cast<int32_t>(dgea)) != dgea || static_cast<double>(static_cast<int32_t>(dgeb)) != dgeb ||
+        static_cast<double>(static_cast<int32_t>(dgoa)) != dgoa || static_cast<double>(static_cast<int32_t>(dgob)) != dgob) return false;
+    static thread_local FloatIntScratch sc;
+    const int na = job.nalpha;
+    const std::size_t nn = static_cast<std::size_t>(na) * na;
+    if (sc.b32.size() < nn) sc.b32.resize(nn);
+    long long spos = 0, sneg = 0;
+    for (std::size_t k = 0; k < nn; ++k) {
+        const F x = job.blk[k];
+        if (!(x >= F(-kMax) && x <= F(kMax))) return false;   // (NaN and infinities too)
+        const int32_t v = static_cast<int32_t>(x);
+        if (static_cast<F>(v) != x) return false;
+        sc.b32[k] = v;
+        spos = std::max<long long>(spos, v); sneg = std::max<long long>(sneg, -static_cast<long long>(v));
+    }
+    const long long goa = static_cast<long long>(dgoa), gea = static_cast<long long>(dgea);
+    const long long gob = static_cast<long long>(dgob), geb = static_cast<long long>(dgeb);
+    const long long step = std::max({spos, sneg, goa + gea, gob + geb});
+    if (step <= 0) return false;
+    const long long len = static_cast<long long>(job.m) + job.n + 2 + nw_int_pad_cols;
+    const long long exact = sizeof(F) == 4 ? (1LL << 24) : (1LL << 53);
+    if (len > (exact - 1) / step) return false;                                    // the floating kernel itself exact
+    if (len > static_cast<long long>(nw_int_cap<int32_t>) / step) return false;    // C's quarter rule
+    const bool lin = goa == 0 && gob == 0;
+    const LevelKernels& K = level_kernels(level);
+    const auto fn32 = K.template of<int32_t>().score;
+    if (!fn32) return false;
+    long long score = 0;
+    bool have = false, note = false;
+    const int key16 = score8_key(4, lin, job.local);
+    const auto fn16 = K.template of<int16_t>().score;
+    const bool plain16 = fn16 && len <= static_cast<long long>(nw_int_cap<int16_t>) / step;
+    // (an int16 problem's parameters never exceed nw_int_cap<int16_t>: the int16 kernels have seen no larger)
+    const bool sat16 = fn16 && !plain16 && step <= static_cast<long long>(nw_int_cap<int16_t>) &&
+                       nw_int16_sat_regime_ok(job.m, job.n, spos, sneg, goa, gea, gob, geb);
+    const int W16 = score_int16_lanes(level);
+    const int segs16 = (job.n + W16 - 1) / W16;
+    const int mode16 = score_int16p_mode(level);
+    const bool prove = K.score16_try && mode16 != 0 && !plain16;
+    const auto run16 = [&](bool sat) {
+        if (sc.b16.size() < nn) sc.b16.resize(nn);
+        for (std::size_t k = 0; k < nn; ++k) sc.b16[k] = static_cast<int16_t>(sc.b32[k]);
+        score = float_int_kernel<int16_t, F>(fn16, job, sc.b16.data(), goa, gea, gob, geb, lin, sc.buf16, sat);
+        have = true;
+    };
+    const auto run_proof = [&] {
+        const int slot = (lin ? 3 : 0) + job.local;
+        if (sc.skip[slot]) { --sc.skip[slot]; return; }
+        Score8Req q;
+        q.a = job.a; q.m = job.m;
+        q.b = job.b; q.n = job.n;
+        q.blk = sc.b32.data(); q.tbytes = 4; q.nalpha = na;
+        q.go_a = dgoa; q.ge_a = dgea; q.go_b = dgob; q.ge_b = dgeb;
+        q.smax_pos = spos; q.smax_neg = sneg;
+        q.backend = level; q.am = job.local; q.linear = lin ? 1 : 0; q.key = key16;
+        q.real = 0;
+        // Long rows take the tier's own predictor (gate 1); short ones run it outright.
+        q.mode = (mode16 == 1 && segs16 >= kScoreInt16pMinSegs) ? 1 : 2;
+        int s16 = 0;
+        const int e = K.score16_try(q, s16);
+        if (e > 0) { score = s16; have = true; sc.pen[slot] = 0; }
+        else {
+            note = e < 0;
+            sc.skip[slot] = sc.pen[slot] = static_cast<unsigned char>(std::min(2 * sc.pen[slot] + 1, 255));
+        }
+    };
+    if (plain16) run16(false);
+    else {
+        // (48 segments, not the integer engine's 64: nighthaven, AVX2, L1000 = 63 segments,
+        // linear Local / Glocal, the proving kernel against the saturating one: DNA 14900 /
+        // 19400 against 11700 / 13400 Mcell/s, protein Glocal 14900 against 13500.)
+        const bool proof_first = prove && lin && segs16 >= 48;
+        if (proof_first) run_proof();
+        if (!have && sat16) run16(true);
+        if (!have && prove && !proof_first) run_proof();
+    }
+    if (!have) {
+        score = float_int_kernel<int32_t, F>(fn32, job, sc.b32.data(), goa, gea, gob, geb, lin, sc.buf32);
+        if (note) score16_note(key16, job.local == kScore8Local, static_cast<double>(score));
+    }
+    if (score == 0) return false;
+    job.score = static_cast<F>(score);
+    if (FloatRouteStats& fs = float_route_stats(); fs.on.load(std::memory_order_relaxed)) fs.score.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+template <class F, int LV>
+void float_route(ScoreJob<F>& job) {
+    if (float_int_on() && float_int_score(job, LV)) return;
+    float_raw_score<F>(LV)(job);
+}
+}   // namespace
+template <class T>
+typename TypedKernels<T>::score_fn float_route_wrap(int level, typename TypedKernels<T>::score_fn raw) {
+    if constexpr (std::is_floating_point_v<T>) {
+        if (!raw) return raw;
+        float_raw_score<T>(level) = raw;
+        switch (level) {
+            case 0: return &float_route<T, 0>;
+            case 1: return &float_route<T, 1>;
+            case 2: return &float_route<T, 2>;
+            default: return &float_route<T, 3>;
+        }
+    } else {
+        (void)level;
+        return raw;
+    }
+}
+
+// ── THE FLOAT ROUTE FOR PATHS ─────────────────────────────────────────────────────
+// The same argument as float_int_score, for the fills that leave a path: a float32 /
+// double problem whose parameters are all integers, inside the range where the floating
+// kernel's own arithmetic is exact, has the integer kernels' values in every reachable
+// cell -- so every comparison, direction code, tie and end cell is theirs too.  Three kinds
+// of slot sit behind a wrapper here, and neither the engine nor a level unit changed:
+//   viterbi_ptr / linear_ptr   the direction-code fills.  The integer kernel writes the
+//       codes into a per-thread integer buffer, whose table is then swapped into the
+//       caller's (bytes: type-free), with the layout the integer kernel chose (lanes,
+//       segments, dense or one byte) -- what Aligner::narrow_viterbi_ does for int32.
+//   grid_fwd      Grid's forward pass.  The caller's top row and left column (floating)
+//       are converted to integers, the saved rows and columns converted back.
+//   grid_base     Grid's base block: borders converted in, the packed codes swapped out,
+//       the last row converted back.
+// The conversions map the unreachable value both ways: a floating -inf becomes the integer
+// sentinel of the regime (lowest() / 2, or lowest() in int16's saturating regime), and an
+// integer below every reachable value becomes -inf again.  The two sets are separated by
+// the bounds themselves: under the quarter rule a reachable value is within the cap of
+// zero and a sentinel-derived one within the cap of the sentinel (threshold -cap); in the
+// saturating regime a reachable value is at least Lo, the all-gap alignment's, and a
+// sentinel-derived one below it (nw_int16_sat_regime_ok's last term; threshold Lo).  So the
+// lines the floating aligner holds are the lines its own kernel would have written, and
+// whatever reads them next (a wrapper again, the aligner's scalar block, an end search)
+// sees the same values.  A sub-rectangle's cells are cells of the prefix problem
+// r1 x c1, whose bounds are used.
+// Kept out, for the sign of a zero (an integer has one zero): a -0.0 among the parameters,
+// and a side whose gaps cost nothing (go == 0 and ge == 0: its border -(go + k * ge) is
+// -0.0 and survives subtracting +0).  With every extend positive a -0 cannot survive one
+// DP step.  Also out: tracked problems, bands, empty sides, alphabets over 8 letters
+// under 2000 cells.  The integer type: int16 where its quarter rule or saturating regime
+// holds (not for a dense-code request, which int16 does not write; not for Grid at
+// AVX-512, where int16's 32 lanes lose to int32: solace, AGENTS.md "Narrowing"), else
+// int32.  NWGRAD_FLOAT_INT=0 turns it off with the score route.
+namespace {
+template <class F>
+struct FloatPathRaw {
+    typename TypedKernels<F>::viterbi_fn viterbi_ptr = nullptr, linear_ptr = nullptr;
+    typename TypedKernels<F>::grid_fn grid_fwd = nullptr;
+    typename TypedKernels<F>::gridbase_fn grid_base = nullptr;
+};
+template <class F> FloatPathRaw<F>& float_path_raw(int level) noexcept { static FloatPathRaw<F> t[4]; return t[level]; }
+
+// The parameters of the last floating problem this thread asked about, as integers
+// (compared by content: the same block serves every call of a Grid run).
+template <class F>
+struct FloatIntFacts {
+    std::vector<F> key; F g[4] = {}; int nalpha = -1; bool ok = false;
+    std::vector<int32_t> b32; std::vector<int16_t> b16;
+    long long spos = 0, sneg = 0, goa = 0, gea = 0, gob = 0, geb = 0, step = 0;
+};
+template <class F>
+const FloatIntFacts<F>& float_int_facts(const F* blk, int nalpha, F go_a, F ge_a, F go_b, F ge_b) {
+    static thread_local FloatIntFacts<F> f;
+    static const FloatIntFacts<F> none{};            // ok = false
+    static thread_local std::size_t bad_k = 0;       // where the last non-integral score sat
+    const std::size_t nn = static_cast<std::size_t>(nalpha) * nalpha;
+    // A learned matrix leaves here in a few instructions: the gaps, then the element that
+    // failed last time, read from the block as it is now (so no cached verdict is trusted:
+    // a non-integral element is a proof by itself).  Grid asks once per kernel call, and a
+    // whole-block compare per call cost protein L300 double hard gradients 2.2-2.8 %.
+    constexpr double kMax = 1e9;
+    const double g[4] = {static_cast<double>(go_a), static_cast<double>(ge_a), static_cast<double>(go_b), static_cast<double>(ge_b)};
+    // (integrality by a round trip through int32, in range: std::floor is a libm call at the
+    //  x86-64 baseline this unit is compiled for)
+    for (double x : g)
+        if (!(x >= 0 && x <= kMax) || static_cast<double>(static_cast<int32_t>(x)) != x || std::signbit(x)) return none;
+    if ((g[0] == 0 && g[1] == 0) || (g[2] == 0 && g[3] == 0)) return none;   // a free gap side: its border is -0.0
+    // The block's first scores before any thread-local is touched (a TLS access in a shared
+    // object is a call): a learned matrix almost always leaves here.
+    for (std::size_t k = 0, e = std::min<std::size_t>(nn, 4); k < e; ++k) {
+        const F x = blk[k];
+        if (!(x >= F(-kMax) && x <= F(kMax)) || static_cast<F>(static_cast<int32_t>(x)) != x) return none;
+    }
+    if (bad_k < nn) {
+        const F x = blk[bad_k];
+        if (!(x >= F(-kMax) && x <= F(kMax)) || static_cast<F>(static_cast<int32_t>(x)) != x) return none;   // (NaN, infinities too)
+    }
+    if (f.nalpha == nalpha && f.g[0] == go_a && f.g[1] == ge_a && f.g[2] == go_b && f.g[3] == ge_b &&
+        std::memcmp(f.key.data(), blk, nn * sizeof(F)) == 0) return f;
+    f.nalpha = nalpha; f.g[0] = go_a; f.g[1] = ge_a; f.g[2] = go_b; f.g[3] = ge_b;
+    f.key.assign(blk, blk + nn);
+    f.ok = false;
+    f.b32.resize(nn); f.b16.resize(nn);
+    long long spos = 0, sneg = 0;
+    for (std::size_t k = 0; k < nn; ++k) {
+        const F x = blk[k];
+        if (!(x >= F(-kMax) && x <= F(kMax))) { bad_k = k; return f; }        // (NaN and infinities too)
+        const int32_t v = static_cast<int32_t>(x);
+        if (static_cast<F>(v) != x || (v == 0 && std::signbit(x))) { bad_k = k; return f; }
+        f.b32[k] = v;
+        f.b16[k] = static_cast<int16_t>(std::clamp<int32_t>(v, -32767, 32767));   // (read only when step <= int16's cap)
+        spos = std::max<long long>(spos, v); sneg = std::max<long long>(sneg, -static_cast<long long>(v));
+    }
+    f.spos = spos; f.sneg = sneg;
+    f.goa = static_cast<long long>(g[0]); f.gea = static_cast<long long>(g[1]);
+    f.gob = static_cast<long long>(g[2]); f.geb = static_cast<long long>(g[3]);
+    f.step = std::max({spos, sneg, f.goa + f.gea, f.gob + f.geb});
+    f.ok = f.step > 0;
+    return f;
+}
+// The integer regime of an m x n (prefix) problem: 0 none, 1 int16 plain, 2 int16
+// saturating, 3 int32.  `lo`: every reachable value is >= lo, every sentinel-derived one
+// below it.
+template <class F>
+int float_int_regime(const FloatIntFacts<F>& f, long long m, long long n, bool allow16, long long& lo) {
+    const long long len = m + n + 2 + nw_int_pad_cols;
+    const long long exact = sizeof(F) == 4 ? (1LL << 24) : (1LL << 53);
+    if (len > (exact - 1) / f.step) return 0;
+    if (allow16) {
+        if (len <= static_cast<long long>(nw_int_cap<int16_t>) / f.step) { lo = -static_cast<long long>(nw_int_cap<int16_t>); return 1; }
+        if (f.step <= static_cast<long long>(nw_int_cap<int16_t>) &&
+            nw_int16_sat_regime_ok(m, n, f.spos, f.sneg, f.goa, f.gea, f.gob, f.geb)) {
+            lo = -(f.goa + f.gob + m * f.geb + (n + nw_int_pad_cols) * f.gea + f.sneg);
+            return 2;
+        }
+    }
+    if (len <= static_cast<long long>(nw_int_cap<int32_t>) / f.step) { lo = -static_cast<long long>(nw_int_cap<int32_t>); return 3; }
+    return 0;
+}
+template <class N>
+struct FloatPathScratch {
+    DpBufferT<N> buf;
+    std::vector<N> top, left;
+    typename DpBufferT<N>::GVec rows, cols, last;
+};
+template <class N> FloatPathScratch<N>& float_path_scratch() { static thread_local FloatPathScratch<N> s; return s; }
+template <class N, class F>
+inline void fi_line_in(std::vector<N>& out, const F* p, std::size_t ss, std::size_t es, int states, std::size_t len, N ninf) {
+    out.resize(static_cast<std::size_t>(states) * len);
+    for (int st = 0; st < states; ++st) {
+        const F* src = p + static_cast<std::size_t>(st) * ss;
+        N* dst = out.data() + static_cast<std::size_t>(st) * len;
+        for (std::size_t k = 0; k < len; ++k) { const F v = src[k * es]; dst[k] = v < F(-1e30) ? ninf : static_cast<N>(v); }
+    }
+}
+template <class N, class F, class VN, class VF>
+inline void fi_line_out(VF& out, const VN& in, long long lo) {
+    out.resize(in.size());
+    const N tl = static_cast<N>(lo);
+    const F ninf = -std::numeric_limits<F>::infinity();
+    const N* src = in.data(); F* dst = out.data();
+    const std::size_t n = in.size();
+    for (std::size_t k = 0; k < n; ++k) dst[k] = src[k] < tl ? ninf : static_cast<F>(src[k]);
+}
+
+template <class N, class F>
+void fi_run_ptr(ViterbiJob<F>& J, const FloatIntFacts<F>& f, bool sat, typename TypedKernels<N>::viterbi_fn fn) {
+    FloatPathScratch<N>& s = float_path_scratch<N>();
+    ViterbiJob<N> I{}; I.sat = sat;
+    I.a = J.a; I.m = J.m; I.b = J.b; I.n = J.n;
+    I.blk = sizeof(N) == 2 ? reinterpret_cast<const N*>(f.b16.data()) : reinterpret_cast<const N*>(f.b32.data());
+    I.nalpha = J.nalpha;
+    I.go_a = static_cast<N>(J.go_a); I.ge_a = static_cast<N>(J.ge_a);
+    I.go_b = static_cast<N>(J.go_b); I.ge_b = static_cast<N>(J.ge_b);
+    I.align_mode = J.align_mode; I.align_band = 0; I.band = 0;
+    I.guide_j = nullptr; I.guide_len = 0;
+    I.buf = &s.buf;
+    I.dense = J.dense; I.sg = J.sg;
+    // The integer kernel writes into the CALLER's code table (swapped in for the run): the
+    // caller's buffer is pooled across calls, this thread's scratch is not (a batch call's
+    // workers are fresh threads), and a table allocated and first-touched per call is the
+    // cost AGENTS.md records under "pooled worker buffers".
+    std::swap(J.buf->DM, s.buf.DM);
+    fn(I);
+    std::swap(J.buf->DM, s.buf.DM);
+    J.score = static_cast<F>(I.score);
+    J.best_i = I.best_i; J.best_j = I.best_j; J.best_tbl = I.best_tbl;
+    J.table_layout = I.table_layout; J.seg = I.seg; J.width = I.width; J.rstride = I.rstride;
+    J.dense = I.dense;
+}
+template <class F>
+bool float_int_ptr(ViterbiJob<F>& J, int level, bool linear) {
+    if (J.tr.on() || J.align_band != 0 || J.m < 1 || J.n < 1) return false;
+    if (J.align_mode == 2 && J.sg != kSgGlocal) return false;
+    if (J.nalpha > 8 && static_cast<long long>(J.m) * J.n < 2000) return false;
+    const FloatIntFacts<F>& f = float_int_facts(J.blk, J.nalpha, J.go_a, J.ge_a, J.go_b, J.ge_b);
+    if (!f.ok) return false;
+    const LevelKernels& K = level_kernels(level);
+    const auto fn16 = linear ? K.template of<int16_t>().linear_ptr : K.template of<int16_t>().viterbi_ptr;
+    const auto fn32 = linear ? K.template of<int32_t>().linear_ptr : K.template of<int32_t>().viterbi_ptr;
+    long long lo = 0;
+    int rg = float_int_regime(f, J.m, J.n, fn16 != nullptr && !J.dense, lo);
+    if (rg == 0 || (rg == 3 && !fn32)) return false;
+    if (rg == 3) fi_run_ptr<int32_t, F>(J, f, false, fn32);
+    else         fi_run_ptr<int16_t, F>(J, f, rg == 2, fn16);
+    if (FloatRouteStats& fs = float_route_stats(); fs.on.load(std::memory_order_relaxed)) fs.ptr.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+template <class F, int LV, bool Lin>
+void float_ptr_route(ViterbiJob<F>& J) {
+    if (float_int_on() && float_int_ptr(J, LV, Lin)) return;
+    if (Lin) float_path_raw<F>(LV).linear_ptr(J); else float_path_raw<F>(LV).viterbi_ptr(J);
+}
+
+template <class N, class F>
+void fi_run_grid(GridFwdJob<F>& J, const FloatIntFacts<F>& f, bool sat, long long lo, typename TypedKernels<N>::grid_fn fn) {
+    FloatPathScratch<N>& s = float_path_scratch<N>();
+    const std::size_t h = static_cast<std::size_t>(J.r1 - J.r0), w = static_cast<std::size_t>(J.c1 - J.c0);
+    const int S = J.linear ? 1 : 3;
+    const N ninf = sat ? std::numeric_limits<N>::lowest() : nw_ninf<N>;
+    fi_line_in<N, F>(s.top, J.top, J.top_ss, J.top_es, S, w + 1, ninf);
+    fi_line_in<N, F>(s.left, J.left, J.left_ss, J.left_es, S, h + 1, ninf);
+    GridFwdJob<N> I{}; I.sat = sat;
+    I.a = J.a; I.b = J.b;
+    I.blk = sizeof(N) == 2 ? reinterpret_cast<const N*>(f.b16.data()) : reinterpret_cast<const N*>(f.b32.data());
+    I.nalpha = J.nalpha;
+    I.go_a = static_cast<N>(J.go_a); I.ge_a = static_cast<N>(J.ge_a);
+    I.go_b = static_cast<N>(J.go_b); I.ge_b = static_cast<N>(J.ge_b);
+    I.r0 = J.r0; I.r1 = J.r1; I.c0 = J.c0; I.c1 = J.c1;
+    I.top = s.top.data(); I.top_ss = w + 1; I.top_es = 1;
+    I.left = s.left.data(); I.left_ss = h + 1; I.left_es = 1;
+    I.R = J.R; I.spacing = J.spacing;
+    I.rows = &s.rows; I.cols = &s.cols; I.colid = J.colid; I.buf = &s.buf;
+    I.last = J.last ? &s.last : nullptr;
+    I.local = J.local; I.find_best = J.find_best; I.linear = J.linear;
+    fn(I);
+    J.W = I.W; J.q = I.q;
+    if (FloatRouteStats& fs = float_route_stats(); fs.on.load(std::memory_order_relaxed)) fs.grid.fetch_add(1, std::memory_order_relaxed);
+    fi_line_out<N, F>(*J.rows, s.rows, lo);
+    fi_line_out<N, F>(*J.cols, s.cols, lo);
+    if (J.last) fi_line_out<N, F>(*J.last, s.last, lo);
+    J.best = static_cast<F>(I.best); J.best_i = I.best_i; J.best_j = I.best_j;
+}
+// (Grid's jobs carry no problem size: the rectangle's far corner bounds every cell in it.)
+template <class F, class JobT>
+int float_int_grid_regime(const JobT& J, int level, bool have16, bool have32, bool linear, const FloatIntFacts<F>*& fp, long long& lo) {
+    if (J.r1 < 1 || J.c1 < 1) return 0;
+    const FloatIntFacts<F>& f = float_int_facts(J.blk, J.nalpha, J.go_a, J.ge_a, J.go_b, J.ge_b);
+    if (!f.ok) return 0;
+    fp = &f;
+    bool allow16 = have16;
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    if (level == static_cast<int>(SimdLevel::Avx512)) allow16 = false;
+#endif
+    const int rg = float_int_regime(f, J.r1, J.c1, allow16, lo);
+    // float32 gains nothing from int32 lanes in Grid (the same width, and the lines'
+    // conversions on top): nighthaven AVX2, protein L3000 (past int16's regimes), hard
+    // gradient, routed / not: affine 0.89-0.98, linear Local 0.90.  Double does (1.36-1.92).
+    if (rg == 3 && (!have32 || sizeof(F) == 4)) return 0;
+    // Double, affine, int32 lanes: the gain does not survive many workers (nighthaven, 6
+    // cores, protein L3000 / L5000 hard gradient, routed / not at 1, 2, 3, 4, 6 workers:
+    // 1.45 / 1.46, 1.40 / 1.29, 1.20 / 1.20, 1.06 / 1.14, 0.91 / 1.00 -- the lines exist
+    // twice, in int32 and in double, and the conversions stream them).  Linear keeps it
+    // (one state: 1.74-1.97 at 6 workers).
+    if (rg == 3 && !linear && nw_concurrent_workers > 2) return 0;
+    return rg;
+}
+template <class F, int LV>
+void float_grid_route(GridFwdJob<F>& J) {
+    if (float_int_on()) {
+        const LevelKernels& K = level_kernels(LV);
+        const auto fn16 = K.template of<int16_t>().grid_fwd;
+        const auto fn32 = K.template of<int32_t>().grid_fwd;
+        const FloatIntFacts<F>* f = nullptr; long long lo = 0;
+        const int rg = float_int_grid_regime<F>(J, LV, fn16 != nullptr, fn32 != nullptr, J.linear != 0, f, lo);
+        if (rg == 3) { fi_run_grid<int32_t, F>(J, *f, false, lo, fn32); return; }
+        if (rg != 0) { fi_run_grid<int16_t, F>(J, *f, rg == 2, lo, fn16); return; }
+    }
+    float_path_raw<F>(LV).grid_fwd(J);
+}
+
+template <class N, class F>
+void fi_run_gridbase(GridBaseJob<F>& J, const FloatIntFacts<F>& f, bool sat, long long lo, typename TypedKernels<N>::gridbase_fn fn) {
+    FloatPathScratch<N>& s = float_path_scratch<N>();
+    const std::size_t h = static_cast<std::size_t>(J.r1 - J.r0), w = static_cast<std::size_t>(J.c1 - J.c0);
+    const N ninf = sat ? std::numeric_limits<N>::lowest() : nw_ninf<N>;
+    fi_line_in<N, F>(s.top, J.top, J.top_ss, J.top_es, 3, w + 1, ninf);
+    fi_line_in<N, F>(s.left, J.left, J.left_ss, J.left_es, 3, h + 1, ninf);
+    GridBaseJob<N> I{}; I.sat = sat;
+    I.a = J.a; I.b = J.b;
+    I.blk = sizeof(N) == 2 ? reinterpret_cast<const N*>(f.b16.data()) : reinterpret_cast<const N*>(f.b32.data());
+    I.nalpha = J.nalpha;
+    I.go_a = static_cast<N>(J.go_a); I.ge_a = static_cast<N>(J.ge_a);
+    I.go_b = static_cast<N>(J.go_b); I.ge_b = static_cast<N>(J.ge_b);
+    I.r0 = J.r0; I.r1 = J.r1; I.c0 = J.c0; I.c1 = J.c1;
+    I.top = s.top.data(); I.top_ss = w + 1; I.top_es = 1;
+    I.left = s.left.data(); I.left_ss = h + 1; I.left_es = 1;
+    I.buf = &s.buf;
+    I.local = J.local; I.min_seg = J.min_seg;
+    I.last = J.last ? &s.last : nullptr;
+    std::swap(J.buf->gD, s.buf.gD);   // (the caller's code block, as the code table above)
+    fn(I);
+    std::swap(J.buf->gD, s.buf.gD);
+    J.done = I.done; J.W = I.W; J.seg = I.seg;
+    if (!I.done) return;            // too narrow for the striped block: the aligner's scalar one runs
+    if (FloatRouteStats& fs = float_route_stats(); fs.on.load(std::memory_order_relaxed)) fs.gridbase.fetch_add(1, std::memory_order_relaxed);
+    if (J.last) fi_line_out<N, F>(*J.last, s.last, lo);
+}
+template <class F, int LV>
+void float_gridbase_route(GridBaseJob<F>& J) {
+    if (float_int_on()) {
+        const LevelKernels& K = level_kernels(LV);
+        const auto fn16 = K.template of<int16_t>().grid_base;
+        const auto fn32 = K.template of<int32_t>().grid_base;
+        const FloatIntFacts<F>* f = nullptr; long long lo = 0;
+        const int rg = float_int_grid_regime<F>(J, LV, fn16 != nullptr, fn32 != nullptr, false, f, lo);
+        if (rg == 3) { fi_run_gridbase<int32_t, F>(J, *f, false, lo, fn32); return; }
+        if (rg != 0) { fi_run_gridbase<int16_t, F>(J, *f, rg == 2, lo, fn16); return; }
+    }
+    float_path_raw<F>(LV).grid_base(J);
+}
+}   // namespace
+template <class T>
+typename TypedKernels<T>::viterbi_fn float_ptr_wrap(int level, typename TypedKernels<T>::viterbi_fn raw, bool linear) {
+    if constexpr (std::is_floating_point_v<T>) {
+        if (!raw) return raw;
+        (linear ? float_path_raw<T>(level).linear_ptr : float_path_raw<T>(level).viterbi_ptr) = raw;
+        switch (level) {
+            case 0: return linear ? &float_ptr_route<T, 0, true> : &float_ptr_route<T, 0, false>;
+            case 1: return linear ? &float_ptr_route<T, 1, true> : &float_ptr_route<T, 1, false>;
+            case 2: return linear ? &float_ptr_route<T, 2, true> : &float_ptr_route<T, 2, false>;
+            default: return linear ? &float_ptr_route<T, 3, true> : &float_ptr_route<T, 3, false>;
+        }
+    } else {
+        (void)level; (void)linear;
+        return raw;
+    }
+}
+template <class T>
+typename TypedKernels<T>::grid_fn float_grid_wrap(int level, typename TypedKernels<T>::grid_fn raw) {
+    if constexpr (std::is_floating_point_v<T>) {
+        if (!raw) return raw;
+        float_path_raw<T>(level).grid_fwd = raw;
+        switch (level) {
+            case 0: return &float_grid_route<T, 0>;
+            case 1: return &float_grid_route<T, 1>;
+            case 2: return &float_grid_route<T, 2>;
+            default: return &float_grid_route<T, 3>;
+        }
+    } else {
+        (void)level;
+        return raw;
+    }
+}
+template <class T>
+typename TypedKernels<T>::gridbase_fn float_gridbase_wrap(int level, typename TypedKernels<T>::gridbase_fn raw) {
+    if constexpr (std::is_floating_point_v<T>) {
+        if (!raw) return raw;
+        float_path_raw<T>(level).grid_base = raw;
+        switch (level) {
+            case 0: return &float_gridbase_route<T, 0>;
+            case 1: return &float_gridbase_route<T, 1>;
+            case 2: return &float_gridbase_route<T, 2>;
+            default: return &float_gridbase_route<T, 3>;
+        }
+    } else {
+        (void)level;
+        return raw;
+    }
+}
+
 void register_level_common(SimdLevel l, int row_block, score8_fn score_i8) {
     LevelKernels& k = level_table()[(int)l];
     k.score_i8  = score_i8;
@@ -600,10 +1138,19 @@ int band_run(BandReq& q, double& score) {
     const double L = static_cast<double>(m) + n;
     const double vmax = (L + 2) * amax;
     double E = 0.0;
+    // Floating T with integral parameters inside the type's exact integers: T's own lanes
+    // then compute exact integers, so INTEGER lanes compute the same values, hence the same
+    // comparisons, codes and score (the float route's argument; float_int_score above).
+    // The fills below run int16 saturating lanes where the score proves them, else int32
+    // lanes; the widths' proof is unchanged (E = 0 either way).  A zero score is taken
+    // again in T's lanes at the end: its sign is theirs.
+    bool fint = false;
     if constexpr (std::is_floating_point_v<T>) {
         const double exact = std::is_same_v<T, float> ? 16777216.0 : 9007199254740992.0;
         if (!(integral && vmax < exact))
             E = (4 * L + 16) * static_cast<double>(std::numeric_limits<T>::epsilon()) * vmax;
+        else
+            fint = float_int_on();
     } else {
         if (!(vmax < 4503599627370496.0)) return decline();
     }
@@ -640,8 +1187,9 @@ int band_run(BandReq& q, double& score) {
     // Integers: saturating int16 lanes where the score proves the run (see above the
     // namespace: "INT16 LANES").  Gpos: the most any path gains.
     bool sat16 = false;
+    bool fint32 = false;    // floating T, integral parameters: int32 lanes (their quarter rule holds)
     double gpos = 0.0;
-    if constexpr (std::is_integral_v<T>) {
+    if (std::is_integral_v<T> || fint) {
         double ga = 0.0, gb = 0.0;
         for (std::size_t c = 0; c < N; ++c) {
             if (ca[c]) ga += static_cast<double>(ca[c]) * std::max(ra[c], 0.0);
@@ -650,6 +1198,11 @@ int band_run(BandReq& q, double& score) {
         gpos = std::min(ga, gb);
         sat16 = gpos <= 32766.0 && amax <= 32767.0 && level_kernels(q.backend).band_i16 != nullptr &&
                 (sizeof(T) > 2 || q.sat);
+        if (fint) {
+            fint32 = (L + 2 + 64) * amax <= static_cast<double>(nw_int_cap<int32_t>) &&
+                     level_kernels(q.backend).band_i32 != nullptr;
+            fint = sat16 || fint32;
+        }
     }
     if (std::is_same_v<T, int16_t> && q.sat && !sat16) return decline();   // the plain kernel cannot run it
 
@@ -661,6 +1214,12 @@ int band_run(BandReq& q, double& score) {
     for (std::size_t c = 0; c < N; ++c) if (ca[c]) { if (nla < 8) la[nla++] = static_cast<unsigned char>(c); ++nla_all; }
     const int subk = (two_valued && have_match && have_mis) ? 1 : (nla_all <= 8 ? 2 : 0);
     if (subk == 0 && mode != 2) max_frac *= kBandLookupPctOfMax / 100.0;
+    // (Not for a floating T with integral parameters, though its score-only fallback is now
+    //  the float route's integer kernel: tried, and on wloczykij (sse4) DNA L1000 affine
+    //  Global score fell from 2972 to 2468 Mcell/s, the declined pairs landing on the tier
+    //  and the predictor then skipping the band for the L10000 pairs behind them.  The
+    //  floating types keep exactly the band decisions they had; the integer budget itself
+    //  is in question on low-indel pairs: TODO.md.)
     if (std::is_integral_v<T> && !q.linear && mn < kBandAffineIntLong && mode != 2)
         max_frac *= kBandAffineIntPctOfMax / 100.0;
     // The probe must be cheap against what it can save: at most half the budget, a quarter
@@ -673,8 +1232,13 @@ int band_run(BandReq& q, double& score) {
         if constexpr (std::is_same_v<K, T>) bk = blk;
         else {
             kblk.resize(N * N);
-            for (std::size_t k = 0; k < N * N; ++k)
-                kblk[k] = static_cast<K>(std::clamp<double>(static_cast<double>(blk[k]), -32767.0, 32767.0));
+            // (int16 lanes: |score| <= 32767 on the letters present, the clamp only meets
+            //  letters that are not; int32 lanes, a floating T's: integers within their range)
+            const double klim = std::is_same_v<K, int16_t> ? 32767.0 : static_cast<double>(nw_int_cap<int32_t>);
+            for (std::size_t k = 0; k < N * N; ++k) {
+                const double v = static_cast<double>(blk[k]);
+                kblk[k] = static_cast<K>(v == v ? std::clamp<double>(v, -klim, klim) : 0.0);
+            }
             bk = kblk.data();
         }
         BandJob<K> job{};
@@ -725,13 +1289,14 @@ int band_run(BandReq& q, double& score) {
     };
     // A fill whose result is exact: int16 lanes when the score clears the test, else T's own.
     auto fill = [&](int ww, bool codes) -> double {
-        if constexpr (std::is_integral_v<T>) {
-            if (sat16) {
-                const double s16 = fill_k.template operator()<int16_t>(ww, codes, true);
-                if (s16 > (codes ? 2.0 : 1.0) * gpos - 32768.0) return s16;
-                if (std::is_same_v<T, int16_t>) return -1e300;   // (a saturating-regime int16 problem: no plain run)
-                sat16 = false;                                  // this problem's scores sit too low: T's lanes from here on
-            }
+        if (sat16) {
+            const double s16 = fill_k.template operator()<int16_t>(ww, codes, true);
+            if (s16 > (codes ? 2.0 : 1.0) * gpos - 32768.0) return s16;
+            if (std::is_same_v<T, int16_t>) return -1e300;   // (a saturating-regime int16 problem: no plain run)
+            sat16 = false;                                  // this problem's scores sit too low: wider lanes from here on
+        }
+        if constexpr (std::is_floating_point_v<T>) {
+            if (fint32) return fill_k.template operator()<int32_t>(ww, codes, false);
         }
         return fill_k.template operator()<T>(ww, codes, false);
     };
@@ -763,6 +1328,13 @@ int band_run(BandReq& q, double& score) {
         return decline();
     }
     if (sfin == -1e300) return decline();
+    if (fint && sfin == 0.0) {   // the sign of a zero is the floating lanes' own
+        sat16 = fint32 = false;
+        sfin = fill(w_final, want_path);
+        if (sfin == -1e300) return decline();
+    } else if (fint) {
+        if (FloatRouteStats& fs = float_route_stats(); fs.on.load(std::memory_order_relaxed)) fs.band.fetch_add(1, std::memory_order_relaxed);
+    }
     if (counting) {
         st.proved.fetch_add(1, std::memory_order_relaxed);
         st.last_w.store(w_final, std::memory_order_relaxed);

@@ -104,6 +104,20 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   the top, and the result is again proven or rerun wider. AVX2, 1 thread: protein
   L6000-L20000 affine 2.1-2.8x (Global, Glocal, Local), long DNA Glocal / Local 2.3-2.5x,
   int64 linear 2.1-2.4x; 6 threads, protein L10000: 2.3-2.8x.
+- **Integer speed for the float classes when the parameters are integers.** A float32 /
+  double score-only problem whose substitution scores and gap parameters are all
+  integers (BLOSUM62 with 11 + k, DNA +2 / -4) now runs the integer score kernels. The
+  score is the floating kernel's bit for bit: its own arithmetic is exact on such
+  problems, and the route declines where it would not be. AVX2, 1 thread, own fills:
+  float32 1.8-4.6x, double 2.5-7.5x (protein and DNA, L300-L10000, Local /
+  Glocal / protein Global). Long related Global pairs, which the adaptive band takes,
+  run its integer lanes: there paths and hard gradients gain too (DNA L10000 affine path
+  float32 8690 -> 16056, double 4236 -> 16066 Mcell/s; score double 5164 -> 34453).
+  Paths and hard gradients elsewhere run the integer direction-code fills and Grid
+  kernels, with the same alignments, ties included: own fills under `auto`, AVX2, 1
+  thread, float32 1.0-2.3x, double 1.3-3.0x (protein L1000 affine Global 2029 -> 4015 /
+  1438 -> 3959 Mcell/s). Not yet: the linear H-table fill, batches' shared groups of
+  short pairs. `NWGRAD_FLOAT_INT=0` turns it off.
 - **Adaptive band for Global alignment**: a Global problem with non-negative gap
   parameters and at least 300 residues a side is first filled on a diagonal band whose
   width is then proved sufficient; scores, paths and gradients are those of the full

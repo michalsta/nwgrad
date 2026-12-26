@@ -249,6 +249,8 @@ def test_the_predictor_holds_off_after_a_failed_proof():
     p = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet=DNA), 80.0, 40.0, 80.0, 40.0)
     a = "".join(rng.choice(list(DNA), 1200))
     u = "".join(rng.choice(list(DNA), 1200))
+    with _tuning.override(score_int16=0):                        # (the double oracle too: with integral parameters it
+        want_au = nwgrad.sw_score_affine_double(a, u, p)         #  would run this tier itself -- the float route)
     _settle_rebase_backoff(nwgrad.sw_score_affine_int32, a, a, p)
     with _tuning.override(score_int16=2):
         nwgrad.sw_score_affine_int32(a, u, p)                    # a low score re-arms the predictor
@@ -259,9 +261,9 @@ def test_the_predictor_holds_off_after_a_failed_proof():
     # The plain kernel is tried once and fails; the rebased one (score16_rebase_impl.inl)
     # proves that problem and, the predictor now expecting the plain one to fail, the nine after it.
     assert E._score16_stats(True) == (11, 1)
-    assert nwgrad.sw_score_affine_int32(a, u, p) == nwgrad.sw_score_affine_double(a, u, p)   # still the rebased one; its score re-arms
+    assert nwgrad.sw_score_affine_int32(a, u, p) == want_au   # still the rebased one; its score re-arms
     assert E._score16_stats(True) == (1, 0)
-    assert nwgrad.sw_score_affine_int32(a, u, p) == nwgrad.sw_score_affine_double(a, u, p)
+    assert nwgrad.sw_score_affine_int32(a, u, p) == want_au
     assert E._score16_stats(True) == (1, 0)
     # Global: match 10 at L 1200 (G = 12000); an unrelated pair scores far below G - 32768
     # (mismatches at -40), a related one well above it.
