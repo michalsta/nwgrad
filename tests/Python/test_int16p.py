@@ -240,9 +240,11 @@ def test_the_predictor_holds_off_after_a_failed_proof():
     E._score16_stats(True)
     got = [nwgrad.sw_score_affine_int32(a, a, p) for _ in range(10)]
     assert set(got) == {48000.0}
-    assert E._score16_stats(True) == (1, 1)                      # tried once, then held off
-    assert nwgrad.sw_score_affine_int32(a, u, p) == nwgrad.sw_score_affine_double(a, u, p)   # held off; its score re-arms
-    assert E._score16_stats(True) == (0, 0)
+    # The plain kernel is tried once and fails; the rebased one (score16_rebase_impl.inl)
+    # proves that problem and, the predictor now expecting the plain one to fail, the nine after it.
+    assert E._score16_stats(True) == (11, 1)
+    assert nwgrad.sw_score_affine_int32(a, u, p) == nwgrad.sw_score_affine_double(a, u, p)   # still the rebased one; its score re-arms
+    assert E._score16_stats(True) == (1, 0)
     assert nwgrad.sw_score_affine_int32(a, u, p) == nwgrad.sw_score_affine_double(a, u, p)
     assert E._score16_stats(True) == (1, 0)
     # Global: match 10 at L 1200 (G = 12000); an unrelated pair scores far below G - 32768
@@ -259,11 +261,23 @@ def test_the_predictor_holds_off_after_a_failed_proof():
     nwgrad.nw_score_affine_int32(*r, p2)                         # a small rate: armed
     E._score16_stats(True)
     assert {nwgrad.nw_score_affine_int32(a, u, p2) for _ in range(10)} == {want_u}
-    assert E._score16_stats(True) == (1, 1)                      # one failed proof, then held off
-    assert nwgrad.nw_score_affine_int32(*r, p2) == want_r        # held off; its score re-arms
-    assert E._score16_stats(True) == (0, 0)
+    assert E._score16_stats(True) == (11, 1)                     # one failed proof; the rebased kernel proves all ten
+    assert nwgrad.nw_score_affine_int32(*r, p2) == want_r        # the rebased one once more; its score re-arms
+    assert E._score16_stats(True) == (1, 0)
     assert nwgrad.nw_score_affine_int32(*r, p2) == want_r
     assert E._score16_stats(True) == (1, 0)
+    # What the rebased kernel cannot prove either: mismatches at -400 take the unrelated
+    # pair's score ~300000 below any bound.  Its own back-off: after a failure the type's
+    # next 1, then 3, then 7 problems skip the tier.
+    m3 = np.where(np.eye(4, dtype=bool), 10.0, -400.0)
+    p3 = nwgrad.AlignParams(nwgrad.SubstMatrix(m3, alphabet=DNA), 800.0, 400.0, 800.0, 400.0)
+    with _tuning.override(score_int16=0):
+        want_h = nwgrad.nw_score_affine_int32(a, u, p3)
+    seen = []
+    for _ in range(10):
+        assert nwgrad.nw_score_affine_int32(a, u, p3) == want_h
+        seen.append(E._score16_stats(True))
+    assert seen == [(2, 2), (0, 0), (1, 1), (0, 0), (0, 0), (0, 0), (1, 1), (0, 0), (0, 0), (0, 0)]
 
 
 def test_long_linear_rows_come_first_for_every_type():
@@ -356,16 +370,16 @@ for it in range(int(sys.argv[1])):
         for mode in ("global", "local", "glocal"):
             for suf in ("_int32", "_int64"):
                 f = getattr(nwgrad, FN[(gm, mode)] + suf)
-                for gate in (2, None):
+                for gate in ((0, 0) if sys.argv[2] == "off" else (2, "default")):
                     _tuning.set_gate("score_int16", gate); out.append(int(f(A, B, P)))
 r, o = E._score16_stats()
 print(zlib.crc32(np.array(out, dtype=np.int64).tobytes()), r, o)
 """
 
 
-def _rebase_run(env, n=60):
+def _rebase_run(env, n=60, gates="on"):
     e = dict(os.environ, **env)
-    out = subprocess.run([sys.executable, "-c", _REBASE_CODE, str(n)], env=e, capture_output=True, text=True, check=True)
+    out = subprocess.run([sys.executable, "-c", _REBASE_CODE, str(n), gates], env=e, capture_output=True, text=True, check=True)
     h, runs, over = out.stdout.split()
     return int(h), int(runs), int(over)
 
@@ -374,7 +388,7 @@ def test_rebased_scan_gives_the_wide_scores():
     # Every score, with the tier forced and at its default, under: the tier off (the wide
     # kernels: the reference), the rebased kernel never / where needed / everywhere, and
     # everywhere with blocks of 1 and 3 rows (the base moves at every row, ...).
-    ref = _rebase_run({"NWGRAD_INT16P": "0"})
+    ref = _rebase_run({}, gates="off")
     assert ref[1] == 0
     seen = {}
     for env in ({"NWGRAD_INT16P_REBASE": "0"}, {}, {"NWGRAD_INT16P_REBASE": "2"},
