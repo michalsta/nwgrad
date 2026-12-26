@@ -687,6 +687,18 @@ if (NWGRAD_BUILD_TESTS)
             PROPERTIES ENVIRONMENT "NWGRAD_ISA=${isa}")
     endforeach()
 
+    # ── the float route, once per instruction set ────────────────────────────────
+    #
+    # The suite runs with the float route off (tests/cpp/main.cpp), so that fixtures with
+    # integral parameters keep testing the floating score kernels.  These run the
+    # score-only cases with it ON: float32 / double scores through the integer kernels,
+    # against the same type's own fills.
+    foreach(isa sse2 sse4 avx2 avx512 neon)
+        add_test(NAME cpp_tests_float_route_${isa} COMMAND nwgrad_tests "[score]")
+        set_tests_properties(cpp_tests_float_route_${isa}
+            PROPERTIES ENVIRONMENT "NWGRAD_ISA=${isa};NWGRAD_FLOAT_INT=1")
+    endforeach()
+
     # ── tracks, once per instruction set ─────────────────────────────────────────
     #
     # Every tracked leveled kernel against the scalar tracked fill (test_tracks.cpp).

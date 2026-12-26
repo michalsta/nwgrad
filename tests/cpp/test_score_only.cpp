@@ -699,3 +699,64 @@ TEST_CASE("int16 proving score tier: exact at its boundaries", "[score][integer]
         REQUIRE(st.overflows.load() > 0);
     }
 }
+
+
+// ── The float route: integral parameters ──────────────────────────────────────────
+// With NWGRAD_FLOAT_INT=1 (the cpp_tests_float_route_* ctest entries; off by default in
+// this suite, main.cpp) a float32 / double compute_score with integral parameters runs
+// the integer score kernels; either way it must be the same type's fill's score.  Lengths
+// and parameters cover each branch of the route: int16 under the quarter rule, int16's
+// saturating regime, the proving tier, int32, and the cases it must decline (a
+// non-integral score, a negative gap, values past the type's exact integers).
+TEST_CASE("float score-only with integral parameters equals the floating fill", "[score][floatroute]") {
+    std::mt19937_64 rng(4242);
+    auto ri = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); };
+    const long iters = fuzz_iters(160);
+    long n = 0;
+    Score8Stats& st = score16_stats();
+    st.on.store(true); st.runs.store(0);
+    for (long it = 0; it < iters; ++it) {
+        const bool prot = ri(0, 3) == 0;
+        const Alphabet& A = prot ? Alphabet::protein() : Alphabet::dna();
+        const std::string sym = prot ? "ACDEFGHIKLMNPQRSTVWY" : "ACGT";
+        const int na = static_cast<int>(sym.size());
+        static const int kScales[] = {1, 1, 1, 3, 20, 400, 30000};
+        const int scale = kScales[ri(0, 6)];
+        AlignParams p(A);
+        for (int x = 0; x < na; ++x)
+            for (int y = 0; y < na; ++y) p.matrix.at(x, y) = static_cast<double>(scale) * (x == y ? ri(0, 11) : ri(-6, 3));
+        p.gap_open_a = scale * ri(0, 12); p.gap_extend_a = scale * ri(0, 3);
+        p.gap_open_b = ri(0, 1) ? p.gap_open_a : scale * ri(0, 12);
+        p.gap_extend_b = ri(0, 1) ? p.gap_extend_a : scale * ri(0, 3);
+        const int kind = ri(0, 11);
+        if (kind == 0) p.matrix.at(ri(0, na - 1), ri(0, na - 1)) += 0.5;
+        else if (kind == 1) p.gap_extend_a += 0.25;
+        else if (kind == 2) p.gap_open_b = -p.gap_open_b;
+        static const int kLens[] = {1, 3, 20, 60, 150, 400, 900, 2200};
+        const int m = kLens[ri(0, it % 8 == 0 ? 7 : 6)];
+        const int nb = std::max(1, ri(0, 3) ? m + ri(-m / 8, m / 8) : ri(1, 2 * m));
+        std::string a(m, 'A'), b(nb, 'A');
+        for (auto& c : a) c = sym[ri(0, na - 1)];
+        for (int j = 0; j < nb; ++j) b[j] = (ri(0, 9) < 7) ? a[j % m] : sym[ri(0, na - 1)];
+        for (int kern : score_backends()) {
+            if (kern == kBackendScalar && m > 400) continue;
+            check_all<float>(a, b, p, kern, n);
+            check_all<double>(a, b, p, kern, n);
+            check_one<GapModel::Affine, AlignMode::Glocal, float>(a, b, p, kern, n);
+            check_one<GapModel::Linear, AlignMode::Glocal, double>(a, b, p, kern, n);
+        }
+    }
+    REQUIRE(n > 0);
+    const char* e = std::getenv("NWGRAD_FLOAT_INT");
+    const bool route_on = e && e[0] == '1';
+#if defined(__x86_64__) || defined(_M_X64)
+    // Liveness: with the route on, some of these float problems ran the proving int16 tier.
+    bool simd = false;
+    for (int kern : score_backends()) simd = simd || kern != kBackendScalar;
+    if (route_on && simd && score_int16p_mode(global_default_backend()) != 0) REQUIRE(st.runs.load() > 0);
+    if (!route_on) REQUIRE(st.runs.load() == 0);
+#else
+    (void)route_on;
+#endif
+    st.on.store(false);
+}
