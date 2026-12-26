@@ -422,13 +422,23 @@ inline bool nw_int_bound_narrow(const NwIntBound<T>& ib, NwIntBound<N>& nb) noex
 // cannot carry: the floating fills write -(go + j * ge) on a border, which is -0 where both
 // are 0.  So both extends must be > 0, the opens >= 0 and no parameter a -0.0: then no
 // value the fill forms past the origin is -0 (a border is nonzero there, x + (-x) is +0, and
-// -0 + s is +0 or nonzero for every s but -0), and a zero score is +0 in both.  NWGRAD_FLOAT_INT=0 (the float route's switch: the test
-// suites set it, so that float tests keep testing the floating kernels) or
-// NWGRAD_FLOAT_NARROW=0 turns it off.
+// -0 + s is +0 or nonzero for every s but -0), and a zero score is +0 in both.
+// NWGRAD_FLOAT_INT=0 (the float route's switch: the test suites set it, so that float tests
+// keep testing the floating kernels) or NWGRAD_FLOAT_NARROW=0 turns it off.
 struct FloatNarrowStats { std::atomic<bool> on{false}; std::atomic<long long> runs{0}, lanes{0}; };
 inline FloatNarrowStats& float_narrow_stats() noexcept { static FloatNarrowStats s; return s; }
+// AArch64: off unless NWGRAD_FLOAT_NARROW=1 -- untimed there (correct: the suite and the probes
+// run it), and the float route's int32 lanes lost on the M1 for float32 affine scores.
+#if defined(__aarch64__) || defined(_M_ARM64)
+inline constexpr bool kFloatNarrowDefault = false;
+#else
+inline constexpr bool kFloatNarrowDefault = true;
+#endif
 inline bool nw_float_narrow_on() noexcept {
-    static const bool on = env_nonneg_int("NWGRAD_FLOAT_INT") != 0 && env_nonneg_int("NWGRAD_FLOAT_NARROW") != 0;
+    static const bool on = [] {
+        const int64_t v = env_nonneg_int("NWGRAD_FLOAT_NARROW");
+        return env_nonneg_int("NWGRAD_FLOAT_INT") != 0 && (v < 0 ? kFloatNarrowDefault : v != 0);
+    }();
     return on;
 }
 // The int32 block and bound facts of set 0 of `p`, or false (a non-integral or out-of-range
@@ -1640,12 +1650,14 @@ struct Aligner {
             if (cls < 0) return false;
             if constexpr (kFloatN) {
                 if (cls != 0) return false;   // a splitting Hirschberg mode stays the floating one
-                // Linear gaps where this type runs Grid: its forward already runs in int16
-                // lanes (the float route, simd_levels.cpp), which beats the integer classes'
-                // own choice there, the int16 code fill (nighthaven AVX2, L1000 linear path,
-                // routed / narrowed: DNA Local 5321 / 5128, protein Global 6394 / 6263).
+                // Linear gaps past hb_cutoff where this type runs Grid: its forward already
+                // runs in int16 lanes (the float route, simd_levels.cpp), which beats the integer
+                // classes' own choice there, the int16 code fill (nighthaven AVX2, L1000 linear
+                // path, routed / narrowed: DNA Local 5321 / 5128, protein Global 6394 / 6263).
+                // Below the cutoff the narrowed run wins (protein L300 linear Local path: routed
+                // Grid 2776, the int32 class 4125).
                 if constexpr (GM == GapModel::Linear)
-                    if (run_tb_() == TracebackMode::Grid && grid_ok_(level_kernels(backend))) return false;
+                    if (m_ > hb_cutoff_ && run_tb_() == TracebackMode::Grid && grid_ok_(level_kernels(backend))) return false;
             } else {
                 const std::size_t nn = static_cast<std::size_t>(nalpha_) * nalpha_;
                 sc.blk.resize(nn);

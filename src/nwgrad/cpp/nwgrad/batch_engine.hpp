@@ -1467,7 +1467,7 @@ private:
         }
     }
     std::shared_ptr<const OwnedParams> own_params_(const AlignParams& p) const {
-        auto o = std::make_shared<OwnedParams>(OwnedParams{p, {}, {}, {}, {}, {}});
+        auto o = std::make_shared<OwnedParams>(OwnedParams{p, {}, {}, {}, {}, {}, {}});
         if constexpr (nw_is_int<T>) {
             nw_int_prepare<T>(p, p.num_sets(), o->stack, o->gaps, o->ib);
             if constexpr (kNarrowInter)

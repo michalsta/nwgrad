@@ -96,7 +96,7 @@ def _run(env, n, seed):
 @pytest.mark.parametrize("seed", [1, 2, 3])
 def test_batches_are_the_floating_fills_bit_for_bit(seed):
     off = _run({"NWGRAD_FLOAT_INT": "0"}, 24, seed)
-    on = _run({"NWGRAD_FLOAT_INT": "1"}, 24, seed)
+    on = _run({"NWGRAD_FLOAT_INT": "1", "NWGRAD_FLOAT_NARROW": "1"}, 24, seed)
     assert off[:4] == on[:4]
     assert int(off[2]) > 0                       # zero scores were among them
     assert off[4:] == ["0", "0"]                 # off: nothing narrowed
