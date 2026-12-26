@@ -1570,6 +1570,11 @@ really takes (`test_tracked_long_global_float32_pairs_run_their_own_fill`).  fuz
   nothing on DNA.  Pointers below the floor (513-1299 rows; at most 1.7 MB of codes a
   thread) is 1.5-1.8x pmax, Grid above it 1.8-2.0x.  Both give `traceback="pointers"`'
   path, so at ties the path differs from before (scores identical), as on AVX2.
+  `auto` on the build with the rule, old -> new (same run): 1 thread DNA L600 4235 -> 6056,
+  L1100 3333 -> 5977, L1350 3546 -> 6388, L2000 3887 -> 8191, L2400 3652 -> 7650 (L2600,
+  Grid already: 7354 / 7340); protein L600 2759 -> 5567, L1350 2964 -> 5463, L2000 3385 ->
+  7397; 8 threads DNA L900 23510 -> 36057, L2000 24110 -> 47116, protein L2000 21021 -> 45053.
+  Tests at avx512 (grid, integer, int16 long, traceback modes, band, Hirschberg): 756 passed.
   **Release note: int16 Global / Glocal `traceback="auto"` paths may change at ties** (past
   512 rows; AVX-512 Glocal from 600, Global from 2500 until 2026-12-26, then from 512 too; AVX2 Global from 1000 until 2026-12-26, then from 512 too): they are now Grid's, i.e. `traceback="pointers"`' path, not
   hirschberg_pmax's. Scores are identical. Seen in the sse4 sweep: Global DNA L600 and L3000,
