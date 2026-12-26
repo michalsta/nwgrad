@@ -4540,6 +4540,14 @@ nighthaven AVX2, 1 thread, route off -> on:
 6 threads, the same cells: float32 0.97-2.12x, double 0.97-2.87x (the cells at 0.97-1.01 are
 the unrouted ones: linear L100-L300 float32 Global / Glocal, protein L3000 affine).
 No cell is below 0.97 at either thread count.
+SSE4 (wloczykij, Piledriver, the same 48 cells): 1 thread float32 0.98-2.03x, double
+0.99-3.14x (protein L1000 affine Global 448 -> 846 / 314 -> 814; DNA L3000 linear Global
+1396 -> 2166 / 780 -> 2146); 16 threads 0.99-2.66x / 0.99-3.88x (a noisy arm: 8 NUMA nodes,
+unpinned). When the wrappers decline (learned-style real parameters, and such a matrix
+with integer gaps), hard gradients on nighthaven, 56 cells from miRNA 22 x 50 to protein
+L1000, time on / off: 0.995-1.013, median 1.001 -- after the facts' test was made a few
+instructions with no thread-local access (Grid calls its kernels per block: with a
+whole-matrix compare per call protein L300 double read 1.022-1.028).
 
 **What `auto` leaves on the table at 150-512 rows** (an engine matter, not done). The
 floating types' Grid floor (`grid_float_min_rows`: 150 rows double, 200 float32) was set
