@@ -10,6 +10,7 @@
 
 #include "simd_levels.hpp"
 #include "dp_buffer.hpp"   // the float route's integer score buffers (float_int_score)
+#include "int16_sat_bound.hpp"
 
 // A floating type's score kernel is registered behind the float route (below, at
 // float_int_score); every other type's as it is.
@@ -358,10 +359,15 @@ int score16_try_impl(const Score8Req& q, int& score) {
 // holds float_route<F, level>, which tries this and else calls the level's own kernel --
 // so neither the engine nor any level unit changed.  A learned (non-integral) matrix
 // leaves at the first test or two.
-//   A  the int16 kernel under its a-priori bound (the quarter rule, plain regime);
+//   A  the int16 kernel under its a-priori bound: the quarter rule (plain regime) or the
+//      saturating regime's (nw_int16_sat_regime_ok);
 //   B  else the proving int16 lanes (score16_try: plain or rebased), with a back-off of
-//      its own per thread and problem type after a failed proof;
+//      its own per thread and problem type after a failed proof -- and BEFORE the
+//      saturating regime for long linear rows, as the integer engine orders them;
 //   C  else the int32 kernel (its quarter rule always holds under the bounds above).
+// Alphabets over 8 letters need 2000 cells: below, the int16 profile's 24 rows cost more
+// than the cells (nighthaven, protein 30 x 30, own fills: 1.01-1.33; 60 x 60 0.61-0.76;
+// DNA 22 x 50 and 30 x 30 0.45-0.68).
 // Not routed: tracked problems, negative gap parameters, the runtime semi-global ends
 // (their own table), NWGRAD_SCORE_VARIANT's measuring forms.  NWGRAD_FLOAT_INT=0 turns
 // it off (the A/B switch).
@@ -382,8 +388,9 @@ struct FloatIntScratch {
 };
 template <class N, class F>
 N float_int_kernel(typename TypedKernels<N>::score_fn fn, const ScoreJob<F>& job, const N* blk,
-                   long long goa, long long gea, long long gob, long long geb, bool lin, DpBufferT<N>& buf) {
-    ScoreJob<N> j{}; j.sat = false;
+                   long long goa, long long gea, long long gob, long long geb, bool lin, DpBufferT<N>& buf,
+                   bool sat = false) {
+    ScoreJob<N> j{}; j.sat = sat;
     j.a = job.a; j.m = job.m;
     j.b = job.b; j.n = job.n;
     j.blk = blk; j.nalpha = job.nalpha;
@@ -400,6 +407,7 @@ template <class F>
 bool float_int_score(ScoreJob<F>& job, int level) {
     if (job.tr.on() || job.variant != 0 || job.m < 1 || job.n < 1) return false;
     if (job.local == 2 && job.sg != kSgGlocal) return false;
+    if (job.nalpha > 8 && static_cast<long long>(job.m) * job.n < 2000) return false;
     const double dgoa = job.go_a, dgea = job.ge_a, dgob = job.go_b, dgeb = job.ge_b;
     constexpr double kMax = 1e9;
     if (!(dgea >= 0 && dgeb >= 0 && dgoa >= 0 && dgob >= 0 && dgea <= kMax && dgeb <= kMax && dgoa <= kMax && dgob <= kMax)) return false;
@@ -432,34 +440,48 @@ bool float_int_score(ScoreJob<F>& job, int level) {
     long long score = 0;
     bool have = false, note = false;
     const int key16 = score8_key(4, lin, job.local);
-    if (const auto fn16 = K.template of<int16_t>().score; fn16 && len <= static_cast<long long>(nw_int_cap<int16_t>) / step) {
+    const auto fn16 = K.template of<int16_t>().score;
+    const bool plain16 = fn16 && len <= static_cast<long long>(nw_int_cap<int16_t>) / step;
+    // (an int16 problem's parameters never exceed nw_int_cap<int16_t>: the int16 kernels have seen no larger)
+    const bool sat16 = fn16 && !plain16 && step <= static_cast<long long>(nw_int_cap<int16_t>) &&
+                       nw_int16_sat_regime_ok(job.m, job.n, spos, sneg, goa, gea, gob, geb);
+    const int W16 = score_int16_lanes(level);
+    const int segs16 = (job.n + W16 - 1) / W16;
+    const int mode16 = score_int16p_mode(level);
+    const bool prove = K.score16_try && mode16 != 0 && !plain16;
+    const auto run16 = [&](bool sat) {
         if (sc.b16.size() < nn) sc.b16.resize(nn);
         for (std::size_t k = 0; k < nn; ++k) sc.b16[k] = static_cast<int16_t>(sc.b32[k]);
-        score = float_int_kernel<int16_t, F>(fn16, job, sc.b16.data(), goa, gea, gob, geb, lin, sc.buf16);
+        score = float_int_kernel<int16_t, F>(fn16, job, sc.b16.data(), goa, gea, gob, geb, lin, sc.buf16, sat);
         have = true;
-    } else if (const int mode16 = score_int16p_mode(level); K.score16_try && mode16 != 0) {
+    };
+    const auto run_proof = [&] {
         const int slot = (lin ? 3 : 0) + job.local;
-        if (sc.skip[slot]) --sc.skip[slot];
+        if (sc.skip[slot]) { --sc.skip[slot]; return; }
+        Score8Req q;
+        q.a = job.a; q.m = job.m;
+        q.b = job.b; q.n = job.n;
+        q.blk = sc.b32.data(); q.tbytes = 4; q.nalpha = na;
+        q.go_a = dgoa; q.ge_a = dgea; q.go_b = dgob; q.ge_b = dgeb;
+        q.smax_pos = spos; q.smax_neg = sneg;
+        q.backend = level; q.am = job.local; q.linear = lin ? 1 : 0; q.key = key16;
+        q.real = 0;
+        // Long rows take the tier's own predictor (gate 1); short ones run it outright.
+        q.mode = (mode16 == 1 && segs16 >= kScoreInt16pMinSegs) ? 1 : 2;
+        int s16 = 0;
+        const int e = K.score16_try(q, s16);
+        if (e > 0) { score = s16; have = true; sc.pen[slot] = 0; }
         else {
-            Score8Req q;
-            q.a = job.a; q.m = job.m;
-            q.b = job.b; q.n = job.n;
-            q.blk = sc.b32.data(); q.tbytes = 4; q.nalpha = na;
-            q.go_a = dgoa; q.ge_a = dgea; q.go_b = dgob; q.ge_b = dgeb;
-            q.smax_pos = spos; q.smax_neg = sneg;
-            q.backend = level; q.am = job.local; q.linear = lin ? 1 : 0; q.key = key16;
-            q.real = 0;
-            // Long rows take the tier's own predictor (gate 1); short ones run it outright.
-            const int W = score_int16_lanes(level);
-            q.mode = (mode16 == 1 && (job.n + W - 1) / W >= kScoreInt16pMinSegs) ? 1 : 2;
-            int s16 = 0;
-            const int e = K.score16_try(q, s16);
-            if (e > 0) { score = s16; have = true; sc.pen[slot] = 0; }
-            else {
-                note = e < 0;
-                sc.skip[slot] = sc.pen[slot] = static_cast<unsigned char>(std::min(2 * sc.pen[slot] + 1, 255));
-            }
+            note = e < 0;
+            sc.skip[slot] = sc.pen[slot] = static_cast<unsigned char>(std::min(2 * sc.pen[slot] + 1, 255));
         }
+    };
+    if (plain16) run16(false);
+    else {
+        const bool proof_first = prove && lin && segs16 >= kScoreInt16pLinearFirstSegs;
+        if (proof_first) run_proof();
+        if (!have && sat16) run16(true);
+        if (!have && prove && !proof_first) run_proof();
     }
     if (!have) {
         score = float_int_kernel<int32_t, F>(fn32, job, sc.b32.data(), goa, gea, gob, geb, lin, sc.buf32);
