@@ -4562,7 +4562,8 @@ striped blocks lose to the scalar fill, which is what `kGridBaseMinSeg` = 2 alre
 The choice is `Aligner::grid_ok_`'s, which does not know the parameters are integral. `_tuning.set_gate("grid_float_min_rows", None)` takes
 it by hand. TODO.md.
 
-**Open.** (1) The integer classes' band budget for short affine paths (above). (2) The
+**Open.** (1) (The integer classes' band budget for short affine paths, found here: done,
+`perf/band-int-budget`.) (2) The
 Grid floor for integral floating parameters (above). (3) The linear H-table fill and the
 shared (inter-pair) fills: both keep T-typed tables that the walk reads, so they need the
 engine. (4) Score-only pairs in a batch's shared groups. (5) The int8 tier is not in the score
@@ -5609,8 +5610,9 @@ leaves it) or declines, in which case nothing has changed and the caller's own f
 - **Gates** (kept out of `GateTable`): `band_global` / `NWGRAD_BAND` 0 off, 1 the policy
   (default on x86; 0 on AArch64, see below), 2 every Global problem at any length and
   width (the tests); `band_min_len` (300); `band_max_pct` (50: the band's cells against
-  the table's), times 0.4 for looked-up scores, times 0.6 for affine integer problems
-  under 1000 residues (the narrowed full fill is fast there); a path whose code table
+  the table's), times 0.4 for looked-up scores, times 0.6 for short affine integer
+  problems (the narrowed full fill is fast there; "short" per level and output since
+  2026-12-26, `band_affine_int_long`: below); a path whose code table
   leaves the cache with several workers is capped by share of the table and written with
   non-temporal stores ("Band paths with several workers" below; until 2026-12-25 a
   floating-type path declined outright past 32 MiB over the workers).  A process-wide predictor per (type, gap
@@ -5621,6 +5623,33 @@ leaves it) or declines, in which case nothing has changed and the caller's own f
   on wloczykij before this).  The probe itself must cost at most half the budget, a
   quarter with looked-up scores.  `_band_stats` counts; resetting it, or setting a band
   gate, clears the predictor.
+
+**The integer share, re-measured (branch `perf/band-int-budget`, 2026-12-26).** The 0.6
+share for affine integer problems applied under 1000 residues at every level, for scores
+and paths alike, from one score-only measurement on AVX2. Found through the float route:
+a float32 batch with integer parameters (floating budget, the same int16 lanes) outran the
+int32 class on the same pairs, 10689 against 7656 Mcell/s (L1000 paths), because the int32
+class had declined the band. `tools/bench_band_int.py` (int32, DNA 2 / -4, 4 + 2k, Global;
+five divergences from 5 % substitutions + 1 % + 1 % indels to 20 % + 6 % + 6 %; arms: band
+off, the compiled budget, `band_max_pct` 83, which times 0.6 is the whole budget), whole /
+reduced share, Mcell/s ratios:
+- nighthaven AVX2, 1 thread. Paths and hard gradients: L300 0.97-1.04 (int16 0.92), L400
+  1.08-1.46, L500 1.36-2.03, L600-L990 1.27-2.03. Scores: L300 0.78-0.89, L400 0.86-0.94,
+  L500 0.95-1.13, L600 1.03-1.23, L800 1.09-1.39, L990 1.23-1.46. 6 threads the same
+  shape (paths L400 0.98-1.46, scores L500 0.94-1.13, L600 1.03-1.22).
+- wloczykij SSE4 (8 int16 lanes: the full fill is slower against the band's cell), 1
+  thread: nothing loses from L300 up. Scores L300 1.00-1.12, L500 1.09-1.45, L990
+  1.53-1.98; paths L300 0.99-1.24, L400 1.12-1.68, L990 1.96-2.27.
+So `band_affine_int_long(level, path)`: AVX2 520 residues for scores, 350 for paths; the SSE
+levels 0 (no reduced share); AVX-512 the old 1000 for both (unmeasured, and its full fill
+has 32 lanes). Results cannot change (the band is exact and its path is Pointers' own).
+With the new default, nighthaven, int32, band off -> before -> after, Mcell/s: paths L400
+at 10 % + 2 % 4733 -> 4740 -> 7267, L500 4249 -> 4258 -> 8681, L600 4281 -> 4357 -> 8804,
+L990 6339 -> 6311 -> 10430; scores L600 11746 -> 11017 -> 13728, L990 11394 -> 11388 ->
+17110; L300 and the L400-L500 scores as before.
+Not taken: a budget above 50 % for integer paths. At 100 % the band still wins at 20 % +
+6 % + 6 % (L400 1.09, L600 1.38, L990 1.06) and loses at 30 % + 8 % + 8 % (L400 0.94, L990
+0.92; scores 0.81-0.93): a crossover inside the fixtures' spread.
 
 **Exactness evidence.** `tests/Python/test_adaptive_band.py` (off / forced / policy:
 every type, both gap models, match and general matrices, rounding parameters, ties, the

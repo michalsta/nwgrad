@@ -216,6 +216,11 @@ M1 (NEON). All builds use release-wheel compiler flags.
 - **Wheel compiler (gcc) codegen fixes:** over 116 protein cells on AVX2, geometric
   mean speed 1.04×. Integer score-only gained 14–20 %.
 
+- **Short affine Global pairs at the integer types take the adaptive band more often.**
+  The reduced band budget for affine integer problems applied under 1000 residues at every
+  level; it now applies under 520 (scores) / 350 (paths) residues at AVX2 and not at all at
+  SSE. Same results. int32 DNA at 10 % substitutions + 2 % + 2 % indels, AVX2, 1 thread:
+  paths L500 4258 -> 8681, L990 6311 -> 10430 Mcell/s; scores L990 11388 -> 17110.
 - **Long Global pairs, paths with several threads: the adaptive band no longer steps
   aside.** A float32 / double path used to give up the band whenever the threads' code
   tables together passed 32 MiB, however narrow the band; now the band runs while its share
