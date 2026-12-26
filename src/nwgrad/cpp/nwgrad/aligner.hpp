@@ -1640,6 +1640,12 @@ struct Aligner {
             if (cls < 0) return false;
             if constexpr (kFloatN) {
                 if (cls != 0) return false;   // a splitting Hirschberg mode stays the floating one
+                // Linear gaps where this type runs Grid: its forward already runs in int16
+                // lanes (the float route, simd_levels.cpp), which beats the integer classes'
+                // own choice there, the int16 code fill (nighthaven AVX2, L1000 linear path,
+                // routed / narrowed: DNA Local 5321 / 5128, protein Global 6394 / 6263).
+                if constexpr (GM == GapModel::Linear)
+                    if (run_tb_() == TracebackMode::Grid && grid_ok_(level_kernels(backend))) return false;
             } else {
                 const std::size_t nn = static_cast<std::size_t>(nalpha_) * nalpha_;
                 sc.blk.resize(nn);
@@ -1652,6 +1658,11 @@ struct Aligner {
             na.dense_mode_ = dense_mode_;
             na.rowwise_full_ = false;
             na.tb_ = tb_; na.tb_auto_ = tb_auto_;
+            // (floating T under `auto`: the integer type's own `auto`, not this type's
+            // resolved mode -- Grid, which would keep the int16 run off its Scores fill:
+            // nighthaven, DNA L300 affine Global path, 3305 against the int32 class's 5607)
+            if constexpr (kFloatN)
+                if (tb_auto_) na.tb_ = Aligner<GM, AM, AlignBand::Full, N>::kDefaultTb;
             // int16 `auto`'s Scores fill where int16's own `auto` takes it (auto_scores_): the
             // narrow aligner walks its tables into a held path below (narrow_scores_on()).
             na.auto_scores_ok_ = GM == GapModel::Affine && sizeof(N) == 2 && narrow_scores_on();

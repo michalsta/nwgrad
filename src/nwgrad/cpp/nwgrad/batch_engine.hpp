@@ -3061,7 +3061,9 @@ private:
             // differ (wloczykij sse4, 2026-12-17, protein int32 path / hard, this rule on /
             // 0.8.0: L100 0.76-0.83, L300 0.84-0.89, 1 to 32 threads; AVX2, AVX-512 and NEON
             // 0.95-1.07, nothing to keep).
-            const bool own_narrows = !rows && GM == GapModel::Affine &&
+            // Floating T, linear too: its shared fill is the floating one (protein L100 linear
+            // path, nighthaven: 1675 shared against the int16 class's own 2642).
+            const bool own_narrows = !rows && (GM == GapModel::Affine || kFloatNarrow) &&
                                      (int_narrow_paths() & kIntNarrowOwnPath) &&
                                      s_.traceback != TracebackMode::Scores;
             for (size_t i = 0; i < N; ++i) {
