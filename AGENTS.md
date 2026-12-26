@@ -4602,9 +4602,15 @@ unchanged, on SSE4 (16 lanes) it gains 1.6-2.1x. nighthaven 6 threads: the same 
 (protein L2100 affine 49975 -> 103631, DNA L3000 linear 87667 -> 156631), min 0.97
 (protein L3000 linear, where the int32 class reads the same 81055). One reading to
 discount: protein L600 float32 at 1 thread read 0.91-0.95 in one of two runs of the same
-wheel (8755, then 8304); int8 does not run there. Bit-identity: the scores probe, 300
+wheel (8755, then 8304); int8 does not run there. solace AVX-512 (64 int8 lanes, portage
+frozen), without -> with: protein L1100 / L2100 / L3000 affine 9251 -> 12583 / 9907 -> 17507
+/ 8995 -> 19848, DNA L1100 / L3000 affine 9409 -> 20961 / 10207 -> 26118, DNA L1100 / L3000
+linear 11719 -> 26328 / 19255 -> 35281; L600 under the floor (1.00); related pairs 1.00;
+32 cells, min 0.997 at 1 thread and 0.975 at 8 (8 threads: protein L3000 affine 50292 ->
+109318). Bit-identity: the scores probe, 300
 parameter sets x 2 seeds, off against on, at avx2, and at sse4 / sse2 with the int8 gate at
-1 and at 2 (every mode tried); `test_the_int8_tier_serves_floating_local_scores`.
+1 and at 2 (every mode tried), and at avx512 the same with both gates;
+`test_the_int8_tier_serves_floating_local_scores`.
 
 AVX-512 (solace, Tiger Lake under Gentoo, portage frozen, gcc 16.2 wheel built on cudak;
 2026-12-26). Bit-identity: the paths probe 150-300 parameter sets x 8 seeds and the scores
