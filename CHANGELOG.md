@@ -98,6 +98,12 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   type. Scores never change. Measured on AVX2: 2.3-2.8x on those problems (protein
   L3000, DNA L10000), 1.2-1.9x on linear gaps at L1000; on AVX-512 1.5-3.0x on the long
   problems. On by default on x86, off on ARM64 (mixed there); gate `score_int16`.
+  Problems whose values leave the 16-bit range altogether (protein Global from about
+  5800 residues, DNA from 16000, Local scores past 32767) run the same lanes with a
+  moving base: every few dozen rows the row is shifted to keep its largest value under
+  the top, and the result is again proven or rerun wider. AVX2, 1 thread: protein
+  L6000-L20000 affine 2.1-2.8x (Global, Glocal, Local), long DNA Glocal / Local 2.3-2.5x,
+  int64 linear 2.1-2.4x; 6 threads, protein L10000: 2.3-2.8x.
 - **Adaptive band for Global alignment**: a Global problem with non-negative gap
   parameters and at least 300 residues a side is first filled on a diagonal band whose
   width is then proved sufficient; scores, paths and gradients are those of the full
