@@ -4555,8 +4555,11 @@ for the floating kernels. With the route, the direction-code fill in int16 lanes
 Grid there: protein L200 / L400 affine Global, explicit `pointers` 2886 / 3511 Mcell/s
 against `auto` (Grid) 1739 / 2189 (float32; double the same), and the int32 class, which
 never takes Grid under 512 rows, 4718 / 4750. Grid at these sizes is 8-column blocks,
-filled by the aligner's scalar block. The choice is `Aligner::grid_ok_`'s, which does not
-know the parameters are integral. `_tuning.set_gate("grid_float_min_rows", None)` takes
+filled by the aligner's scalar block. (Tried in the wrapper and dropped: the integer base
+kernel taking every block from one segment, its codes handed back row-major as one lane.
+Bit-identical, and 0.80-0.85 of the time-before at L300, 0.91-0.94 at L600-L3000: tiny
+striped blocks lose to the scalar fill, which is what `kGridBaseMinSeg` = 2 already said.)
+The choice is `Aligner::grid_ok_`'s, which does not know the parameters are integral. `_tuning.set_gate("grid_float_min_rows", None)` takes
 it by hand. TODO.md.
 
 **Open.** (1) The integer classes' band budget for short affine paths (above). (2) The
