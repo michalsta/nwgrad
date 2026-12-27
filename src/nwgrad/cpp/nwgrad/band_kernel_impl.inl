@@ -70,6 +70,69 @@ static inline void band_set_lt(V& dst, const V& a, const V& b, const V& val) {
 #endif
 }
 
+// ── The previous anti-diagonal, one slot down or up, without a second load ──────────
+// A step reads the row of t - 1 at two alignments (slots e and e - 1, or e + 1 and e).  As
+// two loads, the offset one straddled two of the stores the step before had just made,
+// which no store can forward: the load waits until both have left the store buffer.  With
+// a narrow band (a probe is sqrt(L) wide: two or three vectors a row) those stores are a
+// dozen instructions old, so nearly every row waited: nighthaven, AVX2, DNA L1200, per
+// band cell, 0.23 ns (linear) / 0.32 (affine) at 6 % of the table against 0.06 / 0.09 with
+// a band wide enough for the stores to have retired; ld_blocks.store_forward 2.4e8 a run.
+// So every load and store is on one grid (vector k at slots kW .. kW + W - 1, whatever the
+// row's first slot), where a load meets exactly one earlier store, and the offset view is a
+// window of two neighbouring vectors, formed in registers: the same elements, so the same
+// values.  Lanes outside the row are set to the sentinel before the store (they were scalar
+// stores after it, which blocked the next load the same way).
+template <class T, int Bytes> struct BandNV;
+#define NWGRAD_BNV(T, B) template <> struct BandNV<T, B> { typedef T type __attribute__((vector_size(B))); };
+NWGRAD_BNV(int16_t, 16) NWGRAD_BNV(int16_t, 32) NWGRAD_BNV(int16_t, 64)
+NWGRAD_BNV(int32_t, 16) NWGRAD_BNV(int32_t, 32) NWGRAD_BNV(int32_t, 64)
+NWGRAD_BNV(int64_t, 16) NWGRAD_BNV(int64_t, 32) NWGRAD_BNV(int64_t, 64)
+NWGRAD_BNV(float, 16) NWGRAD_BNV(float, 32) NWGRAD_BNV(float, 64)
+NWGRAD_BNV(double, 16) NWGRAD_BNV(double, 32) NWGRAD_BNV(double, 64)
+#undef NWGRAD_BNV
+#if !defined(NWGRAD_BAND_SHIFT_LOADS) && defined(__has_builtin)
+#if __has_builtin(__builtin_shufflevector)
+#define NWGRAD_BAND_SHIFT_REG 1
+#endif
+#endif
+#ifdef NWGRAD_BAND_SHIFT_REG
+// Lanes Off .. Off + W - 1 of the pair (a, b): one contiguous window (AVX2 vperm2i128 +
+// vpalignr, AVX-512 valign / vpermt2w, NEON ext).
+template <class NV, int Off, std::size_t... I>
+[[gnu::always_inline]] static inline NV band_window_(NV a, NV b, std::index_sequence<I...>) {
+    return __builtin_shufflevector(a, b, (Off + static_cast<int>(I))...);
+}
+#endif
+// The row at slots e - 1 .. e + W - 2: prev = slots e - W .., cur = slots e .. (at = &row[e]).
+template <class V>
+[[gnu::always_inline]] static inline V band_down1(const V& prev, const V& cur, const typename V::value_type* at) {
+#ifdef NWGRAD_BAND_SHIFT_REG
+    using T = typename V::value_type;
+    constexpr int W = static_cast<int>(V::size());
+    using NV = typename BandNV<T, static_cast<int>(sizeof(T)) * W>::type;
+    (void)at;
+    return V(band_window_<NV, W - 1>(static_cast<NV>(prev), static_cast<NV>(cur), std::make_index_sequence<V::size()>{}));
+#else
+    (void)prev; (void)cur;
+    V v; v.copy_from(at - 1, stdx::element_aligned); return v;
+#endif
+}
+// The row at slots e + 1 .. e + W: cur = slots e .., next = slots e + W ..
+template <class V>
+[[gnu::always_inline]] static inline V band_up1(const V& cur, const V& next, const typename V::value_type* at) {
+#ifdef NWGRAD_BAND_SHIFT_REG
+    using T = typename V::value_type;
+    constexpr int W = static_cast<int>(V::size());
+    using NV = typename BandNV<T, static_cast<int>(sizeof(T)) * W>::type;
+    (void)at;
+    return V(band_window_<NV, 1>(static_cast<NV>(cur), static_cast<NV>(next), std::make_index_sequence<V::size()>{}));
+#else
+    (void)cur; (void)next;
+    V v; v.copy_from(at + 1, stdx::element_aligned); return v;
+#endif
+}
+
 // pick_code_mx (kernels_pointers_impl.inl), with the same substitute.
 template <class V>
 [[gnu::always_inline]] static inline V band_pick(const V& mx, const V& m, const V& x, const V& y,
@@ -112,10 +175,10 @@ static void band_antidiag(BandJob<T>& job) {
     using V = stdx::native_simd<T>;
     constexpr int W = static_cast<int>(V::size());
     constexpr T NINF = nw_ninf_s<T, Sat>;
-    constexpr int PADL = 2;
+    constexpr int PADL = W;     // vector -1 of a row (the grid's sentinel vector below slot 0)
     const int m = job.m, n = job.n, lo = job.lo, hi = job.hi;
     const int Wd = (hi - lo) / 2 + 1;
-    const std::size_t rowsz = static_cast<std::size_t>(PADL + Wd + W + 2);
+    const std::size_t rowsz = static_cast<std::size_t>(PADL + Wd + 2 * W + 2);   // .. and one past the last
     // Rows: three generations of each kept table (the oldest is the one being written),
     // then the looked-up scores.
     constexpr int kTables = Linear ? 1 : 3;
@@ -153,6 +216,8 @@ static void band_antidiag(BandJob<T>& job) {
     const auto ld = [](const T* p) { V v; v.copy_from(p, stdx::element_aligned); return v; };
     const auto st = [](T* p, const V& v) { v.copy_to(p, stdx::element_aligned); };
     const auto ldc = [](const unsigned char* p) { V v; v.copy_from(p, stdx::element_aligned); return v; };
+    const V viota([](int i) { return static_cast<T>(i); });
+    const V vninf(NINF);
 
     // A border cell's value, as the scalar fills form it; the saturating regime clamps it
     // at the bottom, as every other value.
@@ -185,7 +250,6 @@ static void band_antidiag(BandJob<T>& job) {
         const bool left = e_hi >= e_lo && j0 + e_lo == 0;   // the cell (t, 0)
         if (top) --eh;
         if (left) ++el;
-        const int hoff = p - 1, voff = p;
         const unsigned char* arow = ar + (m - i0);           // code of a_i at arow[e]
         const unsigned char* brow = bb + (j0 - 1);           // code of b_j at brow[e]
         unsigned char* crow = Codes ? job.codes + static_cast<std::size_t>(t) * job.cstride : nullptr;
@@ -193,7 +257,34 @@ static void band_antidiag(BandJob<T>& job) {
             for (int e = el; e <= eh; ++e)
                 sbuf[e] = blk[static_cast<std::size_t>(arow[e]) * nalpha + brow[e]];
         }
-        for (int e = el; e <= eh; e += W) {
+        // Vectors kb .. ke of the grid hold the row's cells el .. eh.
+        const int kb = el / W, ke = eh / W;
+        const V cut_lo(static_cast<T>(el - kb * W)), cut_hi(static_cast<T>(eh - ke * W));
+        const auto row = [&]<bool P1>() __attribute__((always_inline)) {
+        V cur[3], nbr[3];   // of t - 1: vector k, and its neighbour (k - 1 when p = 0, k + 1 when p = 1)
+        for (int tb = 0; tb < kTables; ++tb) {
+            if constexpr (P1) cur[tb] = ld(g[1][tb] + kb * W);
+            else              nbr[tb] = ld(g[1][tb] + (kb - 1) * W);
+        }
+        for (int k = kb; k <= ke; ++k) {
+            const int e = k * W;
+            V atv[3], ath[3];   // the rows of t - 1 at e + voff and at e + hoff
+            for (int tb = 0; tb < kTables; ++tb) {
+                if constexpr (P1) {   // voff 1, hoff 0
+                    nbr[tb] = ld(g[1][tb] + e + W);
+                    atv[tb] = band_up1(cur[tb], nbr[tb], g[1][tb] + e);
+                    ath[tb] = cur[tb];
+                } else {              // voff 0, hoff -1
+                    cur[tb] = ld(g[1][tb] + e);
+                    atv[tb] = cur[tb];
+                    ath[tb] = band_down1(nbr[tb], cur[tb], g[1][tb] + e);
+                }
+            }
+            // Lanes outside el .. eh take the sentinel (band_set_lt: where a < b).
+            const auto trim = [&](V& v) __attribute__((always_inline)) {
+                if (k == kb) band_set_lt(v, viota, cut_lo, vninf);
+                if (k == ke) band_set_lt(v, cut_hi, viota, vninf);
+            };
             V s;
             if constexpr (Sub == 1) {
                 s = vmis;
@@ -208,10 +299,12 @@ static void band_antidiag(BandJob<T>& job) {
             }
             if constexpr (Linear) {
                 const V d0 = vadd<Sat>(ld(g[2][0] + e), s);
-                const V u = vsub<Sat>(ld(g[1][0] + e + voff), vgeB);
-                const V l = vsub<Sat>(ld(g[1][0] + e + hoff), vgeA);
+                const V u = vsub<Sat>(atv[0], vgeB);
+                const V l = vsub<Sat>(ath[0], vgeA);
                 const V tu = stdx::max(d0, u);
-                st(g[0][0] + e, stdx::max(tu, l));
+                V h = stdx::max(tu, l);
+                trim(h);
+                st(g[0][0] + e, h);
                 if constexpr (Codes) {
                     V c = vzero;
                     band_set_lt(c, d0, u, vone);
@@ -220,30 +313,53 @@ static void band_antidiag(BandJob<T>& job) {
                 }
             } else if constexpr (!Codes) {
                 const V mv = vadd<Sat>(ld(g[2][0] + e), s);
-                const V x = stdx::max(vsub<Sat>(vsub<Sat>(ld(g[1][0] + e + voff), vgoB), vgeB), vsub<Sat>(ld(g[1][1] + e + voff), vgeB));
-                const V y = stdx::max(vsub<Sat>(vsub<Sat>(ld(g[1][0] + e + hoff), vgoA), vgeA), vsub<Sat>(ld(g[1][2] + e + hoff), vgeA));
+                V x = stdx::max(vsub<Sat>(vsub<Sat>(atv[0], vgoB), vgeB), vsub<Sat>(atv[1], vgeB));
+                V y = stdx::max(vsub<Sat>(vsub<Sat>(ath[0], vgoA), vgeA), vsub<Sat>(ath[2], vgeA));
+                V d = stdx::max(stdx::max(mv, x), y);
+                trim(x); trim(y); trim(d);
                 st(g[0][1] + e, x);
                 st(g[0][2] + e, y);
-                st(g[0][0] + e, stdx::max(stdx::max(mv, x), y));
+                st(g[0][0] + e, d);
             } else {
                 const V dM = ld(g[2][0] + e), dX = ld(g[2][1] + e), dY = ld(g[2][2] + e);
                 const V dmx = stdx::max(stdx::max(dM, dX), dY);
-                const V mv = vadd<Sat>(dmx, s);
+                V mv = vadd<Sat>(dmx, s);
                 const V km = band_pick(dmx, dM, dX, dY, vzero, vone, vtwo);
-                const V ux = vsub<Sat>(vsub<Sat>(ld(g[1][0] + e + voff), vgoB), vgeB);
-                const V vx = vsub<Sat>(ld(g[1][1] + e + voff), vgeB);
-                const V wx = vsub<Sat>(vsub<Sat>(ld(g[1][2] + e + voff), vgoB), vgeB);
-                const V x = stdx::max(stdx::max(ux, vx), wx);
+                const V ux = vsub<Sat>(vsub<Sat>(atv[0], vgoB), vgeB);
+                const V vx = vsub<Sat>(atv[1], vgeB);
+                const V wx = vsub<Sat>(vsub<Sat>(atv[2], vgoB), vgeB);
+                V x = stdx::max(stdx::max(ux, vx), wx);
                 const V kx = band_pick(x, ux, vx, wx, vzero, v4, v8);
-                const V uy = vsub<Sat>(vsub<Sat>(ld(g[1][0] + e + hoff), vgoA), vgeA);
-                const V vy = vsub<Sat>(vsub<Sat>(ld(g[1][1] + e + hoff), vgoA), vgeA);
-                const V wy = vsub<Sat>(ld(g[1][2] + e + hoff), vgeA);
-                const V y = stdx::max(stdx::max(uy, vy), wy);
+                const V uy = vsub<Sat>(vsub<Sat>(ath[0], vgoA), vgeA);
+                const V vy = vsub<Sat>(vsub<Sat>(ath[1], vgoA), vgeA);
+                const V wy = vsub<Sat>(ath[2], vgeA);
+                V y = stdx::max(stdx::max(uy, vy), wy);
                 const V ky = band_pick(y, uy, vy, wy, vzero, v16, v32);
+                trim(mv); trim(x); trim(y);
                 st(g[0][0] + e, mv);
                 st(g[0][1] + e, x);
                 st(g[0][2] + e, y);
                 band_store_codes<T, W, NT>(km + kx + ky, crow + e);
+            }
+            for (int tb = 0; tb < kTables; ++tb) {
+                if constexpr (P1) cur[tb] = nbr[tb];
+                else              nbr[tb] = cur[tb];
+            }
+        }
+        };
+        if (eh >= el) {
+            if (p) row.template operator()<true>();
+            else   row.template operator()<false>();
+            // The two sentinels below e_lo and above e_hi that no stored vector covered.
+            for (int tb = 0; tb < kTables; ++tb) {
+                if (e_lo - 2 < kb * W) st(g[0][tb] + (kb - 1) * W, vninf);
+                if (e_hi + 2 >= (ke + 1) * W) st(g[0][tb] + (ke + 1) * W, vninf);
+            }
+        } else {
+            for (int tb = 0; tb < kTables; ++tb) {
+                T* r = g[0][tb];
+                r[e_lo - 2] = NINF; r[e_lo - 1] = NINF;
+                r[e_hi + 1] = NINF; r[e_hi + 2] = NINF;
             }
         }
         // The border cells, as the scalar fills write them.
@@ -258,11 +374,6 @@ static void band_antidiag(BandJob<T>& job) {
             if constexpr (Linear) g[0][0][e_lo] = xb;
             else if constexpr (!Codes) { g[0][0][e_lo] = xb; g[0][1][e_lo] = xb; g[0][2][e_lo] = NINF; }
             else { g[0][0][e_lo] = NINF; g[0][1][e_lo] = xb; g[0][2][e_lo] = NINF; }
-        }
-        for (int tb = 0; tb < kTables; ++tb) {
-            T* r = g[0][tb];
-            r[e_lo - 2] = NINF; r[e_lo - 1] = NINF;
-            r[e_hi + 1] = NINF; r[e_hi + 2] = NINF;
         }
         for (int tb = 0; tb < kTables; ++tb) {
             T* r = g[2][tb]; g[2][tb] = g[1][tb]; g[1][tb] = g[0][tb]; g[0][tb] = r;

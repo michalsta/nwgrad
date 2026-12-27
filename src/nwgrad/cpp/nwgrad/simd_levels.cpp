@@ -1136,10 +1136,12 @@ int band_run(BandReq& q, double& score) {
     // Letter counts; the codes, A reversed, both padded by a vector (64 lanes at most).
     constexpr std::size_t kPad = 64;
     long long ca[256] = {}, cb[256] = {};
-    sc.ar.assign(static_cast<std::size_t>(m) + kPad, 0);
-    sc.b.assign(static_cast<std::size_t>(n) + kPad, 0);
-    for (int i = 0; i < m; ++i) { const unsigned char c = q.a[i]; ++ca[c]; sc.ar[static_cast<std::size_t>(m - 1 - i)] = c; }
-    for (int j = 0; j < n; ++j) { const unsigned char c = q.b[j]; ++cb[c]; sc.b[static_cast<std::size_t>(j)] = c; }
+    // (padded in FRONT too: the kernel's vectors sit on a fixed grid and may start up to a
+    //  vector before a row's first cell)
+    sc.ar.assign(static_cast<std::size_t>(m) + 2 * kPad, 0);
+    sc.b.assign(static_cast<std::size_t>(n) + 2 * kPad, 0);
+    for (int i = 0; i < m; ++i) { const unsigned char c = q.a[i]; ++ca[c]; sc.ar[kPad + static_cast<std::size_t>(m - 1 - i)] = c; }
+    for (int j = 0; j < n; ++j) { const unsigned char c = q.b[j]; ++cb[c]; sc.b[kPad + static_cast<std::size_t>(j)] = c; }
     // The parameters' facts: per-letter best partners, the largest magnitude, whether
     // everything is an integer, whether the matrix is match / mismatch on these letters.
     double ra[256], rb[256];
@@ -1270,8 +1272,8 @@ int band_run(BandReq& q, double& score) {
             bk = kblk.data();
         }
         BandJob<K> job{};
-        job.ar = sc.ar.data(); job.m = m;
-        job.b = sc.b.data(); job.n = n;
+        job.ar = sc.ar.data() + kPad; job.m = m;
+        job.b = sc.b.data() + kPad; job.n = n;
         job.blk = bk; job.nalpha = q.nalpha;
         job.go_a = static_cast<K>(goa); job.ge_a = static_cast<K>(gea);
         job.go_b = static_cast<K>(gob); job.ge_b = static_cast<K>(geb);
@@ -1281,14 +1283,14 @@ int band_run(BandReq& q, double& score) {
         job.s_match = static_cast<K>(s_match); job.s_mis = static_cast<K>(s_mis);
         if (subk == 2) {   // a profile row per letter of A
             const std::size_t ps = static_cast<std::size_t>(n) + kPad;
-            kprof.assign(ps * static_cast<std::size_t>(nla), K(0));
+            kprof.assign(ps * static_cast<std::size_t>(nla) + kPad, K(0));   // (kPad in front, as the codes)
             for (int k = 0; k < nla; ++k) {
                 const K* row = bk + static_cast<std::size_t>(la[k]) * N;
-                K* pr = kprof.data() + ps * static_cast<std::size_t>(k);
+                K* pr = kprof.data() + kPad + ps * static_cast<std::size_t>(k);
                 for (int j = 0; j < n; ++j) pr[j] = row[q.b[j]];
                 job.prof_code[k] = la[k];
             }
-            job.prof = kprof.data(); job.prof_stride = ps; job.nprof = nla;
+            job.prof = kprof.data() + kPad; job.prof_stride = ps; job.nprof = nla;
         }
         job.scratch = &rows;
         const int wr = std::max(1, std::min(ww, wcap));
