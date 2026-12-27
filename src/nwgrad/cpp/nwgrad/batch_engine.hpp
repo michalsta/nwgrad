@@ -1544,6 +1544,20 @@ private:
             return rows && alpha_->size() > 8 && (len_a(i) + 1) * (len_b(i) + 1) > float_shared_score_cells_(level);
         else { (void)i; (void)level; (void)rows; return false; }
     }
+    // Floating T with integral parameters, Global, score only, alphabets of up to 8 letters:
+    // a pair past int16's quarter rule cannot join an int16 group, and used to fall through
+    // to T's floating groups, while its own score still narrows (int16's saturating regime,
+    // the proving tier).  DNA +2 / -3 with 5 + 2k leaves the quarter rule at ~L550: float
+    // groups / own fill at L620, L1000, L1500, unrelated pairs, 1 thread: nighthaven AVX2
+    // 0.46, 0.44, 0.43 (6 threads 0.43, 0.42, 0.34), solace AVX-512 0.57, 0.51, 0.49; related
+    // 0.50-0.28.  x86 (AArch64 has the float route off).
+    bool float_past_bound_own_(size_t i, bool rows) const noexcept {
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+        if constexpr (kFloatNarrow && AM == AlignMode::Global)
+            return rows && alpha_->size() <= 8 && !narrow_holds_(i) && own_narrow_holds_(i);
+#endif
+        (void)i; (void)rows; return false;
+    }
     // Floating T, linear gaps: a pair the narrow groups left keeps T's shared fill where that
     // beats its own narrowed fill -- float32's 16 lanes on AVX-512, alphabets over 8, up to
     // ~L110 (solace, protein linear path, narrowed own / shared: L80 0.83, L100 0.90, L120
@@ -3294,6 +3308,7 @@ private:
                     nkeys.push_back({len_b(i), len_a(i), i});
                 else if (own_narrows && own_narrow_holds_(i) && !float_linear_keeps_shared_(i, KN.level)) P.other.push_back(i);
                 else if (float_rows_own_(i, KN.level, rows)) P.other.push_back(i);
+                else if (float_past_bound_own_(i, rows)) P.other.push_back(i);
                 else if (wide_rows_own && narrow_holds_(i)) P.other.push_back(i);
                 else rest.push_back(i);
             }

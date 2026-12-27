@@ -1514,13 +1514,13 @@ inline constexpr GateLevelCaps kGateCapsSse    { {       6600,     1700,      20
                                                  {          0,     1700,          0,     3072,      12288,          0,          0,          0,          0,       1700,       3800,       3800 },   // int64
                                                  3072, 8192, 33000,
                                                  { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0, 200000 };
-inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20000,     3072,      12288,       4700, kGateNoCap, kGateNoCap,      31000,      10300,      31000,      31000,          0, 600, 300 },   // float32 (band: 2026-12-24, below)
+inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20000,     3072,      12288,       4700,     220000, kGateNoCap,      31000,      10300,      31000,      31000,          0, 600, 300 },   // float32 (band: 2026-12-24, below)
                                                  {       6600,     1700,      20000,     3072,      12288,       1900, kGateNoCap, kGateNoCap,       6600,       6600,       6600,       6600,      30000, 350,   0 },   // double (small_glob_lin, band: 2026-12-24)
                                                  {       1700,     1700,       4000,     1280,       1536,      41000,    1000000, kGateNoCap,       1700,       1700,       1700,       1700,     600000 },   // int16 (2026-12-16, below)
                                                  {       1700,     3800,       4000,     2560,       2048,       1900,       1900, kGateNoCap,       1700,       3800,       1700,       1700 },
                                                  {       3800,     1700,       2500,     3072,      12288,       2800,       1900, kGateNoCap,       3800,       1700,       3800,       3800 },
                                                  3072, 8192, 20000,
-                                                 { 1000, 2000, 0, 5000 }, { 0, 0, 0, 0 }, 16384, 200000 };
+                                                 { 1000, 2000, 0, 5000 }, { 0, 0, 0, 0 }, 16384, 125000 };
 // int64 small_glob at AVX-512 (solace, 2026-12-17, DNA +2/-4 4/2, 90 % identity, score only,
 // 1 / 8 threads, the band off; own fill / shared 8-lane int64 fill): L1000 1.02-1.04 affine,
 // 0.67-0.68 linear; L1400 1.09-1.14 / 0.77-1.04; L1800 1.6-1.95 / 1.6-1.9; L2200-5000
@@ -1549,13 +1549,28 @@ inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20
 // L620, 1.03 at L1000, 0.96 at L1500.  Cap / better arm, geomean (worst): 150000 0.989
 // (0.85), 250000 0.992 (0.89), 400000 0.968 (0.84), 600000 0.936, 1 M 0.881, the 4 M before
 // 0.777 (0.46).  Affine has no such gap (0.93-1.06 either way) and keeps its cap.
-inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33000,     3072,      18432,   30000000,   40000000, kGateNoCap,     520000,      31000,     520000,     520000 },
+// float32 Global score caps over small alphabets, re-measured 2026-12-27 with parameters
+// that are NOT integral (DNA 0.74 / -1.11, 1.85 + 0.74k; linear 0.74): the batch then runs its
+// floating kernels, where every earlier sweep of these rows used integral parameters and so
+// timed the int16 groups.  Shared 16- / 8-lane float groups over the own fill, +-10 % L x L
+// batches, 1 thread | all cores:
+//   AVX-512 (solace), linear, 10 % + 3 % divergent: L300 1.14 | 1.19, L400 0.80 | 0.80, L620
+//     0.58 | 0.59, L1000 0.46 | 0.44 (the own fill is the band); unrelated L800 1.03 | 1.05,
+//     L1000 0.95 | 0.88, L1500 0.88 | 0.50.  So the band from 400 residues and a cap of
+//     800000 cells (was 40 M: the default ran at 0.40-0.80 of the own fill from L400).
+//   AVX-512 affine: divergent L800 1.08 | 1.15, L1000 0.97 | 0.97, L1500 0.63 | 0.37;
+//     unrelated L1000 1.36 | 1.24, L1500 1.21 | 0.69.  The band from 1000, cap 1.6 M.
+//   AVX2 (nighthaven) affine, unrelated: L400 1.04 | 1.02, L500 0.98 | 0.92, L620 0.94 | 0.84,
+//     L1000 0.82 | 0.75, L1500 0.77 | 0.60: 220000 cells (uncapped before; related pairs
+//     already left through the band from 600).  Linear unrelated L300 1.01 | 0.99, L400
+//     0.92 | 0.90: 125000 (was 200000).
+inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33000,     3072,      18432,   30000000,    1600000, kGateNoCap,     520000,      31000,     520000,     520000,          0, 1000, 400 },   // float32 (small_glob, band: 2026-12-27, below)
                                                  {     160000,    14700,      33000,     3072,      18432,   16000000,   31000000, kGateNoCap,     160000,      23000,     160000,     160000 },
                                                  {       1700,     1700,       4000,     1536,       1536,    4000000,    4000000, kGateNoCap,       1700,       1700,       1700,       1700 },   // int16 (small_*: 2026-12-17, above; group_kb: 2026-12-25, "AVX-512 routing" below)
                                                  {       2600,     3800,       4000,     2048,       2048,    4000000,    4000000, kGateNoCap,       2600,       3800,       2600,       2600,     250000 },   // int32 (small_*: as int16's; small_glob_lin: 2026-12-27, below; group_kb: 2026-12-25, an int64 batch's groups, kInt64NarrowGroupKb512)
                                                  {       1700,     3800,       6600,     1500,       2048,       4700,    2500000, kGateNoCap,       1700,       3800,       1700,       1700 },   // int64 (small_glob: 2026-12-17, below)
                                                  3072, 8192, 20000,
-                                                 { 7000, 10000, 1000, 7000 }, { 5000, 5000, 0, 0 }, 16384, 40000000 };
+                                                 { 7000, 10000, 1000, 7000 }, { 5000, 5000, 0, 0 }, 16384, 800000 };
 // int64 small_glob at NEON (spot M1 under macOS, 2026-12-17, the same DNA batches as AVX-512's
 // note above, 1 thread; own fill / shared 2-lane int64 fill): the band off 1.00 at L700-5000
 // (1.12 at L1000 affine); the band on 2.26 at L1000 affine, and at 2 threads 2 of 6 x L5000
