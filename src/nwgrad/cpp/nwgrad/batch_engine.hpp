@@ -3258,6 +3258,19 @@ private:
             // SSE: int16's score caps end under band_min_len, so the question never comes up.
             // The integer classes take the same rule (int32 / int64 here, every integer type
             // in T's own plan below): band_share_.
+            // An int64 batch's score-only pair that int32 holds never takes the batch's own
+            // int64-lane groups: left without an int32-lane group (too few pairs of its length,
+            // or past that plan's cap) it runs its own fill, which narrows.  AVX-512, where the
+            // int64 row lets Global pairs of up to 2.5 M cells share: a mixed batch's 32 pairs
+            // of ~L1000 sat in 8-lane int64 groups at 4600-4900 Mcell/s where their own fills
+            // run 23000-37000 (solace, 2026-12-27; linear and affine alike: 3700-4600 against
+            // 11400-17300).  Elsewhere the int64 row ends its groups at a few thousand cells
+            // (AVX2 2500) or is unmeasured against today's own fills (NEON 450000).
+            bool wide_rows_own = false;
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+            if constexpr (std::is_same_v<T, std::int64_t>)
+                wide_rows_own = rows && KN.level == static_cast<int>(SimdLevel::Avx512);
+#endif
             const double fshare = band_share_(KN.level, sizeof(NI) > 2);
             bool fband = false;
             auto fband_pair = [&](size_t i) { return band_share_pair_(i); };
@@ -3281,6 +3294,7 @@ private:
                     nkeys.push_back({len_b(i), len_a(i), i});
                 else if (own_narrows && own_narrow_holds_(i) && !float_linear_keeps_shared_(i, KN.level)) P.other.push_back(i);
                 else if (float_rows_own_(i, KN.level, rows)) P.other.push_back(i);
+                else if (wide_rows_own && narrow_holds_(i)) P.other.push_back(i);
                 else rest.push_back(i);
             }
             std::sort(nkeys.begin(), nkeys.end(), by_len);
@@ -3288,7 +3302,7 @@ private:
                            InterScoreGate{(rows && KN.template of<NI>().inter_score) ? &inter_score_ok<NI> : nullptr,
                                           static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
                                           s_.n_threads == 1, P.nbackend, true, cut, big},
-                           P.nelig, P.ngroups, own_narrows ? P.other : rest, P.other);
+                           P.nelig, P.ngroups, (own_narrows || wide_rows_own) ? P.other : rest, P.other);
             back = std::move(rest);
         } else {
             back.resize(N);

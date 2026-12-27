@@ -5139,6 +5139,15 @@ slower than no band at all (the problem with `NWGRAD_BAND=0`, narrowed to int32 
 band as an int32 problem (the block copied to int32, `tkind` 3): the same integers at
 either width, so the same fills, proof and walk. Scores, paths and gradients; every
 level. (The planner's probe, `band_probe_`, still asks in the batch's own type.)
+solace, related L620 / L1500, linear score, own fill: 3523 -> 18120 and 4023 -> 25845.
+
+**And an int64 batch's pair that int32 holds no longer falls through to int64-lane
+groups** (AVX-512, score-only; `wide_rows_own` in `ensure_plan_`). The narrow pass hands
+what it leaves -- a length with too few pairs for an int32-lane group, a pair past that
+plan's cap -- to the batch's own plan, and AVX-512's int64 row lets Global pairs of up to
+2.5 M cells share 8-lane int64 groups: the mixed batch's 32 pairs of ~L1000 ran there at
+4600-4900 Mcell/s (affine 3700-4600) where their own fills, which narrow, run 23000-37000
+(11400-17300). Those pairs now run their own fills.
 
 Not done: the streaming `align()`
 (its plan has no band probe for integers, so it keeps the traceback rule, which is what
