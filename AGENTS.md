@@ -5152,6 +5152,33 @@ plan's cap -- to the batch's own plan, and AVX-512's int64 row lets Global pairs
 4600-4900 Mcell/s (affine 3700-4600) where their own fills, which narrow, run 23000-37000
 (11400-17300). Those pairs now run their own fills.
 
+**float32 Global score plans, measured with parameters that are not integral (branch
+`perf/float-score-caps`, 2026-12-27).** Every earlier sweep of the float32 small-alphabet
+score caps used integral parameters, and since the float route those time the int16 groups,
+not the floating kernels. `tools/gate_sweep_dna.py --probs frac` (DNA 0.74 / -1.11, 1.85 +
+0.74k) times the floating ones. Found and changed (simd_levels.hpp has the crossovers):
+- AVX-512 linear: the 16-lane float groups lost to the own fill from L400 on related pairs
+  (0.80, 0.46 at L1000: the band) and from L1000 on unrelated ones, under a cap of 40 M
+  cells. Now the band from 400 residues (`score_small_band_lin`) and a cap of 800000.
+- AVX-512 affine: cap 40 M -> 1.6 M (L1500: 0.63 related, 0.69 unrelated at 8 threads). No
+  band length there: the plan's probe runs a few band fills on the calling thread, and for a
+  64-pair L1500 batch at 8 threads that cost a quarter of the call (39900 against 52800).
+- AVX2 affine: uncapped -> 220000 cells (unrelated pairs from L500: 0.98 falling to 0.77, 0.60
+  at 6 threads); linear 200000 -> 125000.
+- **Integral parameters, a pair past int16's quarter rule** (`float_past_bound_own_`): it
+  cannot join an int16 group and fell through to the floating groups, while its own score
+  still narrows. DNA +2 / -3 with 5 + 2k from ~L550: groups / own 0.43-0.57 on both levels.
+  Now its own fill (Global, score only, alphabets up to 8, x86).
+Ragged sweep (352 cells, float32, three parameter sets, related and unrelated, scores equal
+across arms), new / before, geomean (range). solace AVX-512, 1 thread: linear 1.26-1.46 (0.96
+- 8.2), affine integral 1.27-1.64 (to 5.3), affine non-integral 1.07 (0.84-2.0); 8 threads
+linear 1.15-1.31, affine integral 1.09-1.49 (before the affine band length was dropped:
+non-integral 1.00, 0.73-1.32). nighthaven AVX2, 1 | 6 threads: affine integral 1.17 | 1.17 (to
+2.9), affine non-integral 1.02 | 1.05 (0.94-1.71), linear 1.00-1.02 | 0.99-1.05. Default /
+better arm on AVX-512: 0.61-0.81 -> 0.95-1.01. One loss by design: AVX-512 affine unrelated
+L1500 at one thread, 0.84 (the groups still win there alone and lose at 8 threads). double is
+unmeasured and unchanged.
+
 Not done: the streaming `align()`
 (its plan has no band probe for integers, so it keeps the traceback rule, which is what
 sends its close pairs to the band); a real int32 score cap for AVX-512.

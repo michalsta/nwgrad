@@ -1559,12 +1559,15 @@ inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20
 //     L1000 0.95 | 0.88, L1500 0.88 | 0.50.  So the band from 400 residues and a cap of
 //     800000 cells (was 40 M: the default ran at 0.40-0.80 of the own fill from L400).
 //   AVX-512 affine: divergent L800 1.08 | 1.15, L1000 0.97 | 0.97, L1500 0.63 | 0.37;
-//     unrelated L1000 1.36 | 1.24, L1500 1.21 | 0.69.  The band from 1000, cap 1.6 M.
+//     unrelated L1000 1.36 | 1.24, L1500 1.21 | 0.69.  Cap 1.6 M, and no band length: with
+//     one (1000) the plan's probe, which runs a few band fills on the calling thread, cost
+//     64-pair L1500 batches a quarter of their speed at 8 threads (39900 against 52800
+//     Mcell/s), for pairs the cap sends to their own fills anyway.
 //   AVX2 (nighthaven) affine, unrelated: L400 1.04 | 1.02, L500 0.98 | 0.92, L620 0.94 | 0.84,
 //     L1000 0.82 | 0.75, L1500 0.77 | 0.60: 220000 cells (uncapped before; related pairs
 //     already left through the band from 600).  Linear unrelated L300 1.01 | 0.99, L400
 //     0.92 | 0.90: 125000 (was 200000).
-inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33000,     3072,      18432,   30000000,    1600000, kGateNoCap,     520000,      31000,     520000,     520000,          0, 1000, 400 },   // float32 (small_glob, band: 2026-12-27, below)
+inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33000,     3072,      18432,   30000000,    1600000, kGateNoCap,     520000,      31000,     520000,     520000,          0,    0, 400 },   // float32 (small_glob, band: 2026-12-27, above)
                                                  {     160000,    14700,      33000,     3072,      18432,   16000000,   31000000, kGateNoCap,     160000,      23000,     160000,     160000 },
                                                  {       1700,     1700,       4000,     1536,       1536,    4000000,    4000000, kGateNoCap,       1700,       1700,       1700,       1700 },   // int16 (small_*: 2026-12-17, above; group_kb: 2026-12-25, "AVX-512 routing" below)
                                                  {       2600,     3800,       4000,     2048,       2048,    4000000,    4000000, kGateNoCap,       2600,       3800,       2600,       2600,     250000 },   // int32 (small_*: as int16's; small_glob_lin: 2026-12-27, below; group_kb: 2026-12-25, an int64 batch's groups, kInt64NarrowGroupKb512)

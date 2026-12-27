@@ -650,3 +650,13 @@ several threads.
   0.095) come from a model fitted to one sweep made with AVX2's bounds, not from a sweep
   of the band's share itself as AVX2's do.
 
+- **float score plans, what the 2026-12-27 sweep left** (`perf/float-score-caps`): double's
+  small-alphabet caps are still the ones measured with integral parameters (run
+  `gate_sweep_dna.py --probs frac --types double`); Local and Glocal likewise; SSE and NEON
+  likewise. The plan's band probe runs on the calling thread: at 8+ threads and few long
+  pairs it is a visible share of the call (AVX-512 affine L1500, 64 pairs: a quarter) --
+  cache its fills' results, or probe inside the workers.
+- **The score-only schedule model** (branch `perf/score-plan-sched`, prototype, not merged):
+  +2-3 % over the share rule on AVX2 (remainder batches +7-18 %), but 0.90 on AVX-512 ragged
+  float32 batches (worst 0.31): it assumes a group beats its pairs' own fills, and where a
+  cap is wrong the share rule's cut was hiding that. Re-measure after the float caps.

@@ -150,6 +150,12 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - int64 Global problems whose parameters do not fit 16 bits but fit 32 run the adaptive
   band in 32-bit lanes instead of 64-bit ones (related DNA pairs, linear score: 5.1-6.4x
   on AVX-512, 1.9-2.2x on AVX2). Results unchanged.
+- float32 Global score-only batches of DNA-sized alphabets: the shared kernels' size caps
+  re-measured with non-integral parameters (the learned-matrix case), on AVX2 and AVX-512;
+  on AVX-512 related pairs with linear gaps take the adaptive band from 400 residues; with
+  integral parameters, a pair too long for 16-bit groups runs its own (narrowed) score
+  instead of a floating group. Ragged batches: 1.07-1.64x on AVX-512, 1.0-1.17x on AVX2,
+  single cells to 8x. Results unchanged.
 - AVX-512, int64 score-only batches: a pair that 32 bits hold no longer runs in 64-bit
   shared groups when it finds no 32-bit one (mixed batches with a few long pairs: 5-7x).
 - Score-only batches on several threads: a shared group that holds more than one thread's

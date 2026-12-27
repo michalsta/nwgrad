@@ -132,22 +132,38 @@ def _score_plan(cls, A, B, p, gap):
     return list(b._inter_plan(score_only=True))
 
 
+_PAST_INT16 = r"""
+import numpy as np, nwgrad
+m = np.where(np.eye(4, dtype=bool), 2.0, -3.0)
+p = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet="ACGT"), 5.0, 2.0, 5.0, 2.0)
+for L, seed in ((700, 21), (400, 22)):
+    rng = np.random.default_rng(seed)
+    A = ["".join("ACGT"[i] for i in rng.integers(0, 4, L)) for _ in range(32)]
+    B = ["".join("ACGT"[i] for i in rng.integers(0, 4, L)) for _ in range(32)]
+    b = nwgrad.SeqPairBatch(A, B, p, n_threads=1, gap_model="affine", mode="global", grad_mode="none")
+    ref = nwgrad.SeqPairBatchDouble(A, B, p, n_threads=1, gap_model="affine", mode="global", grad_mode="none")
+    ref.fill = "striped"
+    b.score_and_grad(); ref.score_and_grad()
+    assert (np.asarray(b.scores(), dtype=np.float64) == np.asarray(ref.scores())).all()
+    print(*b._inter_plan(score_only=True))
+"""
+
+
 def test_float_pairs_past_int16_run_their_own_score():
     # A float32 batch with integral parameters shares int16 groups while int16's quarter rule
     # holds the pair (+2 / -3 with 5 + 2k: to ~L550).  Past it the pair's own score still
     # narrows, so it runs alone and does not fall through to the floating groups (which ran
-    # at 0.43-0.57 of it).  Unrelated pairs: the band has no say.
+    # at 0.43-0.57 of it).  Unrelated pairs: the band has no say.  The float route is read
+    # once a process and the suite runs with it off (conftest), hence the subprocess.
     if LEVEL not in ("sse4", "avx2", "avx512"):
         pytest.skip("the rule sits in the int16-group pass, which a float batch has from SSE4 on x86")
-    m = np.where(np.eye(4, dtype=bool), 2.0, -3.0)
-    p = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet="ACGT"), 5.0, 2.0, 5.0, 2.0)
-    A, B = _unrelated(700, 32, 21)
-    plan = _score_plan(nwgrad.SeqPairBatch, A, B, p, "affine")
-    assert plan[1] == 32, plan
+    import os, subprocess, sys
+    env = dict(os.environ, NWGRAD_FLOAT_INT="1", NWGRAD_FLOAT_NARROW="1")
+    out = subprocess.run([sys.executable, "-c", _PAST_INT16], env=env, capture_output=True, text=True, check=True).stdout
+    past, within = ([int(x) for x in l.split()] for l in out.strip().splitlines())
+    assert past[1] == 32, past
     if WIDE:
-        A, B = _unrelated(400, 32, 22)
-        plan = _score_plan(nwgrad.SeqPairBatch, A, B, p, "affine")
-        assert plan[0] == 32, plan
+        assert within[0] == 32, within
 
 
 def test_float_kernel_score_caps():
