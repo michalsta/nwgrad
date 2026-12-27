@@ -410,6 +410,76 @@ inline bool nw_int_bound_narrow(const NwIntBound<T>& ib, NwIntBound<N>& nb) noex
     return true;
 }
 
+// ── Float narrowing: a floating-point problem with integral parameters ─────────
+// A float32 / double problem whose substitution scores and gap parameters are all
+// integers runs its Viterbi fill as an integer aligner (Aligner::narrow_viterbi_: int32,
+// which narrows again to int16 by its own rules; BatchEngine: int16 inter-pair groups).
+// Exact: with integral parameters every value the floating fill forms is an integer of
+// magnitude at most (m + n + 2 + 64) * step_max, exactly representable while that is
+// within the type's integer range (2^24 float32, 2^53 double) -- so the floating fill's
+// arithmetic is exact, every comparison is the integer fill's, and so are the direction
+// codes, the walk, its ties and the score.  The sign of a zero is the one thing integers
+// cannot carry: the floating fills write -(go + j * ge) on a border, which is -0 where both
+// are 0.  So both extends must be > 0, the opens >= 0 and no parameter a -0.0: then no
+// value the fill forms past the origin is -0 (a border is nonzero there, x + (-x) is +0, and
+// -0 + s is +0 or nonzero for every s but -0), and a zero score is +0 in both.
+// NWGRAD_FLOAT_INT=0 (the float route's switch: the test suites set it, so that float tests
+// keep testing the floating kernels) or NWGRAD_FLOAT_NARROW=0 turns it off.
+struct FloatNarrowStats { std::atomic<bool> on{false}; std::atomic<long long> runs{0}, lanes{0}; };
+inline FloatNarrowStats& float_narrow_stats() noexcept { static FloatNarrowStats s; return s; }
+// AArch64: off unless NWGRAD_FLOAT_NARROW=1 -- untimed there (correct: the suite and the probes
+// run it), and the float route's int32 lanes lost on the M1 for float32 affine scores.
+#if defined(__aarch64__) || defined(_M_ARM64)
+inline constexpr bool kFloatNarrowDefault = false;
+#else
+inline constexpr bool kFloatNarrowDefault = true;
+#endif
+inline bool nw_float_narrow_on() noexcept {
+    static const bool on = [] {
+        const int64_t v = env_nonneg_int("NWGRAD_FLOAT_NARROW");
+        return env_nonneg_int("NWGRAD_FLOAT_INT") != 0 && (v < 0 ? kFloatNarrowDefault : v != 0);
+    }();
+    return on;
+}
+// The int32 block and bound facts of set 0 of `p`, or false (a non-integral or out-of-range
+// parameter, a negative open, an extend <= 0, a -0.0).  The gaps first: a learned parameter
+// set leaves at the first test.
+inline bool nw_float_int_prepare(const AlignParams& p, std::vector<std::int32_t>& blk,
+                                 std::vector<std::int32_t>& gaps, NwIntBound<std::int32_t>& nb) {
+    constexpr double kMax = 16777216.0;   // 2^24: every parameter exact at float32 too
+    auto integral = [](double v) noexcept {
+        return v >= -kMax && v <= kMax && static_cast<double>(static_cast<std::int32_t>(v)) == v && !(v == 0 && std::signbit(v));
+    };
+    const double ga[4] = {p.gap_open_a, p.gap_extend_a, p.gap_open_b, p.gap_extend_b};
+    if (!(ga[0] >= 0 && ga[2] >= 0 && ga[1] > 0 && ga[3] > 0)) return false;
+    for (double v : ga) if (!integral(v)) return false;
+    const std::size_t nn = static_cast<std::size_t>(p.matrix.size()) * p.matrix.size();
+    const double* src = p.matrix.data();
+    for (std::size_t k = 0; k < nn; ++k) if (!integral(src[k])) return false;
+    nw_int_prepare<std::int32_t>(p, 1, blk, gaps, nb);   // (cannot throw now: every value is an int32)
+    return true;
+}
+// Prepared once per params by whoever owns them (BatchEngine::OwnedParams) and handed to
+// each problem (Aligner::set_float_int); state: 0 untried, 1 being prepared, 2 ready, 3 refused.
+struct NwFloatPrep {
+    std::atomic<int> state{0};
+    std::vector<std::int32_t> blk, gaps;
+    NwIntBound<std::int32_t> nb;
+    NwFloatPrep() = default;
+    NwFloatPrep(NwFloatPrep&& o) noexcept
+        : state(o.state.load(std::memory_order_relaxed)), blk(std::move(o.blk)), gaps(std::move(o.gaps)), nb(o.nb) {}
+    bool ready() const noexcept { return state.load(std::memory_order_acquire) == 2; }
+};
+// A problem smaller than this many cells per matrix entry does not prepare by itself (the
+// preparation reads the whole matrix).
+inline constexpr std::size_t kFloatNarrowCellsPerEntry = 64;
+// (m + n + 2 + 64) * step_max within F's exact integers.
+template <class F>
+inline bool nw_float_exact(int m, int n, long long step_max) noexcept {
+    const long long lim = sizeof(F) == 4 ? (1LL << 24) : (1LL << 53);
+    return step_max > 0 && static_cast<long long>(m) + n + 2 + nw_int_pad_cols <= lim / step_max;
+}
+
 // ── Aligner ───────────────────────────────────────────────────────────────────
 //
 // Pipeline API (call in order):
@@ -951,6 +1021,9 @@ struct Aligner {
     // The batch engine's setter, for ends it validated already (BatchEngine::set_free_ends):
     // no checks, so outside Glocal it is no code at all -- the configure paths main had
     // (set_free_ends' throws, inlined there, grew every mode's per-lane setup).
+    void set_float_int(const NwFloatPrep* fp) noexcept {
+        if constexpr (std::is_floating_point_v<T>) fint_ = fp; else (void)fp;
+    }
     void set_free_ends_trusted(int f) noexcept {
         if constexpr (AM == AlignMode::Glocal) sg_ = f; else (void)f;
     }
@@ -1543,40 +1616,93 @@ struct Aligner {
         return 0;
     }
     bool narrow_viterbi_(DpBuffer& buf) {
-        if constexpr (AB == AlignBand::Full && (std::is_same_v<T, std::int32_t> || std::is_same_v<T, std::int64_t>)) {
-            using N = nw_int_narrower_t<T>;
+        // (floating T: "Float narrowing" above -- N is int32, whose own run narrows to int16)
+        constexpr bool kFloatN = std::is_floating_point_v<T>;
+        if constexpr (AB == AlignBand::Full && (std::is_same_v<T, std::int32_t> || std::is_same_v<T, std::int64_t> || kFloatN)) {
+            using N = std::conditional_t<kFloatN, std::int32_t, nw_int_narrower_t<T>>;
             if (tr_ || m_ == 0 || n_ == 0 || rowwise_full_ || !int_narrow_env() ||
                 !(int_narrow_paths() & kIntNarrowOwnPath)) return false;
             if (!tb_auto_ && tb_ == TracebackMode::Scores) return false;
             const int backend = (backend_ == kBackendAuto) ? global_default_backend() : backend_;
             if (backend == kBackendScalar) return false;
+            struct Scratch { Aligner<GM, AM, AlignBand::Full, N> al; DpBufferT<N> buf; std::vector<N> blk, gaps; };
+            static thread_local Scratch sc;
             NwIntBound<N> nb;
-            if (!nw_int_bound_narrow(ib_, nb)) return false;
+            const N* nblk = nullptr;
+            if constexpr (kFloatN) {
+                if (!nw_float_narrow_on()) return false;
+                if (fint_) {   // the owner's verdict
+                    if (!fint_->ready()) return false;
+                    nb = fint_->nb; nblk = fint_->blk.data();
+                } else {
+                    const std::size_t nn = static_cast<std::size_t>(nalpha_) * nalpha_;
+                    if (params_->num_sets() != 1 ||
+                        (static_cast<std::size_t>(m_) + 1) * (static_cast<std::size_t>(n_) + 1) < kFloatNarrowCellsPerEntry * nn) return false;
+                    if (!nw_float_int_prepare(*params_, sc.blk, sc.gaps, nb)) return false;
+                    nblk = sc.blk.data();
+                }
+                if (!nw_float_exact<T>(m_, n_, static_cast<long long>(nb.step_max))) return false;
+            } else {
+                if (!nw_int_bound_narrow(ib_, nb)) return false;
+            }
             if (nw_int_bound_check<N, AM == AlignMode::Local, false>(nb, m_, n_) < 0) return false;
             const int cls = path_class_();
             if (cls < 0) return false;
-            struct Scratch { Aligner<GM, AM, AlignBand::Full, N> al; DpBufferT<N> buf; std::vector<N> blk; };
-            static thread_local Scratch sc;
-            const std::size_t nn = static_cast<std::size_t>(nalpha_) * nalpha_;
-            sc.blk.resize(nn);
-            for (std::size_t k = 0; k < nn; ++k) sc.blk[k] = static_cast<N>(blkT_[k]);
+            if constexpr (kFloatN) {
+                if (cls != 0) return false;   // a splitting Hirschberg mode stays the floating one
+                // Linear gaps past hb_cutoff where this type runs Grid: its forward already
+                // runs in int16 lanes (the float route, simd_levels.cpp), which beats the integer
+                // classes' own choice there, the int16 code fill (nighthaven AVX2, L1000 linear
+                // path, routed / narrowed: DNA Local 5321 / 5128, protein Global 6394 / 6263).
+                // Below the cutoff the narrowed run wins (protein L300 linear Local path: routed
+                // Grid 2776, the int32 class 4125).
+                if constexpr (GM == GapModel::Linear)
+                    if (m_ > hb_cutoff_ && run_tb_() == TracebackMode::Grid && grid_ok_(level_kernels(backend))) return false;
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+                // AVX-512, affine Local, long pairs: the floating fill stays.  float32 past
+                // hb_cutoff never gained (its Pointers fill, dense codes at 16 lanes, against
+                // int16's one-byte table), double lost at L2000.  solace, paths, narrowed /
+                // floating, 1 and 8 threads: float32 L600 1.00 / 0.95, L1000 1.00 / 0.92, L1500
+                // 0.83 / 0.83, DNA L2000 0.78 / 0.82; double L600 2.19 / 2.00, L1000 1.87 /
+                // 1.76, L1500 1.04 / 1.06, DNA L2000 0.66 / 0.71.  AVX2 gains throughout
+                // (nighthaven, L600-L2000: 1.17-1.47).
+                if constexpr (GM == GapModel::Affine && AM == AlignMode::Local)
+                    if (backend == static_cast<int>(SimdLevel::Avx512) && m_ > (sizeof(T) == 4 ? hb_cutoff_ : 1500)) return false;
+#endif
+            } else {
+                const std::size_t nn = static_cast<std::size_t>(nalpha_) * nalpha_;
+                sc.blk.resize(nn);
+                for (std::size_t k = 0; k < nn; ++k) sc.blk[k] = static_cast<N>(blkT_[k]);
+                nblk = sc.blk.data();
+            }
             auto& na = sc.al;
             na.backend_ = backend_;
             na.hb_cutoff_ = hb_cutoff_;
             na.dense_mode_ = dense_mode_;
             na.rowwise_full_ = false;
             na.tb_ = tb_; na.tb_auto_ = tb_auto_;
+            // (floating T under `auto`: the integer type's own `auto`, not this type's
+            // resolved mode -- Grid, which would keep the int16 run off its Scores fill:
+            // nighthaven, DNA L300 affine Global path, 3305 against the int32 class's 5607)
+            if constexpr (kFloatN)
+                if (tb_auto_) na.tb_ = Aligner<GM, AM, AlignBand::Full, N>::kDefaultTb;
             // int16 `auto`'s Scores fill where int16's own `auto` takes it (auto_scores_): the
             // narrow aligner walks its tables into a held path below (narrow_scores_on()).
             na.auto_scores_ok_ = GM == GapModel::Affine && sizeof(N) == 2 && narrow_scores_on();
-            na.set_problem(a_idx_, b_idx_, *params_, 0, {}, {}, {}, sc.blk.data(), nullptr, &nb);
+            na.set_problem(a_idx_, b_idx_, *params_, 0, {}, {}, {}, nblk, nullptr, &nb);
             // Where this type's `auto` takes Grid, the narrow run takes Grid too (an explicit
             // request), whatever its own `auto` would: int16 Local `auto` keeps Pointers
             // within the pointer budget, and an int32 Local path narrowed onto it lost
             // (nighthaven AVX2, DNA L3000: 1.07 at 1 thread, 1.43 and 3.3x the RSS at 6;
             // explicit Grid there 0.39).  Elsewhere the narrow type's own choice stands
             // (int64 Global within its budget runs Pointers, narrowed int32 Grid).
-            if (cls == 0 && tb_auto_ && run_tb_() == TracebackMode::Grid && grid_ok_(level_kernels(backend)))
+            // (floating T: only past hb_cutoff, where the integer types take Grid too -- its
+            // own `auto` is Grid from 150 / 200 rows, a floor set for the floating kernels, and
+            // below the cutoff the integer type's own choice is the faster one.  Past it the
+            // int16 code table lost with every core busy: solace AVX-512, 8 threads, L1000
+            // affine Local float32 path 0.944 of the routed Grid; 1 thread equal.)
+            if ((!kFloatN || m_ > hb_cutoff_) && cls == 0 && tb_auto_ && run_tb_() == TracebackMode::Grid &&
+                grid_ok_(level_kernels(backend)))
                 na.set_traceback(TracebackMode::Grid);
             if (na.path_class_() != cls) {
                 if (cls == 0) na.set_traceback(GM == GapModel::Affine ? TracebackMode::Grid : TracebackMode::Pointers);
@@ -1627,6 +1753,12 @@ struct Aligner {
             constexpr bool kScoresRoute = GM == GapModel::Affine && sizeof(N) == 2;
             const bool scores = kScoresRoute && !na.pointers_ && !na.hirschberg_;
             if (scores && (!na.tables_striped_ || na.inter_w_ != 0)) return false;
+            if constexpr (kFloatN) {
+                // codes or a held path, nothing else (the int32 run's own tables are not T's)
+                if (!na.pointers_ && !na.hirschberg_) return false;
+                if (FloatNarrowStats& st = float_narrow_stats(); st.on.load(std::memory_order_relaxed))
+                    st.runs.fetch_add(1, std::memory_order_relaxed);
+            }
             viterbi_score_ = static_cast<T>(na.viterbi_score_);
             best_i_ = na.best_i_; best_j_ = na.best_j_;
             best_tbl_ = static_cast<TBTable>(static_cast<int>(na.best_tbl_));   // (one enum per instantiation)
@@ -1934,6 +2066,7 @@ private:
         any_viterbi_done_ = false;
         any_fwdbwd_done_  = false;
         fwdbwd_is_newest_ = false;
+        if constexpr (std::is_floating_point_v<T>) fint_ = nullptr;
         a_idx_  = a;
         b_idx_  = b;
         params_ = &params;
@@ -5167,6 +5300,9 @@ private:
     // 2026-12-24): compact_rows_'s marks and hard_path_packed's words.
     mutable std::vector<uint32_t> cmark_;
     mutable std::vector<uint16_t> pk_;
+    // Floating T: the params' integer preparation, from their owner (set_float_int, after
+    // set_problem(), which clears it); null: narrow_viterbi_ prepares by itself.
+    const NwFloatPrep* fint_ = nullptr;
     LhbJob<T> lhb_job_(DpBuffer& buf, int ncols, int nrows) {
         LhbJob<T> job{}; job.sat = sat_;
         job.b = lhb_b_.data(); job.n = ncols;

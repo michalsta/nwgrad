@@ -656,7 +656,9 @@ TEST_CASE("floating auto takes Grid below hb_cutoff from the level's floor", "[g
             al->set_problem(a, b, p);
             al->compute_viterbi();
         }
-        REQUIRE(g.ran_grid() == expect);
+        // (with float narrowing on, these integral parameters hand the fill to an integer
+        // aligner, whose own `auto` decides: the routing is then not this type's to assert)
+        if (!nw_float_narrow_on()) REQUIRE(g.ran_grid() == expect);
         REQUIRE(same_bits(g.score(), r.score()));
         REQUIRE(g.alignment() == r.alignment());
         REQUIRE(g.aligned() == r.aligned());

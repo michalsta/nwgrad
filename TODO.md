@@ -602,26 +602,23 @@ several threads.
   float kernel's lazy-F rounds, or the last pair's score density) could take the related
   cells back; so could a proving int16 kernel that pays on NEON, which today's does not.
 
-- **The floating types' Grid floor is wrong for integral parameters** (2026-12-26). With the
-  float route for paths, a float32 / double pair with integer parameters runs the int16
-  direction-code fill wherever `auto` picks Pointers, and that beats Grid up to 512 rows
-  (nighthaven AVX2, protein L200 / L400 affine Global hard gradient: `pointers` 2886 / 3511,
-  `auto` = Grid 1739 / 2189, the int32 class 4718 / 4750 Mcell/s). `Aligner::grid_ok_`
-  takes Grid from `grid_float_min_rows` (150 / 200 rows) without knowing the parameters.
-  It needs the aligner to know (a flag per params from the batch, or a per-thread
-  predictor fed by the route: Grid and Pointers return the same path, so a stale guess
-  costs time only). An engine change: the placement protocol applies.
-  No lever outside the engine does it: `grid_float_min_rows` is one value for both types,
-  both gap models and every level (switching it off would send linear double pairs back to
-  the unrouted H table: L300 3695 -> 2128), and the wrapper taking every base block at one
-  segment lost (AGENTS.md).
-  **The complete form is narrowing, not routing**: a float32 / double aligner with integral
-  parameters handing its fill to an int16 aligner, as `narrow_viterbi_` does for int32.
-  That reaches the int32 class's own speeds, which the wrappers do not: protein L300 affine
-  Global hard gradient, nighthaven, Mcell/s: float32 unrouted 1208, routed 1781, the int32
-  class 5462 (its narrowed run takes the int16 Scores fill and walks its own tables);
-  linear L300 2980 (H table, unrouted) against 5739. It instantiates int16 aligners in the
-  float engine units: a large engine change (unit sizes, inlining budgets, placement), the
-  owner's call. Until then a caller with integer parameters gets those speeds from the
-  integer classes.
+- **Float narrowing: what is left** (2026-12-26, AGENTS.md "Float narrowing"). (1) AArch64:
+  off by default, untimed (spot was unavailable for timing); correctness there is also not
+  yet run. Time `tools/bench_float_narrow.py` with `NWGRAD_FLOAT_NARROW=1` against 0 and
+  flip `kFloatNarrowDefault` if it pays. (2) Own-fill score-only of pairs the groups leave
+  out still runs the float route's wrapper (protein L100 affine Local float32 3350 against
+  the int32 class's 4595 Mcell/s): a narrowed `compute_score` would close it. (3) The
+  streaming `align()` has no narrow groups (as for the integer classes). (4) The integer
+  classes' linear `auto` past hb_cutoff loses 2-4 % to the float route's int16-lane Grid
+  (L1000: 5128 against 5321): int32 linear `auto` could take that Grid too. (5) AVX-512,
+  float32 protein ~L100 affine Local paths: 0.95 of the unnarrowed shared fill at 1 thread
+  (solace; L80 1.20, L120 1.14): one length, ungated; and double DNA L600 linear Global paths 0.93 at 1
+  thread there (1.00 at 8), cause not looked for. Long affine Local pairs on AVX-512 are not
+  narrowed at all (float32 past hb_cutoff, double past 1500 rows): an int16 Local fill with
+  dense codes, or Grid tuned for 32 lanes, would be needed to gain there. (6) **Few groups, many threads**: a
+  small batch of long pairs in int16 groups gives the workers fewer tasks than pairs -- DNA
+  L600 linear Global score-only, 120 pairs, 6 threads on nighthaven: 0.76 of the float
+  batch's own scores (1.10 at 1 thread). True of the integer classes since they had groups;
+  `inter_plan_cut` splits only GATED groups by a thread's share. A rule on the share of
+  every score-only group past ~2^17 cells a pair would cover both.
 
