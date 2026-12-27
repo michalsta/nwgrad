@@ -774,36 +774,37 @@ NWGRAD_PAGE_ALIGNED_FN static void inter_fill_affine(InterJobT<T>& J) noexcept {
     const C cm(J);
     const auto sub = cm.sub();
     const int n = J.n, M = J.M, st = n + 1;
+    constexpr int S = kInterOneTable ? 3 : 1;   // vectors a cell: one table holds M, X, Y (VX = VM + 1, VY = VM + 2)
     ivd* VM = reinterpret_cast<ivd*>(J.VM);
     ivd* VX = reinterpret_cast<ivd*>(J.VX);
     ivd* VY = reinterpret_cast<ivd*>(J.VY);
     const ivd z = {}, ninf = z + nw_ninf<T>, one = z + T(1);
 
     // Borders, as viterbi_affine_simd's Full path sets them.
-    for (int j = 0; j <= n; ++j) { VM[j] = ninf; VX[j] = ninf; VY[j] = ninf; }
+    for (int j = 0; j <= n; ++j) { VM[S * j] = ninf; VX[S * j] = ninf; VY[S * j] = ninf; }
     for (int i = 1; i <= M; ++i) {
-        const size_t o = static_cast<size_t>(i) * st;
+        const size_t o = static_cast<size_t>(i) * st * S;
         VM[o] = ninf; VX[o] = ninf; VY[o] = ninf;
     }
     if constexpr (Local) {
-        for (int i = 0; i <= M; ++i) VM[static_cast<size_t>(i) * st] = z;
-        for (int j = 0; j <= n; ++j) VM[j] = z;
+        for (int i = 0; i <= M; ++i) VM[static_cast<size_t>(i) * st * S] = z;
+        for (int j = 0; j <= n; ++j) VM[S * j] = z;
     } else {
         VM[0] = z;
         for (int i = 1; i <= M; ++i) {
             ivd v;
             if constexpr (Tr) v = cm.border_x(i);
             else              v = ivsplat<ivd>(-(J.go_b + static_cast<T>(i) * J.ge_b));
-            VX[static_cast<size_t>(i) * st] = Banded ? cm.border_mask(v, i, J.bri) : v;
+            VX[static_cast<size_t>(i) * st * S] = Banded ? cm.border_mask(v, i, J.bri) : v;
         }
         if (J.align_mode == 2) {   // Glocal: row 0 a free start (M = 0) at every column, no Y
-            for (int j = 1; j <= n; ++j) VM[j] = z;
+            for (int j = 1; j <= n; ++j) VM[S * j] = z;
         } else
         for (int j = 1; j <= n; ++j) {
             ivd v;
             if constexpr (Tr) v = cm.border_y0(j, false);
             else              v = ivsplat<ivd>(-(J.go_a + static_cast<T>(j) * J.ge_a));
-            VY[j] = Banded ? cm.border_mask(v, j, J.brj) : v;
+            VY[S * j] = Banded ? cm.border_mask(v, j, J.brj) : v;
         }
     }
 
@@ -819,24 +820,24 @@ NWGRAD_PAGE_ALIGNED_FN static void inter_fill_affine(InterJobT<T>& J) noexcept {
         ivd lo = z, hi = z, jv = z;
         if constexpr (Banded) { cm.band(i, j0, j1, lo, hi); jv = z + static_cast<T>(j0); }
 
-        ivd* vm = VM + static_cast<size_t>(i) * st;
-        ivd* vx = VX + static_cast<size_t>(i) * st;
-        ivd* vy = VY + static_cast<size_t>(i) * st;
-        const ivd* pm = vm - st; const ivd* px = vx - st; const ivd* py = vy - st;
+        ivd* vm = VM + static_cast<size_t>(i) * st * S;
+        ivd* vx = VX + static_cast<size_t>(i) * st * S;
+        ivd* vy = VY + static_cast<size_t>(i) * st * S;
+        const ivd* pm = vm - st * S; const ivd* px = vx - st * S; const ivd* py = vy - st * S;
         ivd lm = ninf, lx = ninf, ly = ninf;   // column j0-1 of this row
-        if (!Banded || j0 == 1) { lm = vm[j0 - 1]; lx = vx[j0 - 1]; ly = vy[j0 - 1]; }
+        if (!Banded || j0 == 1) { lm = vm[S * (j0 - 1)]; lx = vx[S * (j0 - 1)]; ly = vy[S * (j0 - 1)]; }
         ivd rb = ninf, rj = z;
         ivd jc = z + static_cast<T>(j0);   // column j as T (exact): no per-column int->T convert
         for (int j = j0; j <= j1; ++j) {
             const ivd s = sub(P, j);
-            ivd d = pm[j - 1];
-            d = ivmax(d, px[j - 1]);
-            d = ivmax(d, py[j - 1]);
+            ivd d = pm[S * (j - 1)];
+            d = ivmax(d, px[S * (j - 1)]);
+            d = ivmax(d, py[S * (j - 1)]);
             ivd mv = ivadd(d, s);
             if constexpr (Local) mv = ivmax(mv, z);
-            ivd x = ivsub(ivsub(pm[j], go_b), ge_b);
-            x = ivmax(x, ivsub(px[j], ge_b));
-            x = ivmax(x, ivsub(ivsub(py[j], go_b), ge_b));
+            ivd x = ivsub(ivsub(pm[S * j], go_b), ge_b);
+            x = ivmax(x, ivsub(px[S * j], ge_b));
+            x = ivmax(x, ivsub(ivsub(py[S * j], go_b), ge_b));
             ivd open = ivsub(ivsub(ivmax(lm, lx), go_a), ge_a);
             ivd y = ivmax(open, ivsub(ly, ge_a));
             if constexpr (Banded) {
@@ -844,7 +845,7 @@ NWGRAD_PAGE_ALIGNED_FN static void inter_fill_affine(InterJobT<T>& J) noexcept {
                 mv = ivsel(inb, mv, ninf); x = ivsel(inb, x, ninf); y = ivsel(inb, y, ninf);
                 jv += one;
             }
-            vm[j] = mv; vx[j] = x; vy[j] = y;
+            vm[S * j] = mv; vx[S * j] = x; vy[S * j] = y;
             lm = mv; lx = x; ly = y;
             if constexpr (Local) {
                 const ivd cur = ivmax(mv, ivmax(x, y));

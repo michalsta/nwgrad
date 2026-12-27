@@ -1351,7 +1351,7 @@ private:
                         }
                         job.tr = tj.data();
                     }
-                    wire_inter_tables_(job, buf, static_cast<size_t>(n + 1) * W);
+                    wire_inter_rows_(job, buf, static_cast<size_t>(n + 1) * W);
                     job.best = best.data();
                     run_inter_score_(K, job);
                     for (size_t l = 0; l < real; ++l) scores[elig[s + l]] = static_cast<double>(best[l]);
@@ -1386,7 +1386,7 @@ private:
                 job.tr = tj.data();
             }
             set_inter_params_(job, params, blkT);
-            wire_inter_tables_(job, buf, static_cast<size_t>(M + 1) * (n + 1) * W);
+            wire_inter_tables_(job, buf, static_cast<size_t>(M + 1) * (n + 1) * W, static_cast<size_t>(W));
             job.best = best.data(); job.best_i = bi.data(); job.best_j = bj.data();
             if constexpr (AB == AlignBand::GuideBanded) {
                 job.blo = blo.data(); job.bhi = bhi.data();
@@ -2708,7 +2708,7 @@ private:
     // kernels' inputs must be exactly what each pair's own fill would use.
     //   cast_block_:        the substitution block in T, as the own fill rounds it (blkT_)
     //   set_inter_params_:  block, alphabet size, the four penalties in T, gap model
-    //   wire_inter_tables_: size the shared tables (H for linear, VM/VX/VY for affine) to
+    //   wire_inter_tables_ / wire_inter_rows_: size the shared tables or rows (H for linear, VM/VX/VY for affine) to
     //                       `sz` cells per table and point the job at them
     //   run_inter_fill_:    the kernel of this precision
     // (The whole matrix stack: a tracked lane reads its stacked row.)
@@ -2827,9 +2827,27 @@ private:
         set_inter_params_(job, params_->p, blkT);
         if (pp) job.blk = pp;
     }
-    static void wire_inter_tables_(InterJobT<T>& job, DpBuffer& buf, size_t sz) {
+    // A table fill's tables, `sz` elements each (W lanes a cell).  Affine: M, X, Y are one
+    // table, three vectors of W lanes a cell: buf.VM, with buf.VX / buf.VY aliasing it one
+    // and two vectors on (kInterOneTable, dp_buffer.hpp; adopt_interleaved indexes cells at
+    // 3 W).  Not for a score kernel's rows: wire_inter_rows_.
+    static void wire_inter_tables_(InterJobT<T>& job, DpBuffer& buf, size_t sz, size_t W) {
         if constexpr (GM == GapModel::Linear) {
             // Linear's one table rides in the H slot (adopt_interleaved reads buf.H).
+            if (buf.H.size() < sz) buf.H.resize(sz);
+            job.VM = buf.H.data();
+        } else if (kInterOneTable) {
+            if (buf.VM.size() < 3 * sz) buf.VM.resize(3 * sz, false);
+            buf.VX.alias(buf.VM.data() + W); buf.VY.alias(buf.VM.data() + 2 * W);
+            job.VM = buf.VM.data(); job.VX = buf.VX.data(); job.VY = buf.VY.data();
+        } else {
+            for (auto* v : {&buf.VM, &buf.VX, &buf.VY}) if (v->size() < sz) v->resize(sz);
+            job.VM = buf.VM.data(); job.VX = buf.VX.data(); job.VY = buf.VY.data();
+        }
+    }
+    // The inter-pair score kernels' rows (one row a table: three separate rows for affine).
+    static void wire_inter_rows_(InterJobT<T>& job, DpBuffer& buf, size_t sz) {
+        if constexpr (GM == GapModel::Linear) {
             if (buf.H.size() < sz) buf.H.resize(sz);
             job.VM = buf.H.data();
         } else {
@@ -3533,7 +3551,7 @@ private:
                 }
                 if (!skip_fill) {
                     block_for_(job, blkT);
-                    wire_inter_tables_(job, buf, static_cast<size_t>(M + 1) * (n + 1) * W);
+                    wire_inter_tables_(job, buf, static_cast<size_t>(M + 1) * (n + 1) * W, static_cast<size_t>(W));
                     job.best = best.data(); job.best_i = bi.data(); job.best_j = bj.data();
                     run_inter_fill_(K, job);
                 }
@@ -3751,7 +3769,7 @@ private:
                 job.align_mode = (AM == AlignMode::Local) ? 1 : (AM == AlignMode::Glocal ? 2 : 0);
                 if (tracked_) job.tr = w.tjobs.data();
                 block_for_(job, blkT);   // affine: this path runs for affine only
-                wire_inter_tables_(job, w.buf, static_cast<size_t>(M + 1) * (n + 1) * W);
+                wire_inter_tables_(job, w.buf, static_cast<size_t>(M + 1) * (n + 1) * W, static_cast<size_t>(W));
                 job.best = best.data(); job.best_i = bi.data(); job.best_j = bj.data();
                 job.blo = blo.data(); job.bhi = bhi.data();
                 job.ulo = ulo.data(); job.uhi = uhi.data();
@@ -3827,6 +3845,11 @@ private:
             if constexpr (GM == GapModel::Linear) {
                 if (w.nw.nbuf.H.size() < sz) w.nw.nbuf.H.resize(sz);
                 job.VM = w.nw.nbuf.H.data();
+            } else if (kInterOneTable) {   // one table, as wire_inter_tables_
+                auto& nb = w.nw.nbuf;
+                if (nb.VM.size() < 3 * sz) nb.VM.resize(3 * sz, false);
+                nb.VX.alias(nb.VM.data() + W); nb.VY.alias(nb.VM.data() + 2 * W);
+                job.VM = nb.VM.data(); job.VX = nb.VX.data(); job.VY = nb.VY.data();
             } else {
                 for (auto* v : {&w.nw.nbuf.VM, &w.nw.nbuf.VX, &w.nw.nbuf.VY}) if (v->size() < sz) v->resize(sz);
                 job.VM = w.nw.nbuf.VM.data(); job.VX = w.nw.nbuf.VX.data(); job.VY = w.nw.nbuf.VY.data();
@@ -4008,7 +4031,7 @@ private:
                     job.tr = w.tjobs.data();
                 }
                 block_for_(job, blkT);
-                wire_inter_tables_(job, w.buf, static_cast<size_t>(n + 1) * W);
+                wire_inter_rows_(job, w.buf, static_cast<size_t>(n + 1) * W);
                 job.best = best.data();
                 run_inter_score_(K, job);
                 for (size_t l = 0; l < real; ++l) {

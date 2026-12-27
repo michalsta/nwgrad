@@ -113,14 +113,36 @@ using BVec = std::vector<unsigned char, AlignedAllocator<unsigned char>>;
 // meant a memmove of the largest size the buffer ever had (after one inter-pair group, W
 // pairs' tables) before every fill.  wloczykij, int16 DNA L185 Scores own fills with 4 % of
 // the batch in shared groups: 1.5-1.7x the time of the same fills with none.
+
+// The inter-pair affine table fill keeps M, X and Y in ONE table: three vectors a cell in
+// buf.VM, with buf.VX / buf.VY reading the same memory one and two vectors on
+// (PlacedVec::alias), so every reader still indexes three tables (Aligner::cell_index at
+// 3 W elements a cell).  Three separate tables written in lockstep are three store streams
+// at one offset in their pages; on Alder Lake the L1 prefetcher then stops for a fifth to a
+// half of all processes (AGENTS.md, "One table for the inter-pair affine fill").
+// -DNWGRAD_INTER_ONE_TABLE=0 builds the three-table layout (the A/B switch); the values
+// stored, and so every result, are the same.
+#ifndef NWGRAD_INTER_ONE_TABLE
+#define NWGRAD_INTER_ONE_TABLE 1
+#endif
+inline constexpr bool kInterOneTable = NWGRAD_INTER_ONE_TABLE;
+
 template <class T>
 class PlacedVec {
 public:
     using value_type = T;
+    PlacedVec() = default;
+    PlacedVec(const PlacedVec& o) : v_(o.v_), off_(o.off_), n_(o.alias_ ? 0 : o.n_), line_(o.line_) { p_ = v_.data() + off_; }
+    PlacedVec& operator=(const PlacedVec& o) {
+        if (this != &o) { v_ = o.v_; off_ = o.off_; n_ = o.alias_ ? 0 : o.n_; line_ = o.line_; alias_ = false; p_ = v_.data() + off_; }
+        return *this;
+    }
+    PlacedVec(PlacedVec&&) noexcept = default;
+    PlacedVec& operator=(PlacedVec&&) noexcept = default;
     void place(int line) noexcept { line_ = line; }
     void resize(std::size_t n, bool keep = true) {
         const std::size_t slack = line_ < 0 ? 0 : 4096 / sizeof(T);
-        const std::size_t old_off = off_, old_n = n_;
+        const std::size_t old_off = off_, old_n = alias_ ? 0 : n_;
         if (v_.size() < n + slack) v_.resize(n + slack);
         std::size_t off = 0;
         if (line_ >= 0) {
@@ -129,24 +151,30 @@ public:
         }
         if (keep && off != old_off && old_n)
             std::memmove(v_.data() + off, v_.data() + old_off, old_n * sizeof(T));
-        off_ = off; n_ = n;
+        off_ = off; n_ = n; alias_ = false; p_ = v_.data() + off_;
     }
+    // Read and write through another table's memory (the one-table inter-pair fill).  It
+    // owns nothing there: size() is 0 while aliased, so the next user's "resize if too
+    // small" gives it back its own storage, and a copy does not carry the alias.
+    void alias(T* p) noexcept { p_ = p; n_ = 0; alias_ = true; }
     std::size_t size() const noexcept { return n_; }
     bool empty() const noexcept { return n_ == 0; }
-    T* data() noexcept { return v_.data() + off_; }
-    const T* data() const noexcept { return v_.data() + off_; }
-    T& operator[](std::size_t k) noexcept { return v_[off_ + k]; }
-    const T& operator[](std::size_t k) const noexcept { return v_[off_ + k]; }
+    T* data() noexcept { return p_; }
+    const T* data() const noexcept { return p_; }
+    T& operator[](std::size_t k) noexcept { return p_[k]; }
+    const T& operator[](std::size_t k) const noexcept { return p_[k]; }
     T* begin() noexcept { return data(); }
     T* end() noexcept { return data() + n_; }
     const T* begin() const noexcept { return data(); }
     const T* end() const noexcept { return data() + n_; }
-    void clear() noexcept { v_.clear(); off_ = 0; n_ = 0; }
-    void shrink_to_fit() { v_.shrink_to_fit(); }
+    void clear() noexcept { v_.clear(); off_ = 0; n_ = 0; alias_ = false; p_ = nullptr; }
+    void shrink_to_fit() { v_.shrink_to_fit(); if (!alias_) p_ = v_.data() + off_; }
 private:
     std::vector<T, AlignedAllocator<T>> v_;
+    T* p_ = nullptr;
     std::size_t off_ = 0, n_ = 0;
     int line_ = -1;
+    bool alias_ = false;
 };
 
 

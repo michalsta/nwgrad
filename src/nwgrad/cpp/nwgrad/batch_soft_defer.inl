@@ -390,7 +390,7 @@ bool BatchEngine<T, GM, AM>::resolve_group_(size_t t, Work& w) {
     if (!pp) cast_block_(o.p, blkT);
     set_inter_params_(job, o.p, blkT);
     if (pp) job.blk = pp;
-    wire_inter_tables_(job, w.buf, static_cast<size_t>(M + 1) * (n + 1) * W);
+    wire_inter_tables_(job, w.buf, static_cast<size_t>(M + 1) * (n + 1) * W, static_cast<size_t>(W));
     job.best = best.data(); job.best_i = bi.data(); job.best_j = bj.data();
     run_inter_fill_(K, job);
     const size_t stride = ragged ? static_cast<size_t>(n) + 1 : 0;
