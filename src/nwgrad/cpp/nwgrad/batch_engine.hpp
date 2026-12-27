@@ -146,6 +146,9 @@ struct InterScoreGate {
     size_t nalpha; bool affine, local, single; int level;
     bool int8;   // an integer pass: a pair of both lengths <= 127 may join an int8 group
     size_t cut_cells;   // inter_plan_cut cuts a refused group of more cells than this (SIZE_MAX: none)
+    bool big = false;   // ... and a PASSING group of more than one thread's share (2 cut_cells).  Off
+                        // while the pass's score gate is overridden: the override then decides alone,
+                        // as the sweeps' shared arm and the plan tests expect.
 };
 // The groups of one pass (T's, or the narrow NI's): tiles (inter_group_tiles), and for
 // score only the score gate's old routing kept (gate: the pass's inter_score_ok, or none
@@ -190,6 +193,15 @@ struct InterScoreGate {
 // protein pairs of 300-1000 float32 Global 1.04-1.05x; 1 thread 1.006-1.01x).
 // and wloczykij at 32 threads (272 727 miRNA pairs float64: 0.62-0.77 of 0.8.0,
 // 2026-12-17).  Pairs of 2^18 cells and more are cut whatever the share (below).
+// How many threads' shares of the batch a passing group must exceed to be cut
+// (NWGRAD_BIG_CUT_SHARES, read once; 0: never).
+inline double inter_big_cut_shares() noexcept {
+    static const double v = [] {
+        const char* e = std::getenv("NWGRAD_BIG_CUT_SHARES");
+        return e ? std::atof(e) : 1.0;
+    }();
+    return v;
+}
 [[gnu::noinline]] inline void inter_plan_cut(std::vector<InterKey>& keys, size_t W, const InterScoreGate& gate,
                                              std::vector<size_t>& elig, std::vector<std::pair<size_t, size_t>>& groups,
                                              std::vector<size_t>& left, std::vector<size_t>& gated) {
@@ -216,13 +228,14 @@ struct InterScoreGate {
     // Global pairs of 513 rows and more; without either, a mixed batch (half miRNA, half
     // DNA of 300-835 residues, 320 pairs, 6 threads) ran at 0.63 of that.
     auto big = [&](const std::vector<InterKey>& v, size_t g, size_t e) {
-        if (gate.cut_cells == SIZE_MAX || gate.cut_cells > SIZE_MAX / 2 || e - g < 2) return false;
+        if (!gate.big || gate.cut_cells == SIZE_MAX || gate.cut_cells > SIZE_MAX / 2 || e - g < 2) return false;
         size_t cells = 0;
         for (size_t k = g; k < e; ++k) {
             if (gate.int8 && std::max(v[k].len_a, v[k].len_b) <= 127) return false;   // (ensure_plan8_ moves whole groups)
             cells += (v[k].len_a + 1) * (v[k].len_b + 1);
         }
-        return cells > 2 * gate.cut_cells;
+        const double shares = inter_big_cut_shares();
+        return shares > 0.0 && static_cast<double>(cells) > shares * 2.0 * static_cast<double>(gate.cut_cells);
     };
     const size_t tile = inter_group_tiles(keys.size(), W);
     elig.reserve(elig.size() + keys.size());
@@ -2879,6 +2892,11 @@ private:
 #endif
         return GM == GapModel::Affine ? aff : lin;
     }
+    // inter_plan_cut's cut of a passing group past one thread's share: only under the
+    // compiled score gate (InterScoreGate::big).
+    bool big_cut_ok_() const noexcept {
+        return gate_override(alpha_->size() <= 8 ? Gate::InterScoreSmallCells : Gate::InterScoreGatherCells) < 0;
+    }
     bool band_share_pair_(size_t i) const noexcept {
         const size_t mn = std::min(len_a(i), len_b(i));
         return mn != 0 && mn >= static_cast<size_t>(band_min_len());
@@ -3255,7 +3273,7 @@ private:
             inter_plan_cut(nkeys, static_cast<size_t>(KN.template of<NI>().inter_w),
                            InterScoreGate{(rows && KN.template of<NI>().inter_score) ? &inter_score_ok<NI> : nullptr,
                                           static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
-                                          s_.n_threads == 1, P.nbackend, true, cut},
+                                          s_.n_threads == 1, P.nbackend, true, cut, big_cut_ok_()},
                            P.nelig, P.ngroups, own_narrows ? P.other : rest, P.other);
             back = std::move(rest);
         } else {
@@ -3307,7 +3325,7 @@ private:
         inter_plan_cut(keys, static_cast<size_t>(inter_w_(K)),
                        InterScoreGate{(rows && has_inter_score_(K) && linear_fill_ok_(K)) ? &inter_score_ok<T> : nullptr,
                                       static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
-                                      s_.n_threads == 1, P.backend, nw_is_int<T>, cut},
+                                      s_.n_threads == 1, P.backend, nw_is_int<T>, cut, big_cut_ok_()},
                        P.elig, P.groups, P.other, P.other);
         dst = std::move(P);
         return dst;
