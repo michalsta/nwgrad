@@ -681,13 +681,22 @@ several threads.
   4150-4300, also occurs), a fifth to a third of the launches.  Every build since at least
   2026-12-20 does it.  Judge these cells on several launches, never one.
   What is established (each measured, mostly 24-40 launches an arm):
-  - **The state belongs to the worker pool's memory as first allocated, not to the
-    process.**  While the buffers stay, it never changes (11 measurements a process, to 0.2 %).
-    Building new batches keeps it (the old ones kept alive or freed).  `drop_paths()`, which
-    frees the pool, only ever improves it: a slow process comes back fast (2 of 7) or at the
-    middle level (5 of 7), a fast one stays fast (11 processes, 100 drops).  After `fork()`
-    a child is slow about half the time whatever its parent was, a batch it builds itself is
-    usually fast, and the parent itself changed state after forking in 2 of 16 launches.
+  - **It is a state of the core, not of the process's memory, and it can change during a
+    run.**  Without system calls in the loop it holds (11 measurements a process, to
+    0.2 %); a build that writes a line to a file every 400 fills changed state in 5 of 14
+    processes, either way, on the same CPU (`3903@4 5109@4`); after `fork()` a child is slow
+    about half the time whatever its parent was, and 2 of 16 parents changed too;
+    `drop_paths()` (munmap of the pool) turned 7 of 7 slow processes fast or middle.
+    Discarding the tables' pages in place (`MADV_DONTNEED`) behaves like any other system
+    call.  8 of 14 launches began slow in one series, 3 of those healed within a second.
+  - **In the slow state the L1 hardware prefetcher issues nothing**: `l1d.hwpf_miss` 0.000
+    per 1000 instructions against 11-21 in fast launches (27 at the middle level),
+    `resource_stalls.sb` 82 against 20 (middle 4.8), `mem_store_retired.l2_hit` 17 against
+    6.7 (middle 1.0); RFO counts, L1 replacements, L2 prefetches and fill-buffer stalls equal.
+    So the fill's three table stores go unprefetched and the store buffer backs up.
+  - **Not the frequency** (4.57-4.60 GHz in both states, `scaling_cur_freq` after every
+    measurement), **not the sibling thread** (idle at 800 MHz; `/proc/stat` shows one busy
+    CPU), not a migration.
   - **Not a virtual address.**  With address randomization off and the hash seed fixed both
     states still occur; every stream of the fill (the three tables, the lanes' profile and
     code rows, the sequences) sits at the same offset in its page in fast and slow launches;
@@ -708,15 +717,25 @@ several threads.
     `exe_activity.bound_on_stores` 2x, `l2_rqsts.demand_data_rd_hit` +30 %, load STLB hits
     +20 %; no more 4 KB aliases, machine clears, L2 misses or page walks.  The extra samples
     sit on the three table stores of `inter_fill_affine`'s column loop.
-  - **The allocator's placement of the pool decides it** (30 launches an arm, slow / middle /
-    fast): default 10 / 0 / 20; one `drop_paths()` after three passes 0 / 6 / 24, three drops
-    0 / 2 / 28, six 0 / 1 / 29; every large block on the heap (`MALLOC_MMAP_THRESHOLD_=33554432`)
-    0 / 14 / 16; every block of 64 kB and more its own mapping (`MALLOC_MMAP_THRESHOLD_=65536`)
-    1 / 1 / 28, and that with three drops 8 / 0 / 22.  So tables on the heap go with the
-    middle level, fresh mappings mostly with fast or slow, and no setting removes both.
-  What that leaves: a relation between the pool's buffers that is not their offset within
-  a page, by a path I have not found.  Next: dump every pool buffer's address (not only the
-  fill's streams) in one process before and after a drop that changes its state, and compare.
+  - The allocator arms (30 launches each, slow / middle / fast): default 10 / 0 / 20; one
+    `drop_paths()` after three passes 0 / 6 / 24, three drops 0 / 2 / 28; every large block on
+    the heap (`MALLOC_MMAP_THRESHOLD_=33554432`) 0 / 14 / 16; every block its own mapping
+    (`=65536`) 1 / 1 / 28, and that with three drops 8 / 0 / 22.  Read with the first item:
+    these change the system calls a process makes as much as where its tables lie.
+  - **A software prefetch of the three table rows is not the cure** (branch
+    `perf/inter-prefetch`, local: `__builtin_prefetch(row + 256 B, 1, 3)` per column or per
+    cache line in `inter_fill_affine`; 8-12 launches a build, medians, DNA int16 paths,
+    base | per column | per line).  It removes the two states and gains where the base is
+    often slow: Global L60 3980 or 4430 | 5030-5090 | 5000-5050, Global L100 4900 | 5300-5600 |
+    5100-5500.  It costs where the hardware prefetcher works: Local L100 4780 | 4560 | 4670,
+    Local L60 4155 | 4015 | 4115.  And it loses badly at L150-L200: Local L150 4670 | 3900 |
+    3950, Local L200 4750 | 3800 | 3840, Global L150 4600 | 3750 | 3750, with two launches in
+    eight near 2300.  float32 gradients kept their slow launches with it.
+  What that leaves: why the L1 prefetcher stops (its tables are indexed by instruction
+  address and shared with the kernel; a training outcome that depends on the order of the
+  first accesses would fit a state that a kernel entry can flip).  Reading MSR 0x1A4 on
+  the core in both states needs root.  A fill whose stores the prefetcher cannot lose (one
+  stream instead of three: M, X, Y interleaved in one table) is the untried design.
 - **The inter-pair tables at staggered page offsets** (prototype, branch
   `proto/inter-spread`, `NWGRAD_INTER_SPREAD=k`: VX at line k, VY at line 2k of their 4 KB
   page, VM at 0; they are separate mappings and otherwise share one offset).  The int16
