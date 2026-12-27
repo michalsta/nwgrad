@@ -52,7 +52,7 @@
 // std::simd mask of a 64-bit lane does not compile (kernels_impl.inl, "AVX-512/clang
 // std::simd mask workaround"): those go through its avx512d_* substitutes.
 template <class V>
-static inline void band_set_eq(V& dst, const V& a, const V& b, const V& val) {
+[[gnu::always_inline]] static inline void band_set_eq(V& dst, const V& a, const V& b, const V& val) {
 #if defined(__clang__) && defined(__AVX512F__) && !defined(NWGRAD_STD_SIMD_AVX512_MASK_OK)
     if constexpr (sizeof(typename V::value_type) == 8) dst = avx512d_blend(avx512d_eq(a, b), dst, val);
     else stdx::where(a == b, dst) = val;
@@ -61,7 +61,7 @@ static inline void band_set_eq(V& dst, const V& a, const V& b, const V& val) {
 #endif
 }
 template <class V>
-static inline void band_set_lt(V& dst, const V& a, const V& b, const V& val) {
+[[gnu::always_inline]] static inline void band_set_lt(V& dst, const V& a, const V& b, const V& val) {
 #if defined(__clang__) && defined(__AVX512F__) && !defined(NWGRAD_STD_SIMD_AVX512_MASK_OK)
     if constexpr (sizeof(typename V::value_type) == 8) dst = avx512d_blend(avx512d_gt(b, a), dst, val);
     else stdx::where(a < b, dst) = val;
