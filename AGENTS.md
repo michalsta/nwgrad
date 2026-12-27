@@ -4986,6 +4986,73 @@ score-only 1.01-1.24 at 1 thread (median 1.07; Local L400-L2000 1.14-1.24, prote
 L1000 1.14-1.24), int64 to 1.36; 8 threads median 1.04 / 1.05; lowest 0.98-0.99 (Global DNA,
 the band's); affine controls 0.99-1.01.
 
+### Integer Global score plans: the band first, and no traceback rule (branch `perf/int-band-share`, 2026-12-27)
+
+The float rule above, sought in the integer classes, found two holes of their own
+(nighthaven AVX2, DNA +2 / -3 with 4 + 2k, 64 pairs, 1 thread, `tools/bench_int_band.py`:
+default / own fills / shared with the cap off, in one process, the band's predictor reset
+before each timing -- without the reset the arms inherit each other's verdicts and a cell
+can read 20 % off, e.g. int32 unrelated L900 9082 in the sweep and 11380 alone).
+- **Close pairs sat in the int16 groups.** The integer plans had no band rule at all: every
+  pair under the score cap took a group, 15000 (affine) / 19800 (linear) Mcell/s, where its
+  own band ran 20600-42000. Now `band_share_` / `band_share_on_` / `band_share_pair_` serve
+  every type: int32 / int64 in the narrow plan, every integer type in T's own plan
+  (`iband`). The bounds are the floats' (the groups are the same int16 groups, the band
+  the same band). `band_probe_` had hard-coded the block's type as double-or-float
+  (`tkind`): an integer batch's matrix was read as floats and every probe declined -- the
+  first build showed no effect at all until that was found.
+- **A score-only plan asked whether the pair's TRACEBACK would split** (`hb_splits` in
+  `inter_eligible_` / `narrow_eligible_`). int16 Global / Glocal `auto` is
+  `hirschberg_pmax`, which splits past 512 rows, so affine pairs of 513 rows and more ran
+  their own score kernel: 8900-11100 on unrelated pairs against the groups' 15000. A call
+  that keeps no path has no traceback. Gone **for int16 lanes only** (T = int16, or a
+  narrow plan whose lanes are int16): for wider lanes the rule had been standing in for a
+  cap AVX-512 lacks (below).
+- The AVX2 int16 Global affine score cap went 400000 -> 1 M cells with it: its "tie at
+  L700" (2026-12-16) was both arms on their own fills, by the rule just removed. With +1 /
+  -1, 2 + k (int16 holds to m + n ~2600), shared / own: unrelated Global 15100-15300 /
+  11100-11700 at L560-L1250, Glocal 14500-15200 / 12600-13200; 30 % substituted Global
+  15200 / 12900 at L640, 15400 / 15750 at L1000, 15200 / 17500 at L1250.
+- `band_plan_key_` now keys every type's Global rows plan on the band settings.
+
+AVX2, new / old default, Mcell/s old -> new (int16 | int32 through its int16 groups):
+
+| cell | int16 | int32 |
+|---|---|---|
+| 2 % + 1 %, L400 affine / linear | 15031 -> 20665 / 20308 -> 26095 | 15030 -> 21001 / 19557 -> 24896 |
+| 2 % + 1 %, L600 affine / linear | 26988 -> 31127 / 19597 -> 39083 | 32554 -> 32629 / 19563 -> 38707 |
+| 5 % + 2 %, L520 affine / linear | 15242 -> 17890 / 19632 -> 28960 | 18464 -> 18466 / 19600 -> 27978 |
+| 5 % + 2 %, L640 linear | 19733 -> 33868 | 20330 -> 32725 |
+| 10 % + 6 %, L520 affine | 10521 -> 15090 | 10529 -> 15007 |
+| unrelated, L520 / L600 affine | 10818 -> 15160 / 11144 -> 15169 | 10833 -> 15108 / 11149 -> 15188 |
+
+Over the 70 cells a class (5 divergences x 7 lengths L320-L1500 x 2 gap models): int16
+new / old median 1.04, minimum 0.96; int32 1.01 / 0.96; new / the better of (own, shared)
+minimum 0.92 / 0.96. Glocal 1.00 median, 0.92-0.93 minimum, to 1.30 (affine past 512 rows);
+6 threads the same picture (to 2.12, minimum 0.91). Small-step parameters, Global / Glocal
+affine L560-L1250: median 1.15 (1 thread) / 1.09 (6), to 1.37, minimum 0.96. Float classes
+(56 standard cells, the divergence sweep): median 1.00, 0.98-1.07. An int32 batch int16
+cannot hold (parameters x 300) reads 0.90-0.96 on four linear cells at equal instructions
+(523 M against 523-526 M per 40 calls): placement.
+
+**AVX-512 decided the shape of it** (solace). Its int16 groups gain like AVX2's: affine
+Global / Glocal past 512 rows 15400-18200 -> 19100-20100 at L560-L1250 (1.10-1.27, 8 threads
+the same). But relaxing the traceback rule for EVERY lane width, as the first build did,
+sent int32 pairs that int16 cannot hold into int32 groups, which AVX-512 runs uncapped at
+8100-10400 (affine): 5 %-divergent L900 / L1500 fell 22958 -> 10341 and 34919 -> 10364
+(0.45, 0.30), unrelated L900-L1500 0.87-0.95. Hence int16 lanes only. The same sweep showed
+the old default's own hole there: close LINEAR int32 pairs past int16's reach sat in int32
+groups at 15500 where the band runs 58000 (2 % L900) to 90600 (L1500). For wide-lane
+groups the bound is therefore the band's own budget (`band_share_(level, wide)` = 0.5):
+wherever the band holds at all it beats them 2-5x, and on unrelated pairs, where it
+declines, the two tie (17400 / 17600).
+
+Not done: Local (int16 linear Local at L560-L1000 reads 17000-17700 shared with the cap
+off against 13800-15100 by default, AVX2, both fixtures: `score_small_local` is one value
+for both gap models and its affine limit holds linear back); the streaming `align()`
+(its plan has no band probe for integers, so it keeps the traceback rule, which is what
+sends its close pairs to the band); a real int32 score cap for AVX-512.
+
 ### The soft path: scaled probability space (2026-10-05)
 
 **The scaled path flushes denormals to zero in double too** (default since 2026-11-06,

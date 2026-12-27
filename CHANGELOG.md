@@ -136,6 +136,9 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   `NWGRAD_FLOAT_NARROW=0` turns it off. A float pair's own score-only call does the same
   (protein L70-L300: throughput up 7-46 %); Global score-only DNA pairs first ask the
   adaptive band and take it when it covers a small share of the table.
+- Integer batches, Global score-only DNA: close pairs run the adaptive band instead of an
+  int16 group (to 2.1x), and affine pairs of 513 rows and more stay in the int16 groups
+  (1.2-1.4x on divergent pairs, Global and Glocal).
   Local score-only calls also take the int8 tier (as the integer classes do): long
   unrelated pairs 1.6-2.9x over the route without it.
 - **Adaptive band for Global alignment**: a Global problem with non-negative gap
