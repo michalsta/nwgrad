@@ -186,3 +186,39 @@ def test_float_kernel_score_caps():
         A, B = _unrelated(own_len, 16, 24)
         plan = _score_plan(nwgrad.SeqPairBatch, A, B, p, gap)
         assert plan[1] == 16, (gap, own_len, plan)
+
+
+_LEFTOVER = r"""
+import sys, numpy as np, nwgrad
+n = int(sys.argv[1])
+m = np.where(np.eye(4, dtype=bool), 1.0, -1.0)
+rng = np.random.default_rng(31)
+A = ["".join("ACGT"[i] for i in rng.integers(0, 4, 200)) for _ in range(n)]
+B = ["".join("ACGT"[i] for i in rng.integers(0, 4, 200)) for _ in range(n)]
+for cls, ref in ((nwgrad.SeqPairBatch, nwgrad.SeqPairBatchDouble),):
+    for mode in ("global", "local", "glocal"):
+        for gap, go in (("affine", 2.0), ("linear", 0.0)):
+            p = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet="ACGT"), go, 1.0, go, 1.0)
+            b = cls(A, B, p, n_threads=1, gap_model=gap, mode=mode, grad_mode="none")
+            r = ref(A, B, p, n_threads=1, gap_model=gap, mode=mode, grad_mode="none")
+            r.fill = "striped"
+            b.score_and_grad(); r.score_and_grad()
+            assert (np.asarray(b.scores(), dtype=np.float64) == np.asarray(r.scores())).all()
+            print(*b._inter_plan(score_only=True))
+"""
+
+
+def test_float_pairs_the_int16_groups_left_run_their_own_score():
+    # A small float32 batch with integral parameters: too few pairs of one length to fill an
+    # int16 group (3/4 of the float lanes here).  They used to fall through to a floating
+    # group, at 0.3-0.7 of their own narrowed score from L80-L100 on; now each runs alone.
+    n = {"sse4": 3, "avx2": 6, "avx512": 12}.get(LEVEL)
+    if n is None:
+        pytest.skip("the rule sits in the int16-group pass, which a float batch has from SSE4 on x86")
+    import os, subprocess, sys
+    env = dict(os.environ, NWGRAD_FLOAT_INT="1", NWGRAD_FLOAT_NARROW="1")
+    out = subprocess.run([sys.executable, "-c", _LEFTOVER, str(n)], env=env, capture_output=True, text=True, check=True).stdout
+    plans = [[int(x) for x in l.split()] for l in out.strip().splitlines()]
+    assert len(plans) == 6
+    for plan in plans:
+        assert plan[0] == 0 and plan[1] == n, plans
