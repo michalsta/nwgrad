@@ -2856,7 +2856,11 @@ private:
         if (!f) return true;
         std::vector<T> blkT;
         cast_block_(p, blkT);
-        const size_t S = std::min<size_t>(4, std::max<size_t>(1, cand.size() / 32));
+        // The share question averages over more samples: one pair's share is far from the
+        // batch's mean (a pair either proves at the probe's width or pays a second, wider
+        // fill; with 2 samples a 5 %-divergent L640 batch, mean share 0.12, was refused).
+        const size_t S = max_frac > 0.0 ? std::min<size_t>(8, std::max<size_t>(1, cand.size() / 4))
+                                        : std::min<size_t>(4, std::max<size_t>(1, cand.size() / 32));
         size_t yes = 0;
         double done = 0.0, full = 0.0;
         for (size_t k = 0; k < S; ++k) {
@@ -3149,8 +3153,10 @@ private:
             //           5 % + 2 %  19917 / 23615 / 29446 / 32863  (0.11-0.12)
             //           7 % + 3 %  16711 / 18282 / 19890 / 21011  (0.15-0.20)
             //          10 % + 6 %  11298 / 13486 / 17480 / 19437  (0.27-0.29)
-            // So the band wins under ~0.18 of the table (affine) and ~0.14 (linear).
-            static constexpr double kFloatBandShareAffine = 0.18, kFloatBandShareLinear = 0.14;
+            // So the band wins under ~0.20 of the table (affine) and ~0.16 (linear): between
+            // 5 % + 2 % (wins everywhere) and 7 % + 3 % (affine loses; linear loses at L320-400
+            // and ties from L520).  The share is the mean over up to 8 sampled pairs.
+            static constexpr double kFloatBandShareAffine = 0.20, kFloatBandShareLinear = 0.16;
             bool fband = false;
             auto fband_pair = [&](size_t i) {
                 const size_t mn = std::min(len_a(i), len_b(i));
