@@ -5104,6 +5104,20 @@ cells: 0.84-0.88 (the unrelated linear ones above), 0.90-0.93 at 6 threads `sq` 
 L500. Default / better arm: int16 linear 0.904 -> 0.995, int32 linear 0.904 -> 0.997, affine
 1.00 -> 1.006.
 
+**AVX-512, the final head** (solace, Gentoo, Portage frozen; against main with #97).
+Divergence sweep, 70 cells a class, new / old: int16 median 1.00, 0.96 to 1.27 (1 thread)
+and 1.02, 0.96 to 1.26 (8); int32 through int16 groups 1.00, 0.96 to 5.7; int32 past
+int16's reach 1.01, 0.93 to 6.4 (the close linear pairs that had sat in int32 groups); Glocal
+1.00, 0.95 to 1.32. Ragged sweep (288 cells: alt and small-step parameters, three shapes,
+L400-L1000), new / old geomean at 1 | 8 threads: affine int16 1.04 | 1.01, int32 1.03 | 1.01;
+linear int16 1.01 | 1.38, int32 1.00 | 1.51 (to 3.3x: the group cut). The cut itself
+(`bench_group_cut.py`, 8 and 16 threads): against main int16 1.21-1.22, float32 1.64, to
+6.8x; against the same build uncut 1.37 / 1.55-1.57. Its losing corner is wider than
+AVX2's: three groups of 32 int16 lanes (96 uniform L300 pairs) cut into own fills run at
+0.52-0.70 of the groups left whole (0.66-0.82 of main), because at 32 lanes a group
+outruns its pairs' own fills by more than the 1.4x the rule assumes; and the mixed batch
+at L800, 8 threads, reads 0.81-0.85 of main. Both in TODO.md.
+
 Not done: the streaming `align()`
 (its plan has no band probe for integers, so it keeps the traceback rule, which is what
 sends its close pairs to the band); a real int32 score cap for AVX-512.
