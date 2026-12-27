@@ -1541,8 +1541,43 @@ private:
     }
     bool float_rows_own_(size_t i, int level, bool rows) const noexcept {
         if constexpr (kFloatNarrow)
-            return rows && alpha_->size() > 8 && (len_a(i) + 1) * (len_b(i) + 1) > float_shared_score_cells_(level);
+            return rows && (len_a(i) + 1) * (len_b(i) + 1) >
+                               (alpha_->size() > 8 ? float_shared_score_cells_(level) : float_shared_small_cells_(level));
         else { (void)i; (void)level; (void)rows; return false; }
+    }
+    // The same question for alphabets of up to 8 letters: the cells up to which a pair the
+    // int16 groups left -- too few pairs of its length to fill one, the usual case of a small
+    // batch -- keeps T's shared score kernel.  Above, its own score, which narrows; before
+    // this rule it ran in a floating group at any size.  Batches of 3/4 of T's lanes (no
+    // int16 group forms), exact L x L, 1 thread, floating group / own fill, 2026-12-27,
+    // related and unrelated alike:
+    //   AVX2 float32 (6 pairs), Global and Glocal: affine L60 1.01, L80 0.76, L100 0.68, L200
+    //     0.44, L300 0.36-0.39; linear L60 1.18, L80 0.85, L200 0.40.  Local leaves by its own
+    //     cap from L60 (L40 1.14-1.37).  double (3 pairs): L40 0.77-0.92, L100 0.35-0.38, L200
+    //     0.22.
+    //   AVX-512 float32 (12 pairs): Global / Glocal affine L60 1.16, L80 0.96, L100 0.82, L200
+    //     0.48, L300 0.32-0.39; linear L100 1.24, L130 0.97, L200 0.70, L300 0.37-0.53; Local
+    //     affine L60 1.08, L80 0.89, L300 0.37; linear L80 1.08, L100 0.90, L300 0.40.  double
+    //     (6 pairs): Global affine L40 1.02, L60 0.63, L300 0.16-0.19; linear L40 1.60, L60
+    //     1.00, L80 0.80, L300 0.19-0.27; Local affine L40 0.93; linear L40 1.19, L60 0.70.
+    //   SSE4 (nighthaven, 3 pairs of 4 float lanes): 0.57-0.78 at L40 in every mode, falling
+    //     to 0.34.
+    size_t float_shared_small_cells_(int level) const noexcept {
+        if constexpr (kFloatNarrow) {
+            static const int64_t env = env_nonneg_int("NWGRAD_FLOAT_SHARED_SMALL_CELLS");   // measuring
+            if (env >= 0) return static_cast<size_t>(env);
+            const bool aff = GM == GapModel::Affine, loc = AM == AlignMode::Local, f32 = sizeof(T) == 4;
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+            if (level == static_cast<int>(SimdLevel::Avx512))
+                return f32 ? (aff ? (loc ? 5000 : 6000) : (loc ? 8500 : 16000))
+                           : (aff ? (loc ? 1000 : 2400) : (loc ? 2400 : 3000));
+            if (level == static_cast<int>(SimdLevel::Avx2)) return f32 ? (loc ? 2600 : 5000) : 1000;
+#endif
+            (void)level; (void)aff; (void)loc; (void)f32;
+            return 1000;
+        }
+        (void)level;
+        return 0;
     }
     // Floating T with integral parameters, Global, score only, alphabets of up to 8 letters:
     // a pair past int16's quarter rule cannot join an int16 group, and used to fall through
@@ -3318,6 +3353,17 @@ private:
                                           static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
                                           s_.n_threads == 1, P.nbackend, true, cut, big},
                            P.nelig, P.ngroups, (own_narrows || wide_rows_own) ? P.other : rest, P.other);
+            // (the pairs the cut left over are asked float_rows_own_ too: an under-filled
+            // int16 group's pairs otherwise fell through to T's floating groups)
+            if constexpr (kFloatNarrow)
+                if (rows) {
+                    size_t k = 0;
+                    for (size_t i : rest) {
+                        if (float_rows_own_(i, KN.level, rows)) P.other.push_back(i);
+                        else rest[k++] = i;
+                    }
+                    rest.resize(k);
+                }
             back = std::move(rest);
         } else {
             back.resize(N);
