@@ -675,21 +675,56 @@ several threads.
   at L200-L300); (2) would answer it. (4) int64 with wide parameters gained 1.36-1.43 from the
   band's int32 lanes there; nothing else moved against main.
 - **The two-state launches of short inter-pair fills on nighthaven** (2026-12-27; the "bimodal
-  L100 cells" of the fleet maps).  DNA L60-L120 int16 Global affine paths, one thread: a
-  process runs at 5000 or at 3900-4000 Mcell/s (L60: 4320 / 3680, about half of the launches
-  each), and keeps its state for its lifetime, whatever batches it builds.  Every build
-  since at least 2026-12-20 does it.  NOT the cause, each tested: OpenBLAS threads (pinned to
-  1); address randomization and the hash seed (`setarch -R`, PYTHONHASHSEED=0, the same heap
-  padding: still either state from one launch to the next, so no virtual address decides
-  it); the core (pinned to each: both states on one core); a busy sibling (the host was
-  idle); the tables' size against the L2 (the same at L60, 360 KB); 4 KB pages (tables in
-  huge pages: 5340 / 4140).  Signature of the slow state (perf, the whole process):
-  instructions equal, cycles +17 %, backend-bound; `exe_activity.bound_on_stores` 2x,
-  `l2_rqsts.demand_data_rd_hit` +30 %, load STLB hits +20 %; no more 4 KB aliases, machine
-  clears, L2 misses or page walks.  The extra samples sit on the three table stores of
-  `inter_fill_affine`'s column loop.  What is left is physical placement or a per-process
-  kernel state; unexplained.  It makes one launch in four read 0.78 on these cells: judge
-  them on several launches, never one.
+  L100 cells" of the fleet maps).  Every inter-pair path / gradient cell at L60-L300, every
+  scalar type, Global and Local, DNA and protein: a process runs in a fast state or 15-25 %
+  slower (DNA L100 int16 Local paths: 5050-5150 or 3700-3950 Mcell/s; a third level,
+  4150-4300, also occurs), a fifth to a third of the launches.  Every build since at least
+  2026-12-20 does it.  Judge these cells on several launches, never one.
+  What is established (each measured, mostly 24-40 launches an arm):
+  - **The state belongs to the worker pool's memory as first allocated, not to the
+    process.**  While the buffers stay, it never changes (11 measurements a process, to 0.2 %).
+    Building new batches keeps it (the old ones kept alive or freed).  `drop_paths()`, which
+    frees the pool, only ever improves it: a slow process comes back fast (2 of 7) or at the
+    middle level (5 of 7), a fast one stays fast (11 processes, 100 drops).  After `fork()`
+    a child is slow about half the time whatever its parent was, a batch it builds itself is
+    usually fast, and the parent itself changed state after forking in 2 of 16 launches.
+  - **Not a virtual address.**  With address randomization off and the hash seed fixed both
+    states still occur; every stream of the fill (the three tables, the lanes' profile and
+    code rows, the sequences) sits at the same offset in its page in fast and slow launches;
+    no page-number feature (one region's, or the difference of two, modulo 2 .. 512)
+    separates 40 launches; the memory map has the same regions either way.
+  - **Not the tables' physical pages**: with all three in huge pages (6144 kB mapped,
+    checked in smaps) 5-6 of 40 launches are slow, as 7-8 of 40 without.
+  - **Not** page faults (0 a pass in both states), system time, the core (cpus 4, 5, 6 in both
+    states; pinned: both), speculation mitigations (`Speculation_Store_Bypass: thread
+    vulnerable`, `SpeculationIndirectBranch: conditional enabled` in both), transparent huge
+    pages (0 kB), OpenBLAS threads, a busy sibling, the tables' size against the L2 (L60:
+    360 kB).
+  - Sampled loads and stores (`perf record -d --phys-data -W`, PEBS): the same cache levels
+    per region in a slow and a fast launch (table stores 93 % L1 / 6.6 % L2 slow, 88 % / 12 %
+    fast; load latencies 5.1-5.5 in both); the pool's physical pages are fully scattered in
+    both (no two adjacent among 160).
+  - Whole-process counters in the slow state: instructions equal, cycles +17 %, backend-bound,
+    `exe_activity.bound_on_stores` 2x, `l2_rqsts.demand_data_rd_hit` +30 %, load STLB hits
+    +20 %; no more 4 KB aliases, machine clears, L2 misses or page walks.  The extra samples
+    sit on the three table stores of `inter_fill_affine`'s column loop.
+  - **The allocator's placement of the pool decides it** (30 launches an arm, slow / middle /
+    fast): default 10 / 0 / 20; one `drop_paths()` after three passes 0 / 6 / 24, three drops
+    0 / 2 / 28, six 0 / 1 / 29; every large block on the heap (`MALLOC_MMAP_THRESHOLD_=33554432`)
+    0 / 14 / 16; every block of 64 kB and more its own mapping (`MALLOC_MMAP_THRESHOLD_=65536`)
+    1 / 1 / 28, and that with three drops 8 / 0 / 22.  So tables on the heap go with the
+    middle level, fresh mappings mostly with fast or slow, and no setting removes both.
+  What that leaves: a relation between the pool's buffers that is not their offset within
+  a page, by a path I have not found.  Next: dump every pool buffer's address (not only the
+  fill's streams) in one process before and after a drop that changes its state, and compare.
+- **The inter-pair tables at staggered page offsets** (prototype, branch
+  `proto/inter-spread`, `NWGRAD_INTER_SPREAD=k`: VX at line k, VY at line 2k of their 4 KB
+  page, VM at 0; they are separate mappings and otherwise share one offset).  The int16
+  class, DNA paths, any k that separates all three: fast state +1-5 % (L100 5000 -> 5200,
+  L60 4320 -> 4550), slow state +9-10 % (3900 -> 4300); nothing at L200 and up; the two
+  states remain.  The prototype does not reach the narrowed int32 / int64 / float route's
+  tables (`w.nw.nbuf`), which is why the other classes read 1.00.  Small, and it needs
+  both table sites and a check on a 4-way L1D host before it is worth a PR.
 - **Huge pages for the inter-pair tables** (prototype, branch `proto/hugepage-small`,
   `NWGRAD_HUGEPAGE=1 NWGRAD_HUGEPAGE_MIN_KB=128`): the same cell's fast state 5000 -> 5340
   (+6.5 %; a heap on huge pages via glibc tunables: 5540).  Load STLB hits are 4e7 a run
