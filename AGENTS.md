@@ -5047,9 +5047,18 @@ groups the bound is therefore the band's own budget (`band_share_(level, wide)` 
 wherever the band holds at all it beats them 2-5x, and on unrelated pairs, where it
 declines, the two tie (17400 / 17600).
 
-Not done: Local (int16 linear Local at L560-L1000 reads 17000-17700 shared with the cap
-off against 13800-15100 by default, AVX2, both fixtures: `score_small_local` is one value
-for both gap models and its affine limit holds linear back); the streaming `align()`
+**Local was checked and left alone.** On batches of exactly equal lengths int16 linear Local
+read 17000-17700 shared (the cap off) against 13800-15100 by default at L560-L1000, which
+looked like a cap set too low. `tools/gate_sweep_dna.py` on realistic shapes (lengths +-10 %,
+22 x L, mixed miRNA + DNA, wide; int16 and int32, both gap models, 1 and 6 threads, related
+and unrelated; 624 cells) says otherwise: shared / own is 1.06-1.08 at L200, 0.95-0.97 at
+L250, 0.82-0.91 at L300-L500 and 0.51-0.76 at L700-L1000 (the mixed batch 0.52-0.75 from
+L300), and of the caps 41000 / 100000 / 250000 / 1 M the present 41000 is the best
+(geomean of arm / better arm: 1.000, 0.997, 0.969, 0.896 linear; 1.007, 0.989, 0.950, 0.923
+affine). Equal lengths fill every lane of every group; nothing else does. **A cap is
+measured on ragged batches**, which is what the December sweep did and I had not.
+
+Not done: the streaming `align()`
 (its plan has no band probe for integers, so it keeps the traceback rule, which is what
 sends its close pairs to the band); a real int32 score cap for AVX-512.
 

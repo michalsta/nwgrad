@@ -628,10 +628,7 @@ several threads.
   (AGENTS.md "Float narrowing, second round"): 5 %-divergent affine pairs at ~L320 run the
   band at 0.89-0.90 of the int16 groups (a share bound that tightens under ~L400 would fix
   it); the integer classes took the rule the same day (AGENTS.md "Integer Global score
-  plans"), which leaves: int16 LINEAR Local on AVX2 held back by the affine Local cap
-  (shared 17000-17700 against 13800-15100 at L560-L1000; `score_small_local` needs a
-  linear twin and a sweep from L200 with the mixed miRNA + DNA batch that sank the last
-  raise); the streaming `align()` plan (no integer band probe, the traceback rule kept);
+  plans"), which leaves (Local was swept and its cap confirmed): the streaming `align()` plan (no integer band probe, the traceback rule kept);
   AVX-512's int32 groups, uncapped and slower than own fills from ~L900 (8100-10400
   affine) -- a cap would replace the traceback rule that now stands in for one; AVX-512's bounds (0.095 /
   0.095) come from a model fitted to one sweep made with AVX2's bounds, not from a sweep
