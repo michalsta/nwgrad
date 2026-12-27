@@ -629,7 +629,7 @@ several threads.
   band at 0.89-0.90 of the int16 groups (a share bound that tightens under ~L400 would fix
   it); the integer classes still use the length rule alone and lose 0.69-0.93 on DNA
   affine Global L520-L650 at 10 % divergence and beyond (own 10400-14000 against the
-  groups' 15100), where this share rule would serve them too; AVX-512's bounds (0.11 /
+  groups' 15100), where this share rule would serve them too; AVX-512's bounds (0.095 /
   0.095) come from a model fitted to one sweep made with AVX2's bounds, not from a sweep
   of the band's share itself as AVX2's do.
 

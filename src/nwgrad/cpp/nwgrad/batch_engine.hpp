@@ -3161,10 +3161,10 @@ private:
             // L320-L400 (2-5 % divergence, band / groups: linear 18700-24200 / 31000, affine
             // 13300 / 19400) and won only where the share is ~0.09 (2 % at L520 affine 24500 /
             // 18300, L600 linear 36700 / 31300).  The band's speed is about a constant over its
-            // share (AVX-512 linear ~3300 / share, affine ~2200 / share): 0.095 and 0.11.
+            // share (AVX-512 linear ~3300 / share, affine ~2200 / share), and 0.11 for affine still lost at 5 % L520 (15700-17600 / 19000): 0.095 for both.
             // SSE: int16's score caps end under band_min_len, so the question never comes up.
             static constexpr double kFloatBandShareAffine = 0.20, kFloatBandShareLinear = 0.16;
-            [[maybe_unused]] static constexpr double kFloatBandShareAffine512 = 0.11, kFloatBandShareLinear512 = 0.095;
+            [[maybe_unused]] static constexpr double kFloatBandShareAffine512 = 0.095, kFloatBandShareLinear512 = 0.095;
             double fshare = GM == GapModel::Affine ? kFloatBandShareAffine : kFloatBandShareLinear;
 #if !(defined(__aarch64__) || defined(_M_ARM64))
             if (KN.level == static_cast<int>(SimdLevel::Avx512))

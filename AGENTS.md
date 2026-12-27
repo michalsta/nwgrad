@@ -4952,7 +4952,8 @@ lengths), because the band's speed is the data's.
   (0.60-0.62), L400 0.77, L320 affine 0.69. (On AVX-512 #94 was no regression at all: the
   pre-#94 float plan did not reach the band there, 4400-8800.) The band still wins for long
   close pairs (2 % L520 affine 24500 / 18300, L600 linear 36700 / 31300). Its speed is about
-  a constant over its share, which gives AVX-512's bounds: 0.11 (affine), 0.095 (linear).
+  a constant over its share, which gives AVX-512's bound: 0.095 for both (0.11 for affine still
+  lost 0.83-0.92 at 5 % L520).
   SSE: int16's score caps end below `band_min_len`, so the question never comes up.
   Lesson, again: a routing rule set on one level is timed on the others before it merges.
 - Paths were not affected: a Global own fill tries the band before it narrows, and the
