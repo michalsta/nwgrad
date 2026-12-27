@@ -4946,6 +4946,15 @@ lengths), because the band's speed is the data's.
   | 19816 | 35202; 10 % L400 linear 13479 | 19367 | 20028; unrelated L400 affine 5208 | 15008
   | 15096. Worst: 5 % L320 affine 0.89-0.90 (a short band's fixed costs: 13200 against the
   groups' 14800), the rest >= 0.92.
+- **The bound is per level**, because the groups' speed is: AVX-512 runs them in 32 lanes
+  (solace: affine 18500, linear 31000 Mcell/s), and with AVX2's bounds the rule LOST there
+  where #94 had been fine -- 2-5 %-divergent pairs at L320 linear 18700-19100 against 31000
+  (0.60-0.62), L400 0.77, L320 affine 0.69. (On AVX-512 #94 was no regression at all: the
+  pre-#94 float plan did not reach the band there, 4400-8800.) The band still wins for long
+  close pairs (2 % L520 affine 24500 / 18300, L600 linear 36700 / 31300). Its speed is about
+  a constant over its share, which gives AVX-512's bounds: 0.11 (affine), 0.095 (linear).
+  SSE: int16's score caps end below `band_min_len`, so the question never comes up.
+  Lesson, again: a routing rule set on one level is timed on the others before it merges.
 - Paths were not affected: a Global own fill tries the band before it narrows, and the
   pairs short enough for a path group were on the floating shared fill before #94 too.
 
@@ -4960,7 +4969,8 @@ nighthaven AVX2, 1 thread, score-only, protein, new / old: float32 affine L70 1.
 1.33-1.37, L100 1.18-1.25, L140 1.05-1.11 (then with the linear fix below L200 1.16-1.17,
 L300 1.09, L450 1.04); double the same or better (L60 1.53-1.57). DNA 0.97-1.01. Paths 0.99-
 1.07 (untouched). solace AVX-512: L70-L80 1.16-1.32 (double), L120 1.20-1.24, L140 1.12-
-1.20, L200 1.12-1.14, L300 1.07-1.08.
+1.20, L200 1.12-1.14, L300 1.07-1.08; the standard 56 cells there, narrowing off -> this
+head: float32 score-only median 1.87 (it was 1.70 at #94), double 3.24 (3.03).
 - The shared float kernel's hand-over to the own score moved with it
   (`float_shared_score_cells_`): AVX2 float32 3100 cells / double 1300, SSE 2000 / 0, AVX-512
   8000 / 3100 (the sweeps are at the function).
