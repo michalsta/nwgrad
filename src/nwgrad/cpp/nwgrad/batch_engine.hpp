@@ -146,9 +146,10 @@ struct InterScoreGate {
     size_t nalpha; bool affine, local, single; int level;
     bool int8;   // an integer pass: a pair of both lengths <= 127 may join an int8 group
     size_t cut_cells;   // inter_plan_cut cuts a refused group of more cells than this (SIZE_MAX: none)
-    bool big = false;   // ... and a PASSING group of more than one thread's share (2 cut_cells).  Off
-                        // while the pass's score gate is overridden: the override then decides alone,
-                        // as the sweeps' shared arm and the plan tests expect.
+    size_t big_cells = SIZE_MAX;   // ... and a PASSING group of more cells than this: one CORE's share
+                        // of the batch.  SIZE_MAX (never) while the pass's score gate is overridden:
+                        // the override then decides alone, as the sweeps' shared arm and the plan
+                        // tests expect.
 };
 // The groups of one pass (T's, or the narrow NI's): tiles (inter_group_tiles), and for
 // score only the score gate's old routing kept (gate: the pass's inter_score_ok, or none
@@ -220,22 +221,26 @@ inline double inter_big_cut_shares() noexcept {
                 return false;
         return true;
     };
-    // A group that PASSES the gate but holds more cells than one thread's share of the batch
-    // (2 cut_cells) is cut too: a group is one task, and a call lasts at least as long as
-    // its longest task.  Its pairs' own fills cost ~1.4x the group's lanes (int16 affine,
+    // A group that PASSES the gate but holds more cells than one core's share of the batch
+    // (gate.big_cells) is cut too: a group is one task, and a call lasts at least as long as
+    // its longest task.  The threshold swept (nighthaven AVX2, tools/bench_group_cut.py: 64
+    // cells a type of batch shape x size 16..640 pairs x L300-800, int16 and float32, best of
+    // two rounds; speed / best arm, geomean and worst, 6 threads): never 0.86, 0.35; one
+    // share 0.98, 0.87 (0.81 float32); 1.5 shares 0.98, 0.76; two 0.96, 0.58; three 0.92,
+    // 0.47.  Against the build before: one share 1.20 (int16) / 1.26 (float32), worst 0.87.  Its pairs' own fills cost ~1.4x the group's lanes (int16 affine,
     // AVX2: 11000 against 15000 Mcell/s) but spread over the threads.  Until 2026-12-27 a
     // rule about tracebacks (BatchEngine::inter_eligible_) did this by accident for int16
     // Global pairs of 513 rows and more; without either, a mixed batch (half miRNA, half
     // DNA of 300-835 residues, 320 pairs, 6 threads) ran at 0.63 of that.
     auto big = [&](const std::vector<InterKey>& v, size_t g, size_t e) {
-        if (!gate.big || gate.cut_cells == SIZE_MAX || gate.cut_cells > SIZE_MAX / 2 || e - g < 2) return false;
+        if (gate.big_cells == SIZE_MAX || e - g < 2) return false;
         size_t cells = 0;
         for (size_t k = g; k < e; ++k) {
             if (gate.int8 && std::max(v[k].len_a, v[k].len_b) <= 127) return false;   // (ensure_plan8_ moves whole groups)
             cells += (v[k].len_a + 1) * (v[k].len_b + 1);
         }
         const double shares = inter_big_cut_shares();
-        return shares > 0.0 && static_cast<double>(cells) > shares * 2.0 * static_cast<double>(gate.cut_cells);
+        return shares > 0.0 && static_cast<double>(cells) > shares * static_cast<double>(gate.big_cells);
     };
     const size_t tile = inter_group_tiles(keys.size(), W);
     elig.reserve(elig.size() + keys.size());
@@ -3182,11 +3187,14 @@ private:
             return dst;
         }
         // inter_plan_cut: a refused group past half a thread's share of the batch's cells is cut
-        size_t cut = SIZE_MAX;
+        // ... and a passing one past one core's share (two hyperthreads of a core split it:
+        // six groups on 12 threads of 6 cores are best left whole).
+        size_t cut = SIZE_MAX, big = SIZE_MAX;
         if (threads > 1) {
             size_t cells = 0;
             for (size_t i = 0; i < N; ++i) cells += (len_a(i) + 1) * (len_b(i) + 1);
             cut = cells / (2 * static_cast<size_t>(threads));
+            if (big_cut_ok_()) big = cells / static_cast<size_t>(std::max(threads_cores(threads), 1));
         }
         using Key = InterKey;
         auto by_len = [](const Key& x, const Key& y) {
@@ -3277,7 +3285,7 @@ private:
             inter_plan_cut(nkeys, static_cast<size_t>(KN.template of<NI>().inter_w),
                            InterScoreGate{(rows && KN.template of<NI>().inter_score) ? &inter_score_ok<NI> : nullptr,
                                           static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
-                                          s_.n_threads == 1, P.nbackend, true, cut, big_cut_ok_()},
+                                          s_.n_threads == 1, P.nbackend, true, cut, big},
                            P.nelig, P.ngroups, own_narrows ? P.other : rest, P.other);
             back = std::move(rest);
         } else {
@@ -3329,7 +3337,7 @@ private:
         inter_plan_cut(keys, static_cast<size_t>(inter_w_(K)),
                        InterScoreGate{(rows && has_inter_score_(K) && linear_fill_ok_(K)) ? &inter_score_ok<T> : nullptr,
                                       static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
-                                      s_.n_threads == 1, P.backend, nw_is_int<T>, cut, big_cut_ok_()},
+                                      s_.n_threads == 1, P.backend, nw_is_int<T>, cut, big},
                        P.elig, P.groups, P.other, P.other);
         dst = std::move(P);
         return dst;

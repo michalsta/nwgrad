@@ -5043,9 +5043,11 @@ sent int32 pairs that int16 cannot hold into int32 groups, which AVX-512 runs un
 (0.45, 0.30), unrelated L900-L1500 0.87-0.95. Hence int16 lanes only. The same sweep showed
 the old default's own hole there: close LINEAR int32 pairs past int16's reach sat in int32
 groups at 15500 where the band runs 58000 (2 % L900) to 90600 (L1500). For wide-lane
-groups the bound is therefore the band's own budget (`band_share_(level, wide)` = 0.5):
-wherever the band holds at all it beats them 2-5x, and on unrelated pairs, where it
-declines, the two tie (17400 / 17600).
+groups the bound was first the band's own budget (0.5), which was too generous on the short
+side: 10 % + 6 % divergent L320 / L400 linear ran a band over ~40 % of the table at 8500 /
+10200 where the int32 groups gave 12400 / 12600 (0.68, 0.81). The bound is the band's speed
+over the groups' (`band_share_(level, wide)`): 0.25 on AVX-512, 0.45 elsewhere (wide groups
+are rare off AVX-512, their caps end them early, and slower: AVX2 int32 linear 6600).
 
 **Local was checked and left alone.** On batches of exactly equal lengths int16 linear Local
 read 17000-17700 shared (the cap off) against 13800-15100 by default at L560-L1000, which
@@ -5057,6 +5059,48 @@ L300), and of the caps 41000 / 100000 / 250000 / 1 M the present 41000 is the be
 (geomean of arm / better arm: 1.000, 0.997, 0.969, 0.896 linear; 1.007, 0.989, 0.950, 0.923
 affine). Equal lengths fill every lane of every group; nothing else does. **A cap is
 measured on ragged batches**, which is what the December sweep did and I had not.
+
+**Without the traceback rule the plan needed a scheduling rule** (same day). A group is one
+task: W pairs on one thread, however many threads the call has. The rule had been cutting
+int16 Global pairs past 512 rows into own-fill tasks by accident, and on ragged batches at
+6 threads its removal alone cost: the mixed batch (half miRNA, half DNA of 300-835 residues,
+320 pairs, +1 / -1, 2 + k) 71100 -> 45100 Mcell/s (0.63), L620 0.69, +-10 % and wide L500
+0.88-0.90 (20 groups for 6 threads). Two changes in `score_only_` / `inter_plan_cut`:
+- the workers take the groups **longest first** (the plan sorts them by length; the tail of
+  a call used to be its longest group);
+- a group that passes the gate but holds more than **one core's share** of the batch's
+  cells (`InterScoreGate::big_cells` = cells / min(threads, physical cores)) is cut into
+  one task a pair, as a refused group past half a share always was. Not at one thread,
+  not when a pair of it could take the int8 tier, not under a score-gate override (the
+  override then decides alone). `tools/bench_group_cut.py` swept the threshold through
+  `NWGRAD_BIG_CUT_SHARES` (a measuring switch; 0 = never): 64 cells a type of shape x 16-640
+  pairs x L300-800, int16 and float32, best of two rounds, speed / best arm, geomean and
+  worst, 6 threads: never 0.86, 0.35; **one share 0.98, 0.87**; 1.5 shares 0.98, 0.76; two
+  0.96, 0.58; three 0.92, 0.47. A batch of 16-32 long pairs was the worst of it: sq L500
+  n = 16 affine 12600 uncut, 29900 cut. Counted by threads instead of cores, 12 threads
+  on 6 cores lost 0.77-0.81 at L300 n = 96 (six groups already fill six cores).
+With both, 6 threads: the mixed batch L500 0.98 of the old build, L620 1.05, L700-L1250
+1.04-1.10; `sq` L500 0.91-0.92 (its 20 groups stay whole, each under a share), L620-L1000
+1.02-1.22.
+
+**The AVX2 int16 Global LINEAR score cap went 1.6 M -> 600000** on the same sweeps
+(`score_small_global_lin`; int32 follows through its int16 groups). The own fill has gained
+the band and the proving tier since the cap was set, and they take related pairs: shared /
+own at L500 1.22 / 0.98 (alt / small-step parameters), L620 1.05 / 0.96, L800 0.88 / 0.86,
+L1000 0.75 / 0.71, and 0.57 / 0.54 at L1000 on 6 threads; unrelated pairs still favour
+the groups to L1000 (1.3 at L620, 1.09 at L1000). Cap / better arm, geomean over 216 cells
+at 1 | 6 threads: 250000 0.972 | 0.999, 400000 0.991 | 1.011, 600000 0.995 | 1.006, 1 M
+0.981 | 0.984, 1.6 M 0.947 | 0.919 (worst 0.54). What it costs: unrelated L800-L1000 at one
+thread, 0.84-0.88 of before. What it buys: 6 threads linear, new / old geomean 1.28-1.31
+(to 2.5x) on the non-unit-cost problems.
+
+The whole of it against the build before (nighthaven AVX2, `gate_sweep_dna.py`, 480 cells:
+3 problems x 3 shapes x L400-L1000 x int16 / int32, related and unrelated), new / old
+geomean: 1 thread affine 1.05 / 1.02 / 1.08 (fleet / alt / small-step parameters), linear
+1.00 / 1.05 / 1.07; 6 threads affine 1.03 / 0.99 / 1.03, linear 1.00 / 1.28 / 1.31. Lowest
+cells: 0.84-0.88 (the unrelated linear ones above), 0.90-0.93 at 6 threads `sq` / `wide`
+L500. Default / better arm: int16 linear 0.904 -> 0.995, int32 linear 0.904 -> 0.997, affine
+1.00 -> 1.006.
 
 Not done: the streaming `align()`
 (its plan has no band probe for integers, so it keeps the traceback rule, which is what

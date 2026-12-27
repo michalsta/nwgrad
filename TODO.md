@@ -623,14 +623,25 @@ several threads.
   small batch of long pairs in int16 groups gives the workers fewer tasks than pairs -- DNA
   L600 linear Global score-only, 120 pairs, 6 threads on nighthaven: 0.76 of the float
   batch's own scores (1.10 at 1 thread). True of the integer classes since they had groups;
-  `inter_plan_cut` splits only GATED groups by a thread's share. A rule on the share of
-  every score-only group past ~2^17 cells a pair would cover both. (7) The band-first rule
+  `inter_plan_cut` split only GATED groups by a thread's share. DONE 2026-12-27 for groups
+  past one core's share, with the groups taken longest first (AGENTS.md "Integer Global
+  score plans"); left: batches whose groups are each UNDER a share but too few for the
+  threads (20 groups on 6 threads, +-10 % L500: 0.91-0.92 of own-fill tasks) -- demoting the
+  remainder groups, or work stealing inside a group, would be the next step; and at 12
+  threads on 6 cores the mixed / wide batches want a finer cut than whole cores' shares
+  (one share by threads gained 1.3x there and lost 0.8 on uniform L300). (7) The band-first rule
   (AGENTS.md "Float narrowing, second round"): 5 %-divergent affine pairs at ~L320 run the
   band at 0.89-0.90 of the int16 groups (a share bound that tightens under ~L400 would fix
   it); the integer classes took the rule the same day (AGENTS.md "Integer Global score
   plans"), which leaves (Local was swept and its cap confirmed): the streaming `align()` plan (no integer band probe, the traceback rule kept);
   AVX-512's int32 groups, uncapped and slower than own fills from ~L900 (8100-10400
-  affine) -- a cap would replace the traceback rule that now stands in for one; AVX-512's bounds (0.095 /
+  affine) -- a cap would replace the traceback rule that now stands in for one; AVX-512 Glocal linear int32 pairs past int16's reach sit in int32
+  groups at 15500 in every build (no band there); the AVX2 int16 Global linear cap (600000)
+  gives up 12-16 % on UNRELATED pairs at L800-L1000 on one thread to gain on related ones
+  -- a cap that knew the pairs' divergence (the band probe's verdict) would keep both;
+  AVX-512's int16 Global linear cap is unswept on ragged batches (its old default read
+  0.75 / 0.62 of the better arm at 8 threads, int16 / int32, before the scheduling rule);
+  AVX-512's bounds (0.095 /
   0.095) come from a model fitted to one sweep made with AVX2's bounds, not from a sweep
   of the band's share itself as AVX2's do.
 
