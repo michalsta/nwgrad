@@ -5128,6 +5128,18 @@ Unrelated pairs favour the groups to ~L1000 (1.39 at L300, 1.03 at L1000). Cap /
 arm, geomean over 32 cells (worst): 150000 0.989 (0.85), 250000 0.992 (0.89), 400000
 0.968, 1 M 0.881, the 4 M before 0.777 (0.46). Affine shows no such gap.
 
+**The int64 class contradicted it, and the cause was the band's lane width.** The same
+row serves an int64 batch's narrow (int32-lane) groups, and there the cap read 0.54 of
+before (L620 0.28): an int64 pair's OWN fill ran 3500 Mcell/s where the int32 class's ran
+18700. The adaptive band runs int16 lanes where the values fit and otherwise the lanes
+of the block's own type, so an int64 problem past int16 got the band in 64-bit lanes --
+slower than no band at all (the problem with `NWGRAD_BAND=0`, narrowed to int32 by
+`narrow_score_`: 11500; AVX2: 4900 with the band, 5150 without, int32 class 9300).
+`Aligner::band_call_` now hands an int64 problem that passes int32's quarter rule to the
+band as an int32 problem (the block copied to int32, `tkind` 3): the same integers at
+either width, so the same fills, proof and walk. Scores, paths and gradients; every
+level. (The planner's probe, `band_probe_`, still asks in the batch's own type.)
+
 Not done: the streaming `align()`
 (its plan has no band probe for integers, so it keeps the traceback rule, which is what
 sends its close pairs to the band); a real int32 score cap for AVX-512.

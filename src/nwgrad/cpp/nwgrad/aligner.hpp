@@ -1576,6 +1576,25 @@ struct Aligner {
         q.a = a_idx_.data(); q.m = m_;
         q.b = b_idx_.data(); q.n = n_;
         q.blk = blkT_; q.tkind = kBandTkind; q.nalpha = nalpha_;
+        // An int64 problem that int32 holds asks as an int32 one.  The band runs int16 lanes
+        // where the values fit them and the block's own type otherwise, and 64-bit lanes are
+        // the slow ones: with parameters past int16 (DNA 600 / -900, gaps 600) the int64-lane
+        // band ran at 3500 Mcell/s on AVX-512 and 4900 on AVX2 where the problem with the
+        // band off (narrowed to int32 by narrow_score_) ran 11500 / 5150 and the int32 class,
+        // on its int32-lane band, 18700 / 9300 (solace, nighthaven, related L620, linear score,
+        // 2026-12-27).  Exact: under int32's quarter rule every reachable value is the same
+        // integer at either width, so the fills, the proof and the walk are the int32
+        // problem's, which is this one.
+        if constexpr (std::is_same_v<T, std::int64_t>) {
+            NwIntBound<std::int32_t> nb;
+            if (nw_int_bound_narrow(ib_, nb) && nw_int_bound_check<std::int32_t, false, false>(nb, m_, n_) == 0) {
+                static thread_local std::vector<std::int32_t> blk32;
+                const std::size_t nn = static_cast<std::size_t>(nalpha_) * nalpha_;
+                blk32.resize(nn);
+                for (std::size_t k = 0; k < nn; ++k) blk32[k] = static_cast<std::int32_t>(blkT_[k]);
+                q.blk = blk32.data(); q.tkind = 3;
+            }
+        }
         q.go_a = params_->gap_open_a; q.ge_a = params_->gap_extend_a;
         q.go_b = params_->gap_open_b; q.ge_b = params_->gap_extend_b;
         q.linear = GM == GapModel::Linear; q.backend = backend; q.mode = mode;
