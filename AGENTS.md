@@ -5169,6 +5169,16 @@ not the floating kernels. `tools/gate_sweep_dna.py --probs frac` (DNA 0.74 / -1.
   cannot join an int16 group and fell through to the floating groups, while its own score
   still narrows. DNA +2 / -3 with 5 + 2k from ~L550: groups / own 0.43-0.57 on both levels.
   Now its own fill (Global, score only, alphabets up to 8, x86).
+- **Integral parameters, a pair the int16 groups left** (`float_shared_small_cells_`; the
+  small-alphabet twin of `float_shared_score_cells_`): too few pairs of one length to fill
+  an int16 group -- any small batch -- and the pairs fell through to a floating group at
+  every size, in every mode. Batches of 3/4 of the float lanes, exact L x L, floating group
+  / own narrowed score: AVX2 float32 Global L80 0.76-0.85, L200 0.40-0.44, double L100
+  0.35-0.38, L200 0.22; AVX-512 float32 L100 0.82 affine, L200 0.48, L300 0.32-0.39 (Local
+  0.37-0.40), double L300 0.16-0.20; SSE4 0.57-0.78 at L40 falling to 0.34. Now the pair runs
+  alone past a cap per level, type, gap model and mode (1000-16000 cells; the crossovers are
+  at the function). After, nighthaven AVX2, same batches, default / own: 0.98-1.00 from L80,
+  the floating group kept (and ahead, 1.02-1.64) at L40-L60; double 0.96-1.00.
 Ragged sweep (352 cells, float32, three parameter sets, related and unrelated, scores equal
 across arms), new / before, geomean (range). solace AVX-512, 1 thread: linear 1.28-1.47 (0.97
 - 8.4), affine integral 1.28-1.66 (to 5.6), affine non-integral 1.08 (0.82-2.3); 8 threads

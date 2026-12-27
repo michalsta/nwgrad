@@ -156,6 +156,10 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   integral parameters, a pair too long for 16-bit groups runs its own (narrowed) score
   instead of a floating group. Ragged batches: 1.07-1.64x on AVX-512, 1.0-1.17x on AVX2,
   single cells to 8x. Results unchanged.
+- Small float32 / double score-only batches with integral parameters (fewer pairs of one
+  length than a 16-bit group holds): the pairs run their own narrowed score instead of a
+  floating group, in every mode -- 1.2-2.5x from about 100 residues at float32, up to 5x
+  at double. Results unchanged.
 - AVX-512, int64 score-only batches: a pair that 32 bits hold no longer runs in 64-bit
   shared groups when it finds no 32-bit one (mixed batches with a few long pairs: 5-7x).
 - Score-only batches on several threads: a shared group that holds more than one thread's
