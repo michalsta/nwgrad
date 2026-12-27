@@ -2912,7 +2912,8 @@ private:
     // The band rule's inputs, a key of the score-only plans (floating T, Global; else 0):
     // band_global and band_min_len move no gate epoch, and set_params() may change the signs.
     int band_plan_key_() const {
-        if constexpr (AM == AlignMode::Global && std::is_floating_point_v<T>) {
+        // (every type: the integer plans ask the band too, band_share_on_)
+        if constexpr (AM == AlignMode::Global) {
             if (!params_ || !band_batch_ok_(params_->p, tracked_)) return 1;
             return 2 + band_mode() + 3 * std::min(band_min_len(), 1 << 20);
         } else return 0;
