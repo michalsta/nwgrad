@@ -46,6 +46,9 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   `hirschberg_pmax` below 1000 rows there). Scores are identical; where alignments tie the
   path is now `traceback="pointers"`' one. 1.16-1.85x on DNA, 1.38-1.58x on protein, and
   the adaptive band can now serve such pairs (to 3x).
+- **int16 Global `traceback="auto"` on AVX-512 runs Pointers at 513-1299 rows and Grid
+  from 1300** (it kept `hirschberg_pmax` below 2500 rows). Scores are identical; where
+  alignments tie the path is now `traceback="pointers"`' one. 1.5-2.0x.
 - **`traceback="auto"` now gives the exact optimum, Pointers' path, for affine
   alignments in float32 and float64.** Long pairs now run the new `"grid"` traceback
   (below). Local pairs of up to 2²⁵ cells (about 5800 × 5800) run as `"pointers"`,
@@ -226,8 +229,10 @@ M1 (NEON). All builds use release-wheel compiler flags.
   (AVX2) and 0.67–0.75 (M1).
 - **Soft gradients of short pairs** (the shared soft pass, alphabets of up to 8 letters):
   the per-letter masks are applied with one AND where each cost a compare and a blend, and
-  built several columns at a time on x86. A soft training step on 22 x 50 pairs takes
-  0.87–0.94× the time on AVX2 and 0.94–0.98× at SSE4. Results are bit-identical.
+  built several columns at a time on x86; its backward loop no longer carries the
+  posterior guide's state when no guide is asked for. A soft training step on 22 x 50
+  pairs takes 0.74–0.87× the time on AVX2 and 0.92–0.97× at SSE4. The loop change moves
+  soft results in the last bits on CPUs with FMA (within the soft path's tolerance).
 - **Wheel compiler (gcc) codegen fixes:** over 116 protein cells on AVX2, geometric
   mean speed 1.04×. Integer score-only gained 14–20 %.
 

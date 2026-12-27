@@ -1557,11 +1557,26 @@ really takes (`test_tracked_long_global_float32_pairs_run_their_own_fill`).  fuz
   (L600 paths 4409 against 3434, 11322 with the band). **Paths change at ties** for int16
   Global `auto` at 513-999 rows on AVX2 (in the measurement 0-3 pairs in 40 had another
   cigar; scores identical): Grid's, i.e. `traceback="pointers"`' path.
-  **TODO (when PR #45's striped Grid base case and this gate are both on main):** drop the
-  AVX-512 int16 Global floor (`kInt16GridMinRows512`) from 2500 to ~1500 rows: with the
-  striped base, solace measured Grid / pmax L1500 0.55 / 0.54, L2048 0.48 / 0.45.
+  **AVX-512 int16 Global `auto`: Pointers to 1299 rows, Grid from 1300** (2026-12-26;
+  `kInt16GridMinRows512` 2500 -> 1300, `int16_ptr_below_grid`, `run_tb_`). It had kept
+  `hirschberg_pmax` below 2500 rows, the slowest of the three there. solace, int16 class,
+  affine Global paths, own fills, band off, Mcell/s, pmax / Grid / Pointers, 1 thread: DNA
+  L1000 3967 / 3157 / 5987, L1100 3324 / 4768 / 6046, L1200 3440 / 6158 / 5818, L1300 3502 /
+  6358 / 5864, L1500 3661 / 6927 / 5939, L1700 3749 / 6956 / 5733; protein L1000 3364 /
+  3059 / 5962, L1200 2829 / 5337 / 5786, L1300 2916 / 5594 / 5839, L1400 3012 / 5841 / 5858,
+  L1500 3102 / 6271 / 5887; 8 threads the same order (DNA L1300 21072 / 37290 / 34899,
+  protein L1300 17512 / 33507 / 34392, L1500 18729 / 35252 / 34855).  So Pointers wins to
+  ~L1200 (DNA) / ~L1400 (protein) and Grid after; 1300 gives up 4 % on protein L1300 and
+  nothing on DNA.  Pointers below the floor (513-1299 rows; at most 1.7 MB of codes a
+  thread) is 1.5-1.8x pmax, Grid above it 1.8-2.0x.  Both give `traceback="pointers"`'
+  path, so at ties the path differs from before (scores identical), as on AVX2.
+  `auto` on the build with the rule, old -> new (same run): 1 thread DNA L600 4235 -> 6056,
+  L1100 3333 -> 5977, L1350 3546 -> 6388, L2000 3887 -> 8191, L2400 3652 -> 7650 (L2600,
+  Grid already: 7354 / 7340); protein L600 2759 -> 5567, L1350 2964 -> 5463, L2000 3385 ->
+  7397; 8 threads DNA L900 23510 -> 36057, L2000 24110 -> 47116, protein L2000 21021 -> 45053.
+  Tests at avx512 (grid, integer, int16 long, traceback modes, band, Hirschberg): 756 passed.
   **Release note: int16 Global / Glocal `traceback="auto"` paths may change at ties** (past
-  512 rows; AVX-512 Global from 2500, Glocal from 600; AVX2 Global from 1000 until 2026-12-26, then from 512 too): they are now Grid's, i.e. `traceback="pointers"`' path, not
+  512 rows; AVX-512 Glocal from 600, Global from 2500 until 2026-12-26, then from 512 too; AVX2 Global from 1000 until 2026-12-26, then from 512 too): they are now Grid's, i.e. `traceback="pointers"`' path, not
   hirschberg_pmax's. Scores are identical. Seen in the sse4 sweep: Global DNA L600 and L3000,
   Glocal DNA L600 / L1000 / L3000 cigars differ from main's; protein L600-2000 unchanged.
 - **Local, one pass** (same branch): with every gap parameter >= 0 and a top level above the
@@ -5092,6 +5107,38 @@ AVX-512 (16 float32 lanes take the blocks too) and NEON (blocks off, the ANDs ap
 `tests/Python/test_soft_mask_blocks.py` (every B length around a block edge, uniform and
 ragged groups, tracked, each level, against the pair's own pass); a planted wrong letter
 past the first block fails every case that takes the blocks.
+
+**The shared soft pass's backward loops (branch `perf/soft-loops`, 2026-12-25; moves soft
+results in the last bits at FMA levels).**  The backward column loop tested three things
+that do not change along a row: whether the posterior guide is wanted (`post`), whether
+this is the last column (Global's seed), and whether the alphabet is large (`big`).  The
+guide's three running vectors were therefore live through the loop, and at AVX2's 16
+registers gcc held two of the four per-letter sums on the stack: a load, an add and a
+store per column each (20 stack references in a 75-instruction loop, 5 branches).  They
+are compile-time flags of the cell now (`cellc(j, Pc, Lc)`; linear `col(j, Lc, Zc)` with
+column 0 peeled as well), the column loop instantiated per case.  Every lambda involved is
+`always_inline`: gcc left `cellc` out of line for its cold callers at first, and a closure
+called out of line has its by-reference captures in memory in the hot loop too.
+Results: equal to main's at the SSE levels (cudak, 864 hashed configurations); at AVX2
+480 of 1152 differ in the last bits, because a product that the guide's code and a sum
+shared (`fY[j] * y`) has one use once the guide leaves the loop, and gcc then contracts
+it into the sum's FMA.  Inside the soft path's contract (not bit-exact, tolerance-tested),
+but a change of results, so kept apart from the masks' PR.
+nighthaven, the step, new / main (same harness; with the masks' changes; control 0.985-1.037):
+
+| step | AVX2, 1 thread | AVX2, 6 threads | sse4 level, 1 thread |
+|---|---|---|---|
+| untracked local affine float32 | 0.851 | 0.868 | 0.926 |
+| untracked global affine float32 | 0.843 | 0.874 | 0.921 |
+| untracked glocal linear float32 | 0.804 | 0.817 | 0.950 |
+| untracked local linear float32 | 0.816 | 0.825 | 0.950 |
+| untracked local affine double | 0.838 | 0.833 | 0.954 |
+| untracked glocal linear double | 0.736 | 0.748 | 0.974 |
+| tracked glocal linear float32 | 0.872 | 0.908 | 0.967 |
+| tracked local affine float32 | 0.861 | 0.898 | 0.950 |
+
+Local affine float32, a pair: instructions 25309 (main) -> 23705 (masks) -> 21409, cycles
+7035 -> 6440 -> 5913; glocal linear float32 18298 -> 17036 -> 15669 and 5178 -> 4679 -> 4232.
 
 **Measured — Manakov** (`tools/bench_soft.py`, 100k pairs of `manakov_fit_rc.tsv` sampled
 with seed 0, DiscrimAlign's fitted local DNA matrix, affine gaps 1.0/0.5, linear 1.2147,
