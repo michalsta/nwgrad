@@ -662,11 +662,39 @@ several threads.
   loses on double linear Global scores at L300-L500 (0.88-0.93 of band off) and nowhere
   else. (2) The float
   narrow route for score-only calls: find why linear L150-L300 reads 0.75-0.88 with it on
-  (`nprobe.py`-style: default vs striped, NWGRAD_FLOAT_NARROW 0 / 1) -- the suspect is the
-  narrowed own score missing a tier the float route's own kernel has. (3) Integral-parameter
+  (`nprobe.py`-style: default vs striped, NWGRAD_FLOAT_NARROW 0 / 1).  Read from the code
+  afterwards, untested: `float_score_narrow_` hands a linear pair to the int32 class's
+  `narrow_score_`, which on AArch64 still sets `job.linear = lin && score_linear_env()`,
+  i.e. the zero-open AFFINE kernel (x86 took the one-row kernel on 2026-12-26: 0.79-0.86
+  there too).  The numbers fit: narrowed own = 0.75-0.77 of the float route's own at
+  L150-L300, affine never lost.  So either give AArch64 the one-row kernel in
+  `narrow_score_` (its int16 skip window, n 81-104, was measured against the affine route
+  and needs re-reading), or keep `float_score_narrow_` off for linear there; then turn
+  `nw_float_narrow_rows_on` on. (3) Integral-parameter
   float32 score-only batches: the own fill beats the 4-lane float groups from L60 (0.28-0.39
   at L200-L300); (2) would answer it. (4) int64 with wide parameters gained 1.36-1.43 from the
   band's int32 lanes there; nothing else moved against main.
+- **The two-state launches of short inter-pair fills on nighthaven** (2026-12-27; the "bimodal
+  L100 cells" of the fleet maps).  DNA L60-L120 int16 Global affine paths, one thread: a
+  process runs at 5000 or at 3900-4000 Mcell/s (L60: 4320 / 3680, about half of the launches
+  each), and keeps its state for its lifetime, whatever batches it builds.  Every build
+  since at least 2026-12-20 does it.  NOT the cause, each tested: OpenBLAS threads (pinned to
+  1); address randomization and the hash seed (`setarch -R`, PYTHONHASHSEED=0, the same heap
+  padding: still either state from one launch to the next, so no virtual address decides
+  it); the core (pinned to each: both states on one core); a busy sibling (the host was
+  idle); the tables' size against the L2 (the same at L60, 360 KB); 4 KB pages (tables in
+  huge pages: 5340 / 4140).  Signature of the slow state (perf, the whole process):
+  instructions equal, cycles +17 %, backend-bound; `exe_activity.bound_on_stores` 2x,
+  `l2_rqsts.demand_data_rd_hit` +30 %, load STLB hits +20 %; no more 4 KB aliases, machine
+  clears, L2 misses or page walks.  The extra samples sit on the three table stores of
+  `inter_fill_affine`'s column loop.  What is left is physical placement or a per-process
+  kernel state; unexplained.  It makes one launch in four read 0.78 on these cells: judge
+  them on several launches, never one.
+- **Huge pages for the inter-pair tables** (prototype, branch `proto/hugepage-small`,
+  `NWGRAD_HUGEPAGE=1 NWGRAD_HUGEPAGE_MIN_KB=128`): the same cell's fast state 5000 -> 5340
+  (+6.5 %; a heap on huge pages via glibc tunables: 5540).  Load STLB hits are 4e7 a run
+  there.  Costs 2 MiB a table a worker as written (one arena for the three tables would be
+  2 MiB a worker); not measured at many threads, where the hint once cost Pointers 1.3-1.9x.
 - **The score-only schedule model** (branch `perf/score-plan-sched`, prototype, not merged):
   +2-3 % over the share rule on AVX2 (remainder batches +7-18 %), but 0.90 on AVX-512 ragged
   float32 batches (worst 0.31): it assumes a group beats its pairs' own fills, and where a

@@ -1408,9 +1408,26 @@ struct Aligner {
         }();
         return on;
     }
+    // An int64 problem tries int16 lanes first (x86; 2026-12-27): its narrower type is int32,
+    // so a problem int16 holds ran at half the lanes it could have.  nighthaven (AVX2), DNA
+    // score-only own fills, one thread, Mcell/s, the int64 batch against the same pairs as an
+    // int32 batch (which narrows to int16): Global linear L150 6463 vs 9159, L200 7045 vs
+    // 10860; affine L200 5640 vs 8708; Local linear L200 6319 vs 9992.
     bool narrow_score_(int backend, double& out) {
         if constexpr (std::is_same_v<T, std::int32_t> || std::is_same_v<T, std::int64_t>) {
-            using N = nw_int_narrower_t<T>;
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+            if constexpr (std::is_same_v<T, std::int64_t>)
+                if (narrow_score_as_<std::int16_t>(backend, out)) return true;
+#endif
+            return narrow_score_as_<nw_int_narrower_t<T>>(backend, out);
+        } else {
+            (void)backend; (void)out;
+            return false;
+        }
+    }
+    template <class N>
+    bool narrow_score_as_(int backend, double& out) {
+        if constexpr (std::is_same_v<T, std::int32_t> || std::is_same_v<T, std::int64_t>) {
             NwIntBound<N> nb;
             if (!nw_int_bound_narrow(ib_, nb)) return false;
 #if defined(__aarch64__) || defined(_M_ARM64)
