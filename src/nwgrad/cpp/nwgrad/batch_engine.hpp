@@ -146,6 +146,10 @@ struct InterScoreGate {
     size_t nalpha; bool affine, local, single; int level;
     bool int8;   // an integer pass: a pair of both lengths <= 127 may join an int8 group
     size_t cut_cells;   // inter_plan_cut cuts a refused group of more cells than this (SIZE_MAX: none)
+    size_t big_cells = SIZE_MAX;   // ... and a PASSING group of more cells than this: one thread's share
+                        // of the batch.  SIZE_MAX (never) while the pass's score gate is overridden:
+                        // the override then decides alone, as the sweeps' shared arm and the plan
+                        // tests expect.
 };
 // The groups of one pass (T's, or the narrow NI's): tiles (inter_group_tiles), and for
 // score only the score gate's old routing kept (gate: the pass's inter_score_ok, or none
@@ -190,6 +194,15 @@ struct InterScoreGate {
 // protein pairs of 300-1000 float32 Global 1.04-1.05x; 1 thread 1.006-1.01x).
 // and wloczykij at 32 threads (272 727 miRNA pairs float64: 0.62-0.77 of 0.8.0,
 // 2026-12-17).  Pairs of 2^18 cells and more are cut whatever the share (below).
+// How many threads' shares of the batch a passing group must exceed to be cut
+// (NWGRAD_BIG_CUT_SHARES, read once; 0: never).
+inline double inter_big_cut_shares() noexcept {
+    static const double v = [] {
+        const char* e = std::getenv("NWGRAD_BIG_CUT_SHARES");
+        return e ? std::atof(e) : 1.0;
+    }();
+    return v;
+}
 [[gnu::noinline]] inline void inter_plan_cut(std::vector<InterKey>& keys, size_t W, const InterScoreGate& gate,
                                              std::vector<size_t>& elig, std::vector<std::pair<size_t, size_t>>& groups,
                                              std::vector<size_t>& left, std::vector<size_t>& gated) {
@@ -207,6 +220,30 @@ struct InterScoreGate {
                         gate.local, gate.single, gate.level))
                 return false;
         return true;
+    };
+    // A group that PASSES the gate but holds more cells than one thread's share of the batch
+    // (gate.big_cells) is cut too: a group is one task, and a call lasts at least as long as
+    // its longest task.  The threshold swept (nighthaven AVX2, tools/bench_group_cut.py: 64
+    // cells a type of batch shape x size 16..640 pairs x L300-800, int16 and float32, best of
+    // two rounds; speed / best arm, geomean and worst, 6 threads): never 0.86, 0.35; one
+    // share 0.98, 0.87 (0.81 float32); 1.5 shares 0.98, 0.76; two 0.96, 0.58; three 0.92,
+    // 0.47.  Against the build before: one share 1.20 (int16) / 1.26 (float32), worst 0.87.
+    // A share counted in physical cores (12 threads on 6 cores: six groups left whole) was
+    // tried: 0.98 of this at 12 threads, worst 0.72 (the mixed batch), though uniform L300
+    // batches of six groups gained 1.25.  Its pairs' own fills cost ~1.4x the group's lanes (int16 affine,
+    // AVX2: 11000 against 15000 Mcell/s) but spread over the threads.  Until 2026-12-27 a
+    // rule about tracebacks (BatchEngine::inter_eligible_) did this by accident for int16
+    // Global pairs of 513 rows and more; without either, a mixed batch (half miRNA, half
+    // DNA of 300-835 residues, 320 pairs, 6 threads) ran at 0.63 of that.
+    auto big = [&](const std::vector<InterKey>& v, size_t g, size_t e) {
+        if (gate.big_cells == SIZE_MAX || e - g < 2) return false;
+        size_t cells = 0;
+        for (size_t k = g; k < e; ++k) {
+            if (gate.int8 && std::max(v[k].len_a, v[k].len_b) <= 127) return false;   // (ensure_plan8_ moves whole groups)
+            cells += (v[k].len_a + 1) * (v[k].len_b + 1);
+        }
+        const double shares = inter_big_cut_shares();
+        return shares > 0.0 && static_cast<double>(cells) > shares * static_cast<double>(gate.big_cells);
     };
     const size_t tile = inter_group_tiles(keys.size(), W);
     elig.reserve(elig.size() + keys.size());
@@ -234,6 +271,10 @@ struct InterScoreGate {
                 }
                 groups.emplace_back(elig.size(), elig.size() + (e - g));
                 for (size_t k = g; k < e; ++k) elig.push_back(old[k].i);
+                return;
+            }
+            if (big(old, g, e)) {
+                for (size_t k = g; k < e; ++k) gated.push_back(old[k].i);
                 return;
             }
             if (tile > 1) { keep.insert(keep.end(), old.begin() + g, old.begin() + e); return; }
@@ -2826,8 +2867,55 @@ private:
             if (rows && band_take && band_batch_ok_(params_->p, tracked_) &&
                 band_score_own<T>(alpha_->size(), len_a(i), len_b(i), GM == GapModel::Affine, K.level))
                 return false;
-        // Hirschberg pairs past the cutoff split: no shared fill.
-        return !hb_splits(own_tb_(tracked_), s_.traceback == TracebackMode::Default ? FullAl::kAutoPointerCells : 0, s_.hb_cutoff, len_a(i), len_b(i));
+        // Hirschberg pairs past the cutoff split: no shared fill.  Score only keeps no path, so
+        // the question does not arise there: until 2026-12-27 it sent int16 / int32 affine
+        // Global and Glocal DNA pairs of 513 rows and more to their own score kernel (8900
+        // Mcell/s on unrelated pairs, nighthaven AVX2) from groups that run them at 15000.
+        // Groups of int16 lanes only.  For wider lanes the rule had been standing in for a
+        // cap that AVX-512 lacks: its int32 groups run affine pairs at 8100-10400 Mcell/s,
+        // under the own kernel on unrelated pairs from L900 (10950-12050) and far under the
+        // band on related ones (5 % + 2 % divergent L1500: 34900), so there it stays.
+        return (rows && sizeof(T) == 2) || !hb_splits(own_tb_(tracked_), s_.traceback == TracebackMode::Default ? FullAl::kAutoPointerCells : 0, s_.hb_cutoff, len_a(i), len_b(i));
+    }
+    // The band-first rule of a Global score-only plan (ensure_plan_): the share of the table
+    // under which a pair's own band beats the int16 groups, per level; which pairs are asked;
+    // and whether the batch asks at all.  Floating T: 0.20 / 0.16 (affine / linear) on AVX2,
+    // 0.095 on AVX-512 (the tables are at the rule).  Integer T the same: the groups are the
+    // same int16 groups and the band the same band (nighthaven AVX2, 2026-12-27, int16 and
+    // int32, own Mcell/s against the groups' 15000 affine / 19800 linear, L400-L640: affine
+    // 2 % + 1 % 20600-33000, 5 % + 2 % 16400-18300, 10 % + 6 % 10500-13800; linear 26100-
+    // 41700, 25100-33600, 11800-16300).
+    // `wide`: the groups run lanes wider than int16 (an int32 / int64 batch's own groups, an
+    // int64 batch's int32 ones).  Those are 2-5x slower than the band wherever it holds at
+    // all (solace AVX-512, int32 linear, shared / own: 2 % + 1 % L900 15600 / 58000, 5 % + 2 %
+    // 15500 / 36600; unrelated, where it declines, 17400 / 17600).  The bound is the band's
+    // speed over the groups': ~3200 Mcell/s over its share, against AVX-512 int32 groups at
+    // 12400 (linear) / 8100 (affine): 0.25.  (With the band's own budget, 0.5, as the bound,
+    // 10 % + 6 % divergent L320-L400 linear ran its band at 8500-10200 against 12400.)
+    // Elsewhere wide groups are rare (their caps end them early) and slower still
+    // (AVX2 int32 linear 6600): 0.45.
+    double band_share_(int level, bool wide = false) const noexcept {
+        double aff = 0.20, lin = 0.16, wid = 0.45;
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+        if (level == static_cast<int>(SimdLevel::Avx512)) { aff = lin = 0.095; wid = 0.25; }
+#else
+        (void)level;
+#endif
+        if (wide) return wid;
+        return GM == GapModel::Affine ? aff : lin;
+    }
+    // inter_plan_cut's cut of a passing group past one thread's share: only under the
+    // compiled score gate (InterScoreGate::big).
+    bool big_cut_ok_() const noexcept {
+        return gate_override(alpha_->size() <= 8 ? Gate::InterScoreSmallCells : Gate::InterScoreGatherCells) < 0;
+    }
+    bool band_share_pair_(size_t i) const noexcept {
+        const size_t mn = std::min(len_a(i), len_b(i));
+        return mn != 0 && mn >= static_cast<size_t>(band_min_len());
+    }
+    bool band_share_on_(bool rows) const noexcept {
+        return rows && params_ && alpha_->size() <= 8 && band_mode() != 0 && band_batch_ok_(params_->p, tracked_) &&
+               gate_override(Gate::InterScoreSmallCells) < 0;
     }
     // What the adaptive band needs of the batch (Aligner::band_call_ / band_run): untracked,
     // every gap parameter it reads >= 0 (linear gaps: the extends).
@@ -2870,7 +2958,7 @@ private:
             BandReq q;
             q.a = a.data(); q.m = static_cast<int>(a.size());
             q.b = b.data(); q.n = static_cast<int>(b.size());
-            q.blk = blkT.data(); q.tkind = std::is_same_v<T, double> ? 0 : 1; q.nalpha = p.matrix.size();
+            q.blk = blkT.data(); q.tkind = FullAl::kBandTkind; q.nalpha = p.matrix.size();   // (integer T too: 2 / 3 / 4)
             q.go_a = p.gap_open_a; q.ge_a = p.gap_extend_a; q.go_b = p.gap_open_b; q.ge_b = p.gap_extend_b;
             q.linear = GM == GapModel::Linear; q.backend = backend; q.mode = band_mode();
             q.probe = 1;
@@ -2884,7 +2972,8 @@ private:
     // The band rule's inputs, a key of the score-only plans (floating T, Global; else 0):
     // band_global and band_min_len move no gate epoch, and set_params() may change the signs.
     int band_plan_key_() const {
-        if constexpr (AM == AlignMode::Global && std::is_floating_point_v<T>) {
+        // (every type: the integer plans ask the band too, band_share_on_)
+        if constexpr (AM == AlignMode::Global) {
             if (!params_ || !band_batch_ok_(params_->p, tracked_)) return 1;
             return 2 + band_mode() + 3 * std::min(band_min_len(), 1 << 20);
         } else return 0;
@@ -3035,7 +3124,9 @@ private:
         if constexpr (GM == GapModel::Linear)
             if ((la + 1) * (lb + 1) > inter_linear_cap<NI, AM != AlignMode::Local>(alpha_->size(), K.level))
                 return false;
-        return !hb_splits(own_tb_(tracked_), s_.traceback == TracebackMode::Default ? FullAl::kAutoPointerCells : 0, s_.hb_cutoff, la, lb);
+        // (a score-only call keeps no path: whether the pair's traceback would split says
+        // nothing about its score kernel.  int16 lanes only: see inter_eligible_)
+        return (rows && sizeof(NI) == 2) || !hb_splits(own_tb_(tracked_), s_.traceback == TracebackMode::Default ? FullAl::kAutoPointerCells : 0, s_.hb_cutoff, la, lb);
     }
 
     // Built once and reused until the default ISA changes, the Hirschberg cutoff moves or
@@ -3099,11 +3190,13 @@ private:
             return dst;
         }
         // inter_plan_cut: a refused group past half a thread's share of the batch's cells is cut
-        size_t cut = SIZE_MAX;
+        // ... and a passing one past one thread's share.
+        size_t cut = SIZE_MAX, big = SIZE_MAX;
         if (threads > 1) {
             size_t cells = 0;
             for (size_t i = 0; i < N; ++i) cells += (len_a(i) + 1) * (len_b(i) + 1);
             cut = cells / (2 * static_cast<size_t>(threads));
+            if (big_cut_ok_()) big = cells / static_cast<size_t>(threads);
         }
         using Key = InterKey;
         auto by_len = [](const Key& x, const Key& y) {
@@ -3163,21 +3256,13 @@ private:
             // 18300, L600 linear 36700 / 31300).  The band's speed is about a constant over its
             // share (AVX-512 linear ~3300 / share, affine ~2200 / share), and 0.11 for affine still lost at 5 % L520 (15700-17600 / 19000): 0.095 for both.
             // SSE: int16's score caps end under band_min_len, so the question never comes up.
-            static constexpr double kFloatBandShareAffine = 0.20, kFloatBandShareLinear = 0.16;
-            [[maybe_unused]] static constexpr double kFloatBandShareAffine512 = 0.095, kFloatBandShareLinear512 = 0.095;
-            double fshare = GM == GapModel::Affine ? kFloatBandShareAffine : kFloatBandShareLinear;
-#if !(defined(__aarch64__) || defined(_M_ARM64))
-            if (KN.level == static_cast<int>(SimdLevel::Avx512))
-                fshare = GM == GapModel::Affine ? kFloatBandShareAffine512 : kFloatBandShareLinear512;
-#endif
+            // The integer classes take the same rule (int32 / int64 here, every integer type
+            // in T's own plan below): band_share_.
+            const double fshare = band_share_(KN.level, sizeof(NI) > 2);
             bool fband = false;
-            auto fband_pair = [&](size_t i) {
-                const size_t mn = std::min(len_a(i), len_b(i));
-                return mn != 0 && mn >= static_cast<size_t>(band_min_len());
-            };
-            if constexpr (kFloatNarrow && AM == AlignMode::Global) {
-                if (rows && params_ && alpha_->size() <= 8 && band_mode() != 0 && band_batch_ok_(params_->p, tracked_) &&
-                    gate_override(Gate::InterScoreSmallCells) < 0) {
+            auto fband_pair = [&](size_t i) { return band_share_pair_(i); };
+            if constexpr (AM == AlignMode::Global) {
+                if (band_share_on_(rows)) {
                     std::vector<size_t> cand;
                     for (size_t i = 0; i < N; ++i)
                         if (!unit_pair(i) && fband_pair(i) && narrow_eligible_(i, KN, rows, own_narrows)) cand.push_back(i);
@@ -3202,7 +3287,7 @@ private:
             inter_plan_cut(nkeys, static_cast<size_t>(KN.template of<NI>().inter_w),
                            InterScoreGate{(rows && KN.template of<NI>().inter_score) ? &inter_score_ok<NI> : nullptr,
                                           static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
-                                          s_.n_threads == 1, P.nbackend, true, cut},
+                                          s_.n_threads == 1, P.nbackend, true, cut, big},
                            P.nelig, P.ngroups, own_narrows ? P.other : rest, P.other);
             back = std::move(rest);
         } else {
@@ -3231,15 +3316,30 @@ private:
                                                 a = codes_a(i); b = codes_b(i);
                                             });
             }
+        // Integer T, Global, score only: the band-first rule of the narrow plan above, for the
+        // pairs T's own groups would take (int16: all of them).
+        bool iband = false;
+        if constexpr (AM == AlignMode::Global && nw_is_int<T>)
+            if (band_share_on_(rows)) {
+                std::vector<size_t> cand;
+                for (size_t i : back)
+                    if (!unit_pair(i) && band_share_pair_(i) && inter_eligible_(i, K, rows, band_take)) cand.push_back(i);
+                if (!cand.empty())
+                    iband = band_probe_(cand, params_->p, P.backend,
+                                        [&](size_t i, std::span<const uint8_t>& a, std::span<const uint8_t>& b) {
+                                            a = codes_a(i); b = codes_b(i);
+                                        },
+                                        band_share_(K.level, sizeof(T) > 2));
+            }
         for (size_t i : back) {
-            if (unit_pair(i) || !inter_eligible_(i, K, rows, band_take)) { P.other.push_back(i); continue; }
+            if (unit_pair(i) || !inter_eligible_(i, K, rows, band_take) || (iband && band_share_pair_(i))) { P.other.push_back(i); continue; }
             keys.push_back({len_b(i), len_a(i), i});
         }
         std::sort(keys.begin(), keys.end(), by_len);
         inter_plan_cut(keys, static_cast<size_t>(inter_w_(K)),
                        InterScoreGate{(rows && has_inter_score_(K) && linear_fill_ok_(K)) ? &inter_score_ok<T> : nullptr,
                                       static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
-                                      s_.n_threads == 1, P.backend, nw_is_int<T>, cut},
+                                      s_.n_threads == 1, P.backend, nw_is_int<T>, cut, big},
                        P.elig, P.groups, P.other, P.other);
         dst = std::move(P);
         return dst;
@@ -3820,8 +3920,12 @@ private:
             };
             for (size_t t; (t = idx.fetch_add(1, std::memory_order_relaxed)) < tasks; ) {
                 if (!inter) { own(t); continue; }
+                // Groups are taken LONGEST FIRST (the plans hold them by rising length): the
+                // workers take tasks as they come, so with the longest group last one worker
+                // ran it alone after the others had finished (10 groups of 300-835 residues on
+                // 6 threads: the call lasts 13.2 units of work that way, 10.2 this way).
                 if (t < NG) {   // a narrow group (narrow_score_group_), else its pairs' own scores
-                    const auto [ns, ne] = PL.ngroups[t];
+                    const auto [ns, ne] = PL.ngroups[NG - 1 - t];
                     if (!narrow_score_group_(PL.nbackend, PL.nelig.data() + ns, ne - ns, w))
                         narrow_refused(PL.nelig, ns, ne - ns);
                     continue;
@@ -3857,7 +3961,7 @@ private:
                     continue;
                 }
                 if (t >= G8 + G) { own(other[t - G8 - G]); continue; }
-                const auto [s, e] = groups[t - G8];
+                const auto [s, e] = groups[G - 1 - (t - G8)];
                 run16(elig, s, e - s);
             }
             // The last re-runs: a group if it fills one (inter_group_filled), else their own fills.

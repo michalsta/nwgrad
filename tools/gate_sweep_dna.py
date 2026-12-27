@@ -14,6 +14,9 @@ PROBS = {  # name: (match, mismatch, go, ge) by (gap, mode); fleet = the fleetbe
               ("linear", "global"): (0, -1, 0, 1), ("linear", "local"): (1, -1, 0, 1)},
     "alt":   {("affine", "global"): (2, -3, 5, 2), ("affine", "local"): (2, -3, 5, 2),
               ("linear", "global"): (2, -3, 0, 2), ("linear", "local"): (2, -3, 0, 2)},
+    # small steps: int16's quarter rule holds to m + n ~2600, so its caps can be swept past L650
+    "small": {("affine", "global"): (1, -1, 2, 1), ("affine", "local"): (1, -1, 2, 1),
+              ("linear", "global"): (1, -1, 0, 2), ("linear", "local"): (1, -1, 0, 2)},
 }
 def params(pr, gap, mode):
     ma, mi, go, ge = PROBS[pr][(gap, mode)]
