@@ -2830,7 +2830,11 @@ private:
         // the question does not arise there: until 2026-12-27 it sent int16 / int32 affine
         // Global and Glocal DNA pairs of 513 rows and more to their own score kernel (8900
         // Mcell/s on unrelated pairs, nighthaven AVX2) from groups that run them at 15000.
-        return rows || !hb_splits(own_tb_(tracked_), s_.traceback == TracebackMode::Default ? FullAl::kAutoPointerCells : 0, s_.hb_cutoff, len_a(i), len_b(i));
+        // Groups of int16 lanes only.  For wider lanes the rule had been standing in for a
+        // cap that AVX-512 lacks: its int32 groups run affine pairs at 8100-10400 Mcell/s,
+        // under the own kernel on unrelated pairs from L900 (10950-12050) and far under the
+        // band on related ones (5 % + 2 % divergent L1500: 34900), so there it stays.
+        return (rows && sizeof(T) == 2) || !hb_splits(own_tb_(tracked_), s_.traceback == TracebackMode::Default ? FullAl::kAutoPointerCells : 0, s_.hb_cutoff, len_a(i), len_b(i));
     }
     // The band-first rule of a Global score-only plan (ensure_plan_): the share of the table
     // under which a pair's own band beats the int16 groups, per level; which pairs are asked;
@@ -2840,7 +2844,13 @@ private:
     // int32, own Mcell/s against the groups' 15000 affine / 19800 linear, L400-L640: affine
     // 2 % + 1 % 20600-33000, 5 % + 2 % 16400-18300, 10 % + 6 % 10500-13800; linear 26100-
     // 41700, 25100-33600, 11800-16300).
-    double band_share_(int level) const noexcept {
+    // `wide`: the groups run lanes wider than int16 (an int32 / int64 batch's own groups, an
+    // int64 batch's int32 ones).  Those are 2-5x slower than the band wherever it holds at
+    // all (solace AVX-512, int32 linear, shared / own: 2 % + 1 % L900 15600 / 58000, 5 % + 2 %
+    // 15500 / 36600; unrelated, where it declines, 17400 / 17600): the band's own budget
+    // (half the table) is the bound.
+    double band_share_(int level, bool wide = false) const noexcept {
+        if (wide) return 0.5;
         double aff = 0.20, lin = 0.16;
 #if !(defined(__aarch64__) || defined(_M_ARM64))
         if (level == static_cast<int>(SimdLevel::Avx512)) aff = lin = 0.095;
@@ -3065,8 +3075,8 @@ private:
             if ((la + 1) * (lb + 1) > inter_linear_cap<NI, AM != AlignMode::Local>(alpha_->size(), K.level))
                 return false;
         // (a score-only call keeps no path: whether the pair's traceback would split says
-        // nothing about its score kernel)
-        return rows || !hb_splits(own_tb_(tracked_), s_.traceback == TracebackMode::Default ? FullAl::kAutoPointerCells : 0, s_.hb_cutoff, la, lb);
+        // nothing about its score kernel.  int16 lanes only: see inter_eligible_)
+        return (rows && sizeof(NI) == 2) || !hb_splits(own_tb_(tracked_), s_.traceback == TracebackMode::Default ? FullAl::kAutoPointerCells : 0, s_.hb_cutoff, la, lb);
     }
 
     // Built once and reused until the default ISA changes, the Hirschberg cutoff moves or
@@ -3196,7 +3206,7 @@ private:
             // SSE: int16's score caps end under band_min_len, so the question never comes up.
             // The integer classes take the same rule (int32 / int64 here, every integer type
             // in T's own plan below): band_share_.
-            const double fshare = band_share_(KN.level);
+            const double fshare = band_share_(KN.level, sizeof(NI) > 2);
             bool fband = false;
             auto fband_pair = [&](size_t i) { return band_share_pair_(i); };
             if constexpr (AM == AlignMode::Global) {
@@ -3267,7 +3277,7 @@ private:
                                         [&](size_t i, std::span<const uint8_t>& a, std::span<const uint8_t>& b) {
                                             a = codes_a(i); b = codes_b(i);
                                         },
-                                        band_share_(K.level));
+                                        band_share_(K.level, sizeof(T) > 2));
             }
         for (size_t i : back) {
             if (unit_pair(i) || !inter_eligible_(i, K, rows, band_take) || (iband && band_share_pair_(i))) { P.other.push_back(i); continue; }
