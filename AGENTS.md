@@ -5068,8 +5068,8 @@ int16 Global pairs past 512 rows into own-fill tasks by accident, and on ragged 
 0.88-0.90 (20 groups for 6 threads). Two changes in `score_only_` / `inter_plan_cut`:
 - the workers take the groups **longest first** (the plan sorts them by length; the tail of
   a call used to be its longest group);
-- a group that passes the gate but holds more than **one core's share** of the batch's
-  cells (`InterScoreGate::big_cells` = cells / min(threads, physical cores)) is cut into
+- a group that passes the gate but holds more than **one thread's share** of the batch's
+  cells (`InterScoreGate::big_cells` = cells / threads) is cut into
   one task a pair, as a refused group past half a share always was. Not at one thread,
   not when a pair of it could take the int8 tier, not under a score-gate override (the
   override then decides alone). `tools/bench_group_cut.py` swept the threshold through
@@ -5077,8 +5077,10 @@ int16 Global pairs past 512 rows into own-fill tasks by accident, and on ragged 
   pairs x L300-800, int16 and float32, best of two rounds, speed / best arm, geomean and
   worst, 6 threads: never 0.86, 0.35; **one share 0.98, 0.87**; 1.5 shares 0.98, 0.76; two
   0.96, 0.58; three 0.92, 0.47. A batch of 16-32 long pairs was the worst of it: sq L500
-  n = 16 affine 12600 uncut, 29900 cut. Counted by threads instead of cores, 12 threads
-  on 6 cores lost 0.77-0.81 at L300 n = 96 (six groups already fill six cores).
+  n = 16 affine 12600 uncut, 29900 cut. At 12 threads on 6 cores the rule cuts uniform
+  L300 batches of six groups that already filled six cores (0.77-0.81 of the old build);
+  a share counted in physical cores was built to spare them and lost more on the mixed
+  and wide batches (0.98 of the thread share overall, worst 0.72), so threads it is.
 With both, 6 threads: the mixed batch L500 0.98 of the old build, L620 1.05, L700-L1250
 1.04-1.10; `sq` L500 0.91-0.92 (its 20 groups stay whole, each under a share), L620-L1000
 1.02-1.22.

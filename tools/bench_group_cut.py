@@ -1,4 +1,4 @@
-# The cut of a score-only group past one core's share of the batch (inter_plan_cut): the default
+# The cut of a score-only group past one thread's share of the batch (inter_plan_cut): the default
 # route's speed (Mcell/s) and plan by batch shape, size and thread count.  Run once per
 # NWGRAD_BIG_CUT_SHARES value (0: never cut) and per build, from tools/; compare the outputs.
 import sys, time, numpy as np, nwgrad

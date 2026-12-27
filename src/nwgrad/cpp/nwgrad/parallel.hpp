@@ -181,13 +181,6 @@ inline bool threads_share_cores(int n_threads) noexcept {
     return p > 0 && n_threads > p;
 }
 
-// How many physical cores n_threads threads run on: min(n_threads, physical_cores()), or
-// n_threads where the topology is unknown.
-inline int threads_cores(int n_threads) noexcept {
-    static const int p = physical_cores();
-    return (p > 0 && n_threads > p) ? p : n_threads;
-}
-
 // Run `worker` on `n_threads` threads, one of which is the calling thread.
 //
 // An exception escaping a std::thread's callable calls std::terminate, which

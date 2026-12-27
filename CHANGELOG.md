@@ -144,7 +144,7 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   residues run their own fills on AVX2 (the shared groups had fallen behind them: to 2.5x
   at 6 threads on related pairs; unrelated pairs of 800-1000 residues lose 12-16 % on one
   thread).
-- Score-only batches on several threads: a shared group that holds more than one core's
+- Score-only batches on several threads: a shared group that holds more than one thread's
   share of the batch is split into one task a pair, and the longest groups run first.
   A batch of 16-32 long pairs no longer runs on one or two threads (16 DNA pairs of 500
   residues, 6 threads, AVX2: 2.3x).

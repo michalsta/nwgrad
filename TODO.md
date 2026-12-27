@@ -624,12 +624,12 @@ several threads.
   L600 linear Global score-only, 120 pairs, 6 threads on nighthaven: 0.76 of the float
   batch's own scores (1.10 at 1 thread). True of the integer classes since they had groups;
   `inter_plan_cut` split only GATED groups by a thread's share. DONE 2026-12-27 for groups
-  past one core's share, with the groups taken longest first (AGENTS.md "Integer Global
+  past one thread's share, with the groups taken longest first (AGENTS.md "Integer Global
   score plans"); left: batches whose groups are each UNDER a share but too few for the
   threads (20 groups on 6 threads, +-10 % L500: 0.91-0.92 of own-fill tasks) -- demoting the
   remainder groups, or work stealing inside a group, would be the next step; and at 12
-  threads on 6 cores the mixed / wide batches want a finer cut than whole cores' shares
-  (one share by threads gained 1.3x there and lost 0.8 on uniform L300). (7) The band-first rule
+  threads on 6 cores a uniform batch of six groups is cut where it should stay (0.77-0.81
+  at L300 n = 96; a share by physical cores fixed that and cost the mixed batches more). (7) The band-first rule
   (AGENTS.md "Float narrowing, second round"): 5 %-divergent affine pairs at ~L320 run the
   band at 0.89-0.90 of the int16 groups (a share bound that tightens under ~L400 would fix
   it); the integer classes took the rule the same day (AGENTS.md "Integer Global score
