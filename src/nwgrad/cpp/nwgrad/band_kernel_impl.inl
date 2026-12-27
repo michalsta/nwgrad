@@ -242,6 +242,14 @@ static void band_antidiag(BandJob<T>& job) {
     // three vectors, so what a row costs is its bookkeeping: there the row's extent is two
     // constants (by parity) and the first vector needs no trimming.
     const int tS = std::max(hi, -lo) + 1, tE = std::min(2 * m + lo, 2 * n - hi);
+    // Register windows up to this many vectors a row (nighthaven, AVX2, int16 / int32 lanes,
+    // per band cell against the offset loads: linear 0.77 at 3 vectors, 0.86 at 11, 0.95-1.01
+    // at 21, 1.08 at 52; affine 0.86-0.90, 0.97, 1.08, 1.13).
+#ifdef NWGRAD_BAND_SHIFT_REG
+    const bool reg = (Wd + W - 1) / W <= (Linear ? 16 : 10);
+#else
+    const bool reg = false;
+#endif
     for (int t = 1; t <= m + n; ++t) {
         const int p = (t - lo) & 1;
         const bool steady = t >= tS && t <= tE;
@@ -269,9 +277,12 @@ static void band_antidiag(BandJob<T>& job) {
         // Vectors kb .. ke of the grid hold the row's cells el .. eh.
         const int kb_row = el / W, ke = eh / W;
         const V cut_lo(static_cast<T>(el - kb_row * W)), cut_hi(static_cast<T>(eh - ke * W));
-        const auto row = [&]<bool P1, bool Steady>() __attribute__((always_inline)) {
+        // Reg: the offset view of t - 1 as a window of two vectors (narrow rows); else a load
+        // at the offset (wide rows, whose stores have long retired: see band_down1).
+        const auto row = [&]<bool P1, bool Steady, bool Reg>() __attribute__((always_inline)) {
         const int kb = Steady ? 0 : kb_row;
         V cur[3], nbr[3];   // of t - 1: vector k, and its neighbour (k - 1 when p = 0, k + 1 when p = 1)
+        if constexpr (Reg)
         for (int tb = 0; tb < kTables; ++tb) {
             if constexpr (P1) cur[tb] = ld(g[1][tb] + kb * W);
             else              nbr[tb] = ld(g[1][tb] + (kb - 1) * W);
@@ -280,7 +291,10 @@ static void band_antidiag(BandJob<T>& job) {
             const int e = k * W;
             V atv[3], ath[3];   // the rows of t - 1 at e + voff and at e + hoff
             for (int tb = 0; tb < kTables; ++tb) {
-                if constexpr (P1) {   // voff 1, hoff 0
+                if constexpr (!Reg) {
+                    atv[tb] = ld(g[1][tb] + e + (P1 ? 1 : 0));
+                    ath[tb] = ld(g[1][tb] + e + (P1 ? 0 : -1));
+                } else if constexpr (P1) {   // voff 1, hoff 0
                     nbr[tb] = ld(g[1][tb] + e + W);
                     atv[tb] = band_up1(cur[tb], nbr[tb], g[1][tb] + e);
                     ath[tb] = cur[tb];
@@ -351,6 +365,7 @@ static void band_antidiag(BandJob<T>& job) {
                 st(g[0][2] + e, y);
                 band_store_codes<T, W, NT>(km + kx + ky, crow + e);
             }
+            if constexpr (Reg)
             for (int tb = 0; tb < kTables; ++tb) {
                 if constexpr (P1) cur[tb] = nbr[tb];
                 else              nbr[tb] = cur[tb];
@@ -358,14 +373,19 @@ static void band_antidiag(BandJob<T>& job) {
         }
         };
         if (steady) {
-            if (p) row.template operator()<true, true>();
-            else   row.template operator()<false, true>();
+            if (reg) {
+                if (p) row.template operator()<true, true, true>();
+                else   row.template operator()<false, true, true>();
+            } else {
+                if (p) row.template operator()<true, true, false>();
+                else   row.template operator()<false, true, false>();
+            }
             // (vector -1 holds sentinels in every generation: nothing but sentinels is ever stored there)
             if (e_hi + 2 >= (ke + 1) * W)
                 for (int tb = 0; tb < kTables; ++tb) st(g[0][tb] + (ke + 1) * W, vninf);
         } else if (eh >= el) {
-            if (p) row.template operator()<true, false>();
-            else   row.template operator()<false, false>();
+            if (p) row.template operator()<true, false, false>();
+            else   row.template operator()<false, false, false>();
             // The two sentinels below e_lo and above e_hi that no stored vector covered.
             for (int tb = 0; tb < kTables; ++tb) {
                 if (e_lo - 2 < kb_row * W) st(g[0][tb] + (kb_row - 1) * W, vninf);
