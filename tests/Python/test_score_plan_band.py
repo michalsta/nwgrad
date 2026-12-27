@@ -68,3 +68,22 @@ def test_divergent_pairs_past_the_hirschberg_cutoff_share(cls, mode):
     assert (s == ref).all()
     if WIDE:
         assert plan[0] == 64                    # the shared score kernel
+
+
+@pytest.mark.parametrize("cls", CLASSES)
+def test_a_group_past_one_threads_share_is_cut(cls):
+    # One group is one task.  Sixteen long pairs on four threads would be a single group
+    # holding the whole batch, so its pairs run their own fills, a task each; on one thread
+    # they share.  Same scores either way.
+    A, B = _pairs(560, 16, 0.30, 0.06, 5)
+
+    def plan(threads):
+        b = cls(A, B, _params(), n_threads=threads, gap_model="affine", mode="global", grad_mode="none")
+        b.score_and_grad()
+        return np.asarray(b.scores()).copy(), list(b._inter_plan(score_only=True))
+
+    s1, p1 = plan(1)
+    s4, p4 = plan(4)
+    assert (s1 == s4).all()
+    if WIDE:
+        assert p1[0] == 16 and p4[1] == 16
