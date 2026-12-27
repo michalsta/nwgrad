@@ -662,8 +662,15 @@ several threads.
   loses on double linear Global scores at L300-L500 (0.88-0.93 of band off) and nowhere
   else. (2) The float
   narrow route for score-only calls: find why linear L150-L300 reads 0.75-0.88 with it on
-  (`nprobe.py`-style: default vs striped, NWGRAD_FLOAT_NARROW 0 / 1) -- the suspect is the
-  narrowed own score missing a tier the float route's own kernel has. (3) Integral-parameter
+  (`nprobe.py`-style: default vs striped, NWGRAD_FLOAT_NARROW 0 / 1).  Read from the code
+  afterwards, untested: `float_score_narrow_` hands a linear pair to the int32 class's
+  `narrow_score_`, which on AArch64 still sets `job.linear = lin && score_linear_env()`,
+  i.e. the zero-open AFFINE kernel (x86 took the one-row kernel on 2026-12-26: 0.79-0.86
+  there too).  The numbers fit: narrowed own = 0.75-0.77 of the float route's own at
+  L150-L300, affine never lost.  So either give AArch64 the one-row kernel in
+  `narrow_score_` (its int16 skip window, n 81-104, was measured against the affine route
+  and needs re-reading), or keep `float_score_narrow_` off for linear there; then turn
+  `nw_float_narrow_rows_on` on. (3) Integral-parameter
   float32 score-only batches: the own fill beats the 4-lane float groups from L60 (0.28-0.39
   at L200-L300); (2) would answer it. (4) int64 with wide parameters gained 1.36-1.43 from the
   band's int32 lanes there; nothing else moved against main.
