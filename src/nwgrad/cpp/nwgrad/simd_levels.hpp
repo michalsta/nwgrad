@@ -1516,7 +1516,7 @@ inline constexpr GateLevelCaps kGateCapsSse    { {       6600,     1700,      20
                                                  { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0, 200000 };
 inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20000,     3072,      12288,       4700, kGateNoCap, kGateNoCap,      31000,      10300,      31000,      31000,          0, 600, 300 },   // float32 (band: 2026-12-24, below)
                                                  {       6600,     1700,      20000,     3072,      12288,       1900, kGateNoCap, kGateNoCap,       6600,       6600,       6600,       6600,      30000, 350,   0 },   // double (small_glob_lin, band: 2026-12-24)
-                                                 {       1700,     1700,       4000,     1280,       1536,      41000,    1000000, kGateNoCap,       1700,       1700,       1700,       1700,    1600000 },   // int16 (2026-12-16, below)
+                                                 {       1700,     1700,       4000,     1280,       1536,      41000,    1000000, kGateNoCap,       1700,       1700,       1700,       1700,     600000 },   // int16 (2026-12-16, below)
                                                  {       1700,     3800,       4000,     2560,       2048,       1900,       1900, kGateNoCap,       1700,       3800,       1700,       1700 },
                                                  {       3800,     1700,       2500,     3072,      12288,       2800,       1900, kGateNoCap,       3800,       1700,       3800,       3800 },
                                                  3072, 8192, 20000,
@@ -1575,6 +1575,16 @@ inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8
 //     Glocal 14500-15200 / 12600-13200; 30 % substituted Global 15200 / 12900 at L640,
 //     15300 / 14500 at L800, 15400 / 15750 at L1000, 15200 / 17500 at L1250 (the band
 //     begins to take them), Glocal as unrelated.  Close pairs leave by the band-first rule.
+//     On ragged batches (tools/gate_sweep_dna.py --probs small: lengths +-10 %, mixed, wide;
+//     48 cells, 1 and 6 threads) cap / better arm, geomean: 400000 0.976, 1 M 1.021, 2 M
+//     0.985 (6 threads, L1000: 0.68).
+//     Global linear re-set the same day, 1.6 M -> 600000: the own fill has since gained the
+//     band and the proving tier, which take RELATED pairs.  Non-unit costs (--probs alt small,
+//     216 cells, int16 and int32), shared / own: related L500 1.22 / 0.98, L620 1.05 / 0.96,
+//     L800 0.88 / 0.86, L1000 0.75 / 0.71 (6 threads 0.57 / 0.54); unrelated 1.3 at L620,
+//     1.25 at L800, 1.09 at L1000.  Cap / better arm, geomean over all cells at 1 | 6
+//     threads: 250000 0.972 | 0.999, 400000 0.991 | 1.011, 600000 0.995 | 1.006, 1 M
+//     0.981 | 0.984, 1.6 M 0.947 | 0.919 (worst 0.54).  600000 for its worst case (0.85).
 //     The mixed
 //     batch that lost under the first raise (miRNA + DNA L300-500, Local 1.15-1.24) is the
 //     Local cap's business: with 41000 it runs as before (mix shape, default / best 0.94-1.0).
