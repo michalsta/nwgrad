@@ -611,9 +611,7 @@ several threads.
 - **Float narrowing: what is left** (2026-12-26, AGENTS.md "Float narrowing"). (1) AArch64:
   off by default, untimed (spot was unavailable for timing); correctness there is also not
   yet run. Time `tools/bench_float_narrow.py` with `NWGRAD_FLOAT_NARROW=1` against 0 and
-  flip `kFloatNarrowDefault` if it pays. (2) Own-fill score-only of pairs the groups leave
-  out still runs the float route's wrapper (protein L100 affine Local float32 3350 against
-  the int32 class's 4595 Mcell/s): a narrowed `compute_score` would close it. (3) The
+  flip `kFloatNarrowDefault` if it pays. (2) Done (`float_score_narrow_`, 2026-12-27). (3) The
   streaming `align()` has no narrow groups (as for the integer classes). (4) The integer
   classes' linear `auto` past hb_cutoff loses 2-4 % to the float route's int16-lane Grid
   (L1000: 5128 against 5321): int32 linear `auto` could take that Grid too. (5) AVX-512,
@@ -626,5 +624,12 @@ several threads.
   L600 linear Global score-only, 120 pairs, 6 threads on nighthaven: 0.76 of the float
   batch's own scores (1.10 at 1 thread). True of the integer classes since they had groups;
   `inter_plan_cut` splits only GATED groups by a thread's share. A rule on the share of
-  every score-only group past ~2^17 cells a pair would cover both.
+  every score-only group past ~2^17 cells a pair would cover both. (7) The band-first rule
+  (AGENTS.md "Float narrowing, second round"): 5 %-divergent affine pairs at ~L320 run the
+  band at 0.89-0.90 of the int16 groups (a share bound that tightens under ~L400 would fix
+  it); the integer classes still use the length rule alone and lose 0.69-0.93 on DNA
+  affine Global L520-L650 at 10 % divergence and beyond (own 10400-14000 against the
+  groups' 15100), where this share rule would serve them too; AVX-512's bounds (0.095 /
+  0.095) come from a model fitted to one sweep made with AVX2's bounds, not from a sweep
+  of the band's share itself as AVX2's do.
 

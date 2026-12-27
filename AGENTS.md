@@ -4872,7 +4872,8 @@ double 2.36 / 2.34 (min 0.997, max 5.7); score-only up to 4.9x (float32) and 9.5
 the short pairs, 1.00 where the float route already served it (min 0.988). 6 threads:
 paths / gradients median 1.5 (float32) and 1.9-2.0 (double), min 1.02; scores to 4.3x / 8.2x.
 What is left against the integer classes: protein L100 score-only (3350 against 4595: the
-own-fill score runs the route's wrapper, not a narrowed score kernel).
+own-fill score runs the route's wrapper, not a narrowed score kernel) -- closed the next day
+("Float narrowing, second round").
 Re-run on the final head (`894ca2e`, against main `bdef6b9`): the same medians (float32
 paths 1.71, gradients 1.74; double 2.36 / 2.39), min 0.994 at 1 thread; 6 threads paths 1.51 /
 1.95, min 0.989, score-only min 0.959 (DNA L300 linear Local double, one cell).
@@ -4918,6 +4919,72 @@ count); `tools/fuzz_ab.py` against main 300 seeds off + 300 on, 0 differ; ctest 
 solace at avx512: the float, grid, fill, traceback and plan test files, 1262 passed; the
 C++ suite built there, ctest 19 / 19 (`[grid]` 4.26 M assertions). A wheel built on wloczykij does not load elsewhere (TBM instructions
 from its natively built system libraries): wheels for other hosts come from cudak.
+
+### Float narrowing, second round: own scores, and the band it had bypassed (branch `perf/float-narrow-score`, 2026-12-27)
+
+**A regression of #94, found the day it merged, fixed here.** Before #94 a float batch's
+Global score-only DNA pairs past a per-type length ran their own fills, and so the adaptive
+band (`band_score_own`, with `band_probe_`). #94's int16 groups took every pair under
+int16's quarter rule (DNA +2 / -3 with 4 + 2k: to ~L650) BEFORE that rule was reached, at a
+flat 15100 (affine) / 19800 (linear) Mcell/s -- where the band ran 28000-38000 on
+2 %-divergent pairs and 18000-33000 on 5 %. My benchmark's pairs were 25 % substituted,
+where the groups win, so nothing showed. Rule for the future: **a routing change is timed
+on close AND on divergent pairs** (`tools/bench_float_band.py`: five divergences x eight
+lengths), because the band's speed is the data's.
+- **Now** (`ensure_plan_`, floating T, Global, score-only, alphabets <= 8, the band on): the
+  pairs the int16 groups would take and the band could (min length >= `band_min_len`) are
+  probed first -- up to 8 samples through `band_try`, which reports the cells its fills
+  covered (`BandReq::cells_done`). If at least half are taken and the fills covered at most
+  0.20 (affine) / 0.16 (linear) of the samples' tables, those pairs run their OWN fills
+  (`P.other`); else the int16 groups take them. The bounds sit between 5 % + 2 % divergence
+  (share 0.11-0.17: the band wins at every length from L400) and 7 % + 3 % (0.15-0.25: it
+  loses for affine and at L320-400 for linear). The table is at the constants.
+- nighthaven AVX2, 1 thread, 156 cells (5 divergences x 8 lengths L200-L1500 x 2 gap models
+  x 2 types), Mcell/s: new / the better of (pre-#94, #94) median 1.00; new / pre-#94 median
+  1.16; new / #94 median 1.01. E.g. 2 % L520 affine float32 5173 (pre-#94: the float shared
+  kernel) | 15059 (#94) | 28108; 2 % L600 linear 37016 | 19799 | 37763; 5 % L640 linear 34418
+  | 19816 | 35202; 10 % L400 linear 13479 | 19367 | 20028; unrelated L400 affine 5208 | 15008
+  | 15096. Worst: 5 % L320 affine 0.89-0.90 (a short band's fixed costs: 13200 against the
+  groups' 14800), the rest >= 0.92.
+- **The bound is per level**, because the groups' speed is: AVX-512 runs them in 32 lanes
+  (solace: affine 18500, linear 31000 Mcell/s), and with AVX2's bounds the rule LOST there
+  where #94 had been fine -- 2-5 %-divergent pairs at L320 linear 18700-19100 against 31000
+  (0.60-0.62), L400 0.77, L320 affine 0.69. (On AVX-512 #94 was no regression at all: the
+  pre-#94 float plan did not reach the band there, 4400-8800.) The band still wins for long
+  close pairs (2 % L520 affine 24500 / 18300, L600 linear 36700 / 31300). Its speed is about
+  a constant over its share, which gives AVX-512's bound: 0.095 for both (0.11 for affine still
+  lost 0.83-0.92 at 5 % L520).
+  SSE: int16's score caps end below `band_min_len`, so the question never comes up.
+  Lesson, again: a routing rule set on one level is timed on the others before it merges.
+- Paths were not affected: a Global own fill tries the band before it narrows, and the
+  pairs short enough for a path group were on the floating shared fill before #94 too.
+
+**A float pair's own score-only call runs as the int32 class's**
+(`Aligner::float_score_narrow_`, first in `compute_score_impl_`): with the owner's verdict
+(`fint_`) ready and `nw_float_exact`, the whole call goes to a per-thread
+`Aligner<..., int32_t>` -- its band, int8 tier, int16 kernels. The float route already ran
+integer lanes there but converted the matrix and built its job per call, most of a short
+protein pair's time. Up to 200000 cells a pair, both gap models (past it the two tie).
+nighthaven AVX2, 1 thread, score-only, protein, new / old: float32 affine L70 1.42-1.46, L80
+1.39-1.41, L100 1.29-1.32, L140 1.21-1.22, L200 1.12-1.13, L300 1.07-1.09; linear L70
+1.33-1.37, L100 1.18-1.25, L140 1.05-1.11 (then with the linear fix below L200 1.16-1.17,
+L300 1.09, L450 1.04); double the same or better (L60 1.53-1.57). DNA 0.97-1.01. Paths 0.99-
+1.07 (untouched). solace AVX-512: L70-L80 1.16-1.32 (double), L120 1.20-1.24, L140 1.12-
+1.20, L200 1.12-1.14, L300 1.07-1.08; the standard 56 cells there, narrowing off -> this
+head: float32 score-only median 1.87 (it was 1.70 at #94), double 3.24 (3.03).
+- The shared float kernel's hand-over to the own score moved with it
+  (`float_shared_score_cells_`): AVX2 float32 3100 cells / double 1300, SSE 2000 / 0, AVX-512
+  8000 / 3100 (the sweeps are at the function).
+- solace read protein L40-L80 PATHS 0.95-0.97 against the build before, in all 16 rows.
+  Instructions per repetition are equal (L60 7.06e7 / 7.05e7 against 7.07e7 / 7.02e7; L100
+  2.188e8 against 2.192e8) and the cycles did not reproduce the loss in that harness:
+  placement of the unchanged int16 inter-pair kernel.
+
+**AVX-512 numbers for "The narrowed linear score ran the affine kernel"** (solace; one
+binary, `NWGRAD_SCORE_LINEAR=affine` -- the old route -- against the default): int32 linear
+score-only 1.01-1.24 at 1 thread (median 1.07; Local L400-L2000 1.14-1.24, protein L450-
+L1000 1.14-1.24), int64 to 1.36; 8 threads median 1.04 / 1.05; lowest 0.98-0.99 (Global DNA,
+the band's); affine controls 0.99-1.01.
 
 ### The soft path: scaled probability space (2026-10-05)
 

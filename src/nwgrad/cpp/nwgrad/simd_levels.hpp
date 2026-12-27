@@ -386,6 +386,8 @@ struct BandReq {
     int unit_only = 0;                      // under band_min_len: the unit-cost tier or nothing
     int probe = 0;                          // a planner's question (BatchEngine::band_probe_): the policy of `mode`,
                                             // the predictor neither read nor moved
+    double cells_done = 0;                  // out: the cells this call's fills covered (every fill; the planner's
+                                            // probe weighs them against the table: band_probe_'s max_frac)
 };
 using band_try_fn = int (*)(BandReq&, double& score);
 

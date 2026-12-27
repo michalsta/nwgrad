@@ -109,3 +109,49 @@ def test_the_narrowing_switch_alone():
     on = _run({"NWGRAD_FLOAT_INT": "1", "NWGRAD_FLOAT_NARROW": "0"}, 8, 5)
     off = _run({"NWGRAD_FLOAT_INT": "0"}, 8, 5)
     assert off[:4] == on[:4] and on[4:] == ["0", "0"]
+
+
+# Global score-only, DNA: a float batch asks the band before forming int16 groups.  Close pairs
+# (the band covers a small share of the table) run their own fills, divergent ones the groups;
+# the scores are the unnarrowed ones either way.
+_BAND_CODE = r"""
+import sys, zlib, numpy as np, nwgrad
+rng = np.random.default_rng(11)
+def mk(L, n, sub, indel):
+    A = ["".join("ACGT"[i] for i in rng.integers(0, 4, L)) for _ in range(n)]; B = []
+    for a in A:
+        o = []
+        for c in a:
+            r = rng.random()
+            if r < indel / 2: continue
+            if r < indel: o.append("ACGT"[rng.integers(4)])
+            o.append("ACGT"[rng.integers(4)] if rng.random() < sub else c)
+        B.append("".join(o))
+    return A, B
+P = nwgrad.AlignParams(nwgrad.SubstMatrix(np.where(np.eye(4, dtype=bool), 2.0, -3.0), alphabet="ACGT"), 4.0, 2.0, 4.0, 2.0)
+out = []
+for sub, indel in ((0.004, 0.0), (0.30, 0.06)):     # (close enough for AVX-512's tighter share too)
+    A, B = mk(600, 64, sub, indel)
+    for cls in (nwgrad.SeqPairBatch, nwgrad.SeqPairBatchDouble):
+        for gm in ("affine", "linear"):
+            b = cls(A, B, P, n_threads=1, gap_model=gm, mode="global", grad_mode="none")
+            b.score_and_grad()
+            pl = b._inter_plan(score_only=True)
+            out.append("%d:%d:%d" % (pl[0], pl[1], zlib.crc32(np.asarray(b.scores()).tobytes())))
+print(" ".join(out))
+"""
+
+
+def test_global_score_pairs_ask_the_band_first():
+    def run(env):
+        e = dict(os.environ); e.update(env)
+        r = subprocess.run([sys.executable, "-c", _BAND_CODE], env=e, capture_output=True, text=True, check=True)
+        return [tuple(int(x) for x in t.split(":")) for t in r.stdout.split()]
+    off = run({"NWGRAD_FLOAT_INT": "0"})
+    on = run({"NWGRAD_FLOAT_INT": "1", "NWGRAD_FLOAT_NARROW": "1"})
+    assert [t[2] for t in off] == [t[2] for t in on]          # the same scores, bit for bit
+    if SIMD and nwgrad.get_isa_level() in ("avx2", "avx512", "sse4", "sse2"):
+        close, far = on[:4], on[4:]
+        assert all(t[1] == 64 for t in close)                 # close pairs: their own fills (the band)
+        if nwgrad.get_isa_level() in ("avx2", "avx512"):      # (SSE's int16 score caps end below L400)
+            assert all(t[0] == 64 for t in far)               # divergent pairs: the int16 groups

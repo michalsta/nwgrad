@@ -1259,6 +1259,10 @@ struct Aligner {
     [[gnu::always_inline]] double compute_score_impl_(DpBuffer& buf) {
         {
             const int backend = (backend_ == kBackendAuto) ? global_default_backend() : backend_;
+            if constexpr (std::is_floating_point_v<T> && !SGR && AB == AlignBand::Full) {   // float_score_narrow_
+                double rf;
+                if (fint_ && backend != kBackendScalar && !tr_ && float_score_narrow_(backend, rf)) return rf;
+            }
             if constexpr (AM == AlignMode::Global && !SGR) {   // the adaptive band (band_score_)
                 double rb;
                 if (backend != kBackendScalar && band_score_(backend, rb)) return rb;
@@ -1334,6 +1338,39 @@ struct Aligner {
         check_problem();
         check_own_buf_allocated();
         return compute_score(own_buf_);
+    }
+
+    // ── Score-only of a floating problem with integral params, as the int32 class runs it ──
+    // The owner's verdict (fint_, "Float narrowing") says the params are integers; under
+    // nw_float_exact the floating score is the integer one, so the whole call goes to an
+    // Aligner<..., int32_t> (its int8 tier, the int16 kernels, the band).  The float route
+    // (simd_levels.cpp) already runs integer lanes for these problems, but converts the
+    // matrix and builds its job per call, which is most of a short protein pair's time.
+    // nighthaven (AVX2, 1 thread, score-only, the int32 class / float32 through the route):
+    // protein affine L70 1.53, L100 1.36, L140 1.25, L200 1.15, L300 1.08-1.15, L450 1.03;
+    // DNA affine 1.00.  Linear, with the int32 class's narrowed linear score on the one-row
+    // kernel (2026-12-27; before that it ran the affine kernel and lost to the route from
+    // L200): protein L70 1.05-1.06, L200 1.16-1.17, L300 1.09, L450 1.04-1.05, L700 1.02; DNA
+    // 0.97-1.01.  One cap for both gap models: cells a pair.
+    static constexpr std::size_t kFloatScoreNarrowCellsAffine = 200000, kFloatScoreNarrowCellsLinear = 200000;
+    [[gnu::noinline]] bool float_score_narrow_(int backend, double& out) {
+        if constexpr (std::is_floating_point_v<T> && AB == AlignBand::Full) {
+            if (!fint_->ready() || !nw_float_narrow_on()) return false;
+            const std::size_t cells = (static_cast<std::size_t>(m_) + 1) * (static_cast<std::size_t>(n_) + 1);
+            if (cells > (GM == GapModel::Affine ? kFloatScoreNarrowCellsAffine : kFloatScoreNarrowCellsLinear)) return false;
+            if (m_ < 1 || n_ < 1) return false;
+            if (!nw_float_exact<T>(m_, n_, static_cast<long long>(fint_->nb.step_max))) return false;
+            if (nw_int_bound_check<std::int32_t, AM == AlignMode::Local, false>(fint_->nb, m_, n_) < 0) return false;
+            struct Scratch { Aligner<GM, AM, AlignBand::Full, std::int32_t> al; DpBufferT<std::int32_t> buf; };
+            static thread_local Scratch sc;
+            auto& na = sc.al;
+            na.backend_ = backend_;
+            (void)backend;
+            if constexpr (AM == AlignMode::Glocal) na.set_free_ends_trusted(sg_);
+            na.set_problem(a_idx_, b_idx_, *params_, 0, {}, {}, {}, fint_->blk.data(), nullptr, &fint_->nb);
+            out = na.compute_score(sc.buf);
+            return true;
+        } else { (void)backend; (void)out; return false; }
     }
 
     // ── Score-only at half the lane width (int32 -> int16, int64 -> int32) ──────

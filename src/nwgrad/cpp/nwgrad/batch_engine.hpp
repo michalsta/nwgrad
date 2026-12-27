@@ -1468,14 +1468,22 @@ private:
     // 1.13-1.22, L100 1.4-1.5; double L50 0.90-0.96, L60 1.25-1.33.  nighthaven at sse4 float32
     // L30 0.44-0.47, L40 0.50-0.53, L50 0.69-0.78, L60 0.93-1.04, L80 1.14-1.23; double L30
     // 0.81, L40 0.91-0.93, L50 1.00.  NEON unmeasured (narrowing is off there): the SSE values.
+    // Re-set 2026-12-27, the own score now the int32 class's (Aligner::float_score_narrow_),
+    // own / shared: AVX2 float32 L40 0.90-0.96, L50 0.91-1.04, L60 1.20-1.34 (3100 cells);
+    // double L30 1.00, L40 1.09-1.18, L50 1.38-1.57 (1300); sse4 float32 L30 0.76-0.82, L40
+    // 0.92-1.02, L50 1.10-1.22 (2000); double L30 1.31-1.34 affine, 1.00 linear (0).
+    // solace AVX-512 (1 / 8 threads): float32 L70 0.77-0.89, L80 0.87-1.04, L100 1.04-1.25
+    // (8000 cells); double L40 0.82-0.93, L50 0.81-1.05, L60 1.01-1.34 (3100).
     static size_t float_shared_score_cells_(int level) noexcept {
         if constexpr (kFloatNarrow) {
+            static const int64_t env = env_nonneg_int("NWGRAD_FLOAT_SHARED_SCORE_CELLS");   // measuring
+            if (env >= 0) return static_cast<size_t>(env);
 #if !(defined(__aarch64__) || defined(_M_ARM64))
-            if (level == static_cast<int>(SimdLevel::Avx512)) return sizeof(T) == 4 ? 11000 : 5000;
-            if (level == static_cast<int>(SimdLevel::Avx2)) return sizeof(T) == 4 ? 4500 : 3000;
+            if (level == static_cast<int>(SimdLevel::Avx512)) return sizeof(T) == 4 ? 8000 : 3100;
+            if (level == static_cast<int>(SimdLevel::Avx2)) return sizeof(T) == 4 ? 3100 : 1300;
 #endif
             (void)level;
-            return sizeof(T) == 4 ? 4500 : 2000;
+            return sizeof(T) == 4 ? 2000 : 0;
         }
         (void)level;
         return 0;
@@ -2838,17 +2846,27 @@ private:
     // and so few pairs seldom fill a group anyway).  Else 1 sample per 32, at most 4.
     // `codes(i, a, b)` hands out pair i's codes.
     template<class Codes>
-    static bool band_probe_(const std::vector<size_t>& cand, const AlignParams& p, int backend, Codes&& codes) {
-        if (cand.size() <= 8) return true;
+    // max_frac > 0: ... and only if the samples' fills covered at most that share of their
+    // tables (BandReq::cells_done; the float narrow plan's question, where the alternative
+    // is an int16 group of known speed) -- then asked of any number of candidates.
+    static bool band_probe_(const std::vector<size_t>& cand, const AlignParams& p, int backend, Codes&& codes,
+                            double max_frac = 0.0) {
+        if (cand.size() <= 8 && !(max_frac > 0.0)) return true;
         const auto f = level_kernels(backend).band_try;
         if (!f) return true;
         std::vector<T> blkT;
         cast_block_(p, blkT);
-        const size_t S = std::min<size_t>(4, std::max<size_t>(1, cand.size() / 32));
+        // The share question averages over more samples: one pair's share is far from the
+        // batch's mean (a pair either proves at the probe's width or pays a second, wider
+        // fill; with 2 samples a 5 %-divergent L640 batch, mean share 0.12, was refused).
+        const size_t S = max_frac > 0.0 ? std::min<size_t>(8, std::max<size_t>(1, cand.size() / 4))
+                                        : std::min<size_t>(4, std::max<size_t>(1, cand.size() / 32));
         size_t yes = 0;
+        double done = 0.0, full = 0.0;
         for (size_t k = 0; k < S; ++k) {
             std::span<const uint8_t> a, b;
             codes(cand[(2 * k + 1) * cand.size() / (2 * S)], a, b);
+            full += static_cast<double>(a.size()) * static_cast<double>(b.size());
             BandReq q;
             q.a = a.data(); q.m = static_cast<int>(a.size());
             q.b = b.data(); q.n = static_cast<int>(b.size());
@@ -2858,7 +2876,9 @@ private:
             q.probe = 1;
             double sc = 0;
             if (f(q, sc) == 1) ++yes;
+            done += q.cells_done;
         }
+        if (max_frac > 0.0 && !(done <= max_frac * full)) return false;
         return 2 * yes >= S;
     }
     // The band rule's inputs, a key of the score-only plans (floating T, Global; else 0):
@@ -3116,8 +3136,62 @@ private:
             const bool own_narrows = !rows && (GM == GapModel::Affine || kFloatNarrow) &&
                                      (int_narrow_paths() & kIntNarrowOwnPath) &&
                                      s_.traceback != TracebackMode::Scores;
+            // Floating T, Global, score only, alphabets of up to 8 letters: ask the band first.
+            // A pair the int16 groups would take, long enough for the band (band_min_len),
+            // runs its OWN fill -- and so the band -- when a probe of the candidates holds
+            // within a share of the table under which the band beats the group; else the
+            // groups take it.  Without this the groups took close pairs from the band
+            // (#94, for a day).  nighthaven AVX2, DNA +2 / -3 with 4 + 2k, 1 thread, double,
+            // own (band) Mcell/s and the share its fills covered, by divergence
+            // (substitutions + indels) at L320 / L400 / L520 / L600; the int16 groups run
+            // 15100 (affine) and 19800 (linear) at every one:
+            //   affine  2 % + 1 %  16060 / 21006 / 28031 / 32568  (0.09-0.12)
+            //           5 % + 2 %  15573 / 16722 / 18647 / 18890  (0.13-0.17)
+            //           7 % + 3 %  10479 / 11701 / 13323 / 14891  (0.22-0.25)
+            //          10 % + 6 %  10282 / 10385 / 12307 / 13589  (0.34; declined at L320-400)
+            //   linear  2 % + 1 %  20140 / 24780 / 32718 / 37824  (0.09-0.12)
+            //           5 % + 2 %  19917 / 23615 / 29446 / 32863  (0.11-0.12)
+            //           7 % + 3 %  16711 / 18282 / 19890 / 21011  (0.15-0.20)
+            //          10 % + 6 %  11298 / 13486 / 17480 / 19437  (0.27-0.29)
+            // So the band wins under ~0.20 of the table (affine) and ~0.16 (linear): between
+            // 5 % + 2 % (wins everywhere) and 7 % + 3 % (affine loses; linear loses at L320-400
+            // and ties from L520).  The share is the mean over up to 8 sampled pairs.
+            // AVX-512: the groups run 32 lanes there, 18500 (affine) / 31000 (linear) Mcell/s
+            // on solace, so the band must cover less: with AVX2's bounds close pairs lost at
+            // L320-L400 (2-5 % divergence, band / groups: linear 18700-24200 / 31000, affine
+            // 13300 / 19400) and won only where the share is ~0.09 (2 % at L520 affine 24500 /
+            // 18300, L600 linear 36700 / 31300).  The band's speed is about a constant over its
+            // share (AVX-512 linear ~3300 / share, affine ~2200 / share), and 0.11 for affine still lost at 5 % L520 (15700-17600 / 19000): 0.095 for both.
+            // SSE: int16's score caps end under band_min_len, so the question never comes up.
+            static constexpr double kFloatBandShareAffine = 0.20, kFloatBandShareLinear = 0.16;
+            [[maybe_unused]] static constexpr double kFloatBandShareAffine512 = 0.095, kFloatBandShareLinear512 = 0.095;
+            double fshare = GM == GapModel::Affine ? kFloatBandShareAffine : kFloatBandShareLinear;
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+            if (KN.level == static_cast<int>(SimdLevel::Avx512))
+                fshare = GM == GapModel::Affine ? kFloatBandShareAffine512 : kFloatBandShareLinear512;
+#endif
+            bool fband = false;
+            auto fband_pair = [&](size_t i) {
+                const size_t mn = std::min(len_a(i), len_b(i));
+                return mn != 0 && mn >= static_cast<size_t>(band_min_len());
+            };
+            if constexpr (kFloatNarrow && AM == AlignMode::Global) {
+                if (rows && params_ && alpha_->size() <= 8 && band_mode() != 0 && band_batch_ok_(params_->p, tracked_) &&
+                    gate_override(Gate::InterScoreSmallCells) < 0) {
+                    std::vector<size_t> cand;
+                    for (size_t i = 0; i < N; ++i)
+                        if (!unit_pair(i) && fband_pair(i) && narrow_eligible_(i, KN, rows, own_narrows)) cand.push_back(i);
+                    if (!cand.empty())
+                        fband = band_probe_(cand, params_->p, P.nbackend,
+                                            [&](size_t i, std::span<const uint8_t>& a, std::span<const uint8_t>& b) {
+                                                a = codes_a(i); b = codes_b(i);
+                                            },
+                                            fshare);
+                }
+            }
             for (size_t i = 0; i < N; ++i) {
                 if (unit_pair(i)) P.other.push_back(i);
+                else if (fband && fband_pair(i) && narrow_eligible_(i, KN, rows, own_narrows)) P.other.push_back(i);
                 else if (narrow_eligible_(i, KN, rows, own_narrows) && float_rows_narrow_ok_(i, P.nbackend, rows))
                     nkeys.push_back({len_b(i), len_a(i), i});
                 else if (own_narrows && own_narrow_holds_(i) && !float_linear_keeps_shared_(i, KN.level)) P.other.push_back(i);
