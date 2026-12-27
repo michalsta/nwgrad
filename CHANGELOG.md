@@ -160,6 +160,15 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   length than a 16-bit group holds): the pairs run their own narrowed score instead of a
   floating group, in every mode -- 1.2-2.5x from about 100 residues at float32, up to 5x
   at double. Results unchanged.
+- AVX-512, integer score-only batches of DNA-sized alphabets: Local (and int32 Global
+  affine) size caps for the shared kernels re-measured, and int32 pairs that found no 16-bit
+  group run their own score: 1.04-1.24x over 300-1500 residues, small batches of equal pairs
+  1.2-1.6x. Results unchanged.
+- ARM64: float32 / double batches with integral parameters run paths and hard gradients in
+  integer lanes, as on x86 (1.4-3.3x at float32, 2.7-7x at double on an M1, 30-400
+  residues); related Global pairs with linear gaps take the adaptive band's path from 300
+  residues instead of a shared fill (1.7-4.4x at 600-1000 residues); float32 Global score-only size caps re-measured
+  (related pairs of ~300 residues with learned parameters: 1.8-2x). Results unchanged.
 - AVX-512, int64 score-only batches: a pair that 32 bits hold no longer runs in 64-bit
   shared groups when it finds no 32-bit one (mixed batches with a few long pairs: 5-7x).
 - Score-only batches on several threads: a shared group that holds more than one thread's
