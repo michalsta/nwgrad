@@ -3315,11 +3315,26 @@ private:
             // run 23000-37000 (solace, 2026-12-27; linear and affine alike: 3700-4600 against
             // 11400-17300).  Elsewhere the int64 row ends its groups at a few thousand cells
             // (AVX2 2500) or is unmeasured against today's own fills (NEON 450000).
+            // An int32 batch likewise, from a size: its 16-lane int32 groups take what the
+            // int16 groups left (a small batch: too few pairs of one length), and lose to the
+            // pair's own int16 score from L130-L250.  12 pairs, exact L x L, 1 thread, int32
+            // group / own (solace, 2026-12-27; related and unrelated alike): affine Global L130
+            // 1.05, L160 0.84, L200 0.80, L300 0.65; Local 1.02, 0.81, 0.76, 0.61; linear
+            // Global L200 1.23, L300 0.97; Local L200 1.06, L300 0.84.  (AVX2's int32 row ends
+            // its groups at ~L60 already; its int64 groups lose only at L40, 0.38-0.54.)
             bool wide_rows_own = false;
+            size_t wide_from = 0;   // cells (m+1)(n+1) above which the rule applies
 #if !(defined(__aarch64__) || defined(_M_ARM64))
             if constexpr (std::is_same_v<T, std::int64_t>)
                 wide_rows_own = rows && KN.level == static_cast<int>(SimdLevel::Avx512);
+            else if constexpr (std::is_same_v<T, std::int32_t>) {
+                wide_rows_own = rows && KN.level == static_cast<int>(SimdLevel::Avx512);
+                wide_from = GM == GapModel::Affine ? 20000 : 65000;
+            }
 #endif
+            auto wide_own = [&](size_t i) {
+                return wide_rows_own && (len_a(i) + 1) * (len_b(i) + 1) > wide_from && narrow_holds_(i);
+            };
             const double fshare = band_share_(KN.level, sizeof(NI) > 2);
             bool fband = false;
             auto fband_pair = [&](size_t i) { return band_share_pair_(i); };
@@ -3344,7 +3359,7 @@ private:
                 else if (own_narrows && own_narrow_holds_(i) && !float_linear_keeps_shared_(i, KN.level)) P.other.push_back(i);
                 else if (float_rows_own_(i, KN.level, rows)) P.other.push_back(i);
                 else if (float_past_bound_own_(i, rows)) P.other.push_back(i);
-                else if (wide_rows_own && narrow_holds_(i)) P.other.push_back(i);
+                else if (wide_own(i)) P.other.push_back(i);
                 else rest.push_back(i);
             }
             std::sort(nkeys.begin(), nkeys.end(), by_len);
@@ -3352,18 +3367,17 @@ private:
                            InterScoreGate{(rows && KN.template of<NI>().inter_score) ? &inter_score_ok<NI> : nullptr,
                                           static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
                                           s_.n_threads == 1, P.nbackend, true, cut, big},
-                           P.nelig, P.ngroups, (own_narrows || wide_rows_own) ? P.other : rest, P.other);
+                           P.nelig, P.ngroups, (own_narrows || (wide_rows_own && wide_from == 0)) ? P.other : rest, P.other);
             // (the pairs the cut left over are asked float_rows_own_ too: an under-filled
             // int16 group's pairs otherwise fell through to T's floating groups)
-            if constexpr (kFloatNarrow)
-                if (rows) {
-                    size_t k = 0;
-                    for (size_t i : rest) {
-                        if (float_rows_own_(i, KN.level, rows)) P.other.push_back(i);
-                        else rest[k++] = i;
-                    }
-                    rest.resize(k);
+            if (rows && (kFloatNarrow || wide_from != 0)) {
+                size_t k = 0;
+                for (size_t i : rest) {
+                    if (float_rows_own_(i, KN.level, rows) || wide_own(i)) P.other.push_back(i);
+                    else rest[k++] = i;
                 }
+                rest.resize(k);
+            }
             back = std::move(rest);
         } else {
             back.resize(N);

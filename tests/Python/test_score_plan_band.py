@@ -222,3 +222,26 @@ def test_float_pairs_the_int16_groups_left_run_their_own_score():
     assert len(plans) == 6
     for plan in plans:
         assert plan[0] == 0 and plan[1] == n, plans
+
+
+@pytest.mark.parametrize("gap,L", [("affine", 200), ("linear", 300)])
+def test_avx512_int32_pairs_the_int16_groups_left(gap, L):
+    # AVX-512, an int32 batch of 12 equal pairs: too few for an int16 group (32 lanes), enough
+    # for an int32 one (16).  Past ~L140 (affine) / ~L250 (linear) the pair's own int16 score
+    # beats that group (0.61-0.84), so each runs alone; shorter ones keep the group.
+    if LEVEL != "avx512":
+        pytest.skip("the AVX-512 rule")
+    m = np.where(np.eye(4, dtype=bool), 1.0, -1.0)
+    p = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet="ACGT"), 2.0 if gap == "affine" else 0.0, 1.0,
+                           2.0 if gap == "affine" else 0.0, 1.0)
+    for mode in ("global", "local"):
+        for length, alone in ((L, True), (100, False)):
+            A, B = _unrelated(length, 12, 41)
+            b = nwgrad.SeqPairBatchInt32(A, B, p, n_threads=1, gap_model=gap, mode=mode, grad_mode="none")
+            ref = nwgrad.SeqPairBatchInt32(A, B, p, n_threads=1, gap_model=gap, mode=mode, grad_mode="none")
+            ref.fill = "striped"
+            b.score_and_grad()
+            ref.score_and_grad()
+            assert (np.asarray(b.scores()) == np.asarray(ref.scores())).all()
+            plan = list(b._inter_plan(score_only=True))
+            assert (plan[1] == 12) if alone else (plan[0] == 12), (mode, length, plan)
