@@ -113,3 +113,60 @@ def test_avx512_int32_lanes_linear_cap(cls):
         assert (np.asarray(b.scores()) == np.asarray(ref.scores())).all()
         plan = list(b._inter_plan(score_only=True))
         assert (plan[0] == 32) if shared else (plan[1] == 32), (L, plan)
+
+
+def _unrelated(L, n, seed):
+    rng = np.random.default_rng(seed)
+    A = ["".join("ACGT"[i] for i in rng.integers(0, 4, L)) for _ in range(n)]
+    B = ["".join("ACGT"[i] for i in rng.integers(0, 4, L)) for _ in range(n)]
+    return A, B
+
+
+def _score_plan(cls, A, B, p, gap):
+    b = cls(A, B, p, n_threads=1, gap_model=gap, mode="global", grad_mode="none")
+    ref = cls(A, B, p, n_threads=1, gap_model=gap, mode="global", grad_mode="none")
+    ref.fill = "striped"
+    b.score_and_grad()
+    ref.score_and_grad()
+    assert (np.asarray(b.scores()) == np.asarray(ref.scores())).all()
+    return list(b._inter_plan(score_only=True))
+
+
+def test_float_pairs_past_int16_run_their_own_score():
+    # A float32 batch with integral parameters shares int16 groups while int16's quarter rule
+    # holds the pair (+2 / -3 with 5 + 2k: to ~L550).  Past it the pair's own score still
+    # narrows, so it runs alone and does not fall through to the floating groups (which ran
+    # at 0.43-0.57 of it).  Unrelated pairs: the band has no say.
+    if LEVEL not in ("sse4", "avx2", "avx512"):
+        pytest.skip("the rule sits in the int16-group pass, which a float batch has from SSE4 on x86")
+    m = np.where(np.eye(4, dtype=bool), 2.0, -3.0)
+    p = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet="ACGT"), 5.0, 2.0, 5.0, 2.0)
+    A, B = _unrelated(700, 32, 21)
+    plan = _score_plan(nwgrad.SeqPairBatch, A, B, p, "affine")
+    assert plan[1] == 32, plan
+    if WIDE:
+        A, B = _unrelated(400, 32, 22)
+        plan = _score_plan(nwgrad.SeqPairBatch, A, B, p, "affine")
+        assert plan[0] == 32, plan
+
+
+def test_float_kernel_score_caps():
+    # Parameters that are not integral: the batch runs its floating kernels, and the shared
+    # ones end at caps measured against the floating own fills (2026-12-27): AVX2 affine
+    # 220000 cells, linear 125000; AVX-512 linear 800000, affine 1.6 M.
+    if not WIDE:
+        pytest.skip("the AVX2 and AVX-512 tables")
+    m = np.where(np.eye(4, dtype=bool), 0.74, -1.11)
+    aff = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet="ACGT"), 1.85, 0.74, 1.85, 0.74)
+    lin = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet="ACGT"), 0.0, 0.74, 0.0, 0.74)
+    # (a refused group of under 2^18 cells a pair stays a group in a one-thread plan and its
+    # worker runs the pairs alone, so the plan shows the cap only from 512 x 512)
+    cases = {"avx2": ((aff, "affine", 400, 620), (lin, "linear", 300, 620)),
+             "avx512": ((aff, "affine", 1000, 1500), (lin, "linear", 800, 1000))}[LEVEL]
+    for p, gap, shared_len, own_len in cases:
+        A, B = _unrelated(shared_len, 16, 23)
+        plan = _score_plan(nwgrad.SeqPairBatch, A, B, p, gap)
+        assert plan[0] == 16, (gap, shared_len, plan)
+        A, B = _unrelated(own_len, 16, 24)
+        plan = _score_plan(nwgrad.SeqPairBatch, A, B, p, gap)
+        assert plan[1] == 16, (gap, own_len, plan)
