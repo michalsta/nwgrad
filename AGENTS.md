@@ -3804,6 +3804,31 @@ at avx512 and 300 at avx2, 0 differ.  The NEON budgets were set from spot's swee
 re-run there (the machine was gone): their plans are pinned by the test, which CI's ARM64
 job runs; the default / better-route check on an M1 is owed (TODO.md).
 
+### The narrowed linear score ran the affine kernel (fixed 2026-12-27, branch `perf/narrow-linear-score`)
+
+`Aligner::narrow_score_` (int32 -> int16, int64 -> int32 score-only) set
+`job.linear = lin && score_linear_env()`. `score_linear_env()` is the `NWGRAD_SCORE_LINEAR`
+switch, 0 when unset, so every narrowed LINEAR score ran the zero-open affine D/X kernel
+instead of `score_linear_striped` (and `NWGRAD_SCORE_LINEAR=affine`, value 1, selected the
+one-row kernel: the reverse of its meaning). There since the two branches met (`93c92bd` /
+`a29aab7`, 2026-11). The same score either way, so no test could see it; it showed as the
+int32 class's linear score-only reading exactly its affine speed (protein L300 8991 / 8987
+Mcell/s) and 0.81 of the int16 class. Now the narrower type's own gate,
+`Aligner<..., N>::linear_score_one_row(backend, n_)`, on x86. **AArch64 keeps the old
+expression**: its skip window in `narrow_score_` (n 81-104) was measured against the affine
+route, and spot was not available to re-time (TODO.md).
+nighthaven (`tools/bench_narrow_linear.py`: score-only, own fills, related pairs, L60-L2000 DNA and L60-L1000
+protein, Local and Global; main `8f6d2d5` -> fix, alternating processes, best of 3 x 7),
+linear cells, fix / main: AVX2 1 thread int32 1.04-1.31 (L60 1.04-1.08, L150 1.14-1.19, L250-
+L1000 1.16-1.31), int64 1.08-1.33; 6 threads median 1.11 / 1.15; sse4 median 1.14 / 1.23, max
+1.34 / 1.41. E.g. AVX2 protein L1000 linear Global int32 11354 -> 13942, DNA L250 linear Local
+8776 -> 10886 (the int16 class: 10893). Below 1: Global DNA cells the adaptive band serves
+(L400-L2000, 0.95-0.99 with the int16 twin at 1.00-1.03; the band's own spread). Controls: the
+int16 class 1.00 (min 0.99 at 1 thread), every affine cell 0.97-1.06, median 1.00. DNA L2000 and
+sse4 protein L1000 are unchanged: the int16 proving tier (linear rows from 64 segments) takes
+them before the narrowing. That tier's threshold was set against the slow narrowed kernel;
+re-measuring it is in TODO.md.
+
 ### Score-only integer kernel: two segments a trip (branch `perf/int-unroll`, 2026-10-31)
 
 **Why.** The gcc-vs-clang residue on the integer striped kernels (clang 4-20 % faster on
