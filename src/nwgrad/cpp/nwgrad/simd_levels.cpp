@@ -1068,6 +1068,7 @@ int band_run(BandReq& q, double& score) {
                 }
             }
             if (ok) {
+                q.cells_done += static_cast<double>(blocks) * 64;
                 BandStats& ust = band_stats();
                 if (ust.on.load(std::memory_order_relaxed)) {
                     ust.bitpar.fetch_add(1, std::memory_order_relaxed);
@@ -1307,6 +1308,7 @@ int band_run(BandReq& q, double& score) {
             job.codes = nullptr; job.cstride = 0;
         }
         level_kernels(q.backend).template band_of<K>()(job);
+        q.cells_done += frac(wr) * full_cells;
         if (counting) {
             st.fills.fetch_add(1, std::memory_order_relaxed);
             st.band_cells.fetch_add(static_cast<long long>(frac(wr) * full_cells), std::memory_order_relaxed);
