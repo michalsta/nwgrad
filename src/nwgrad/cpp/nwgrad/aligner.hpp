@@ -1348,9 +1348,11 @@ struct Aligner {
     // matrix and builds its job per call, which is most of a short protein pair's time.
     // nighthaven (AVX2, 1 thread, score-only, the int32 class / float32 through the route):
     // protein affine L70 1.53, L100 1.36, L140 1.25, L200 1.15, L300 1.08-1.15, L450 1.03;
-    // protein linear L70 1.46, L100 1.26-1.32, L140 1.10-1.16, L200 0.97-1.01, L300 0.90;
-    // DNA affine 1.00, DNA linear L250-L600 0.79-0.81 (Local).  Hence the caps: cells a pair.
-    static constexpr std::size_t kFloatScoreNarrowCellsAffine = 200000, kFloatScoreNarrowCellsLinear = 30000;
+    // DNA affine 1.00.  Linear, with the int32 class's narrowed linear score on the one-row
+    // kernel (2026-12-27; before that it ran the affine kernel and lost to the route from
+    // L200): protein L70 1.05-1.06, L200 1.16-1.17, L300 1.09, L450 1.04-1.05, L700 1.02; DNA
+    // 0.97-1.01.  One cap for both gap models: cells a pair.
+    static constexpr std::size_t kFloatScoreNarrowCellsAffine = 200000, kFloatScoreNarrowCellsLinear = 200000;
     [[gnu::noinline]] bool float_score_narrow_(int backend, double& out) {
         if constexpr (std::is_floating_point_v<T> && AB == AlignBand::Full) {
             if (!fint_->ready() || !nw_float_narrow_on()) return false;
