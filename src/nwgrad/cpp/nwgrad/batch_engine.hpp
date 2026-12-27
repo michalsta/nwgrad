@@ -2826,8 +2826,36 @@ private:
             if (rows && band_take && band_batch_ok_(params_->p, tracked_) &&
                 band_score_own<T>(alpha_->size(), len_a(i), len_b(i), GM == GapModel::Affine, K.level))
                 return false;
-        // Hirschberg pairs past the cutoff split: no shared fill.
-        return !hb_splits(own_tb_(tracked_), s_.traceback == TracebackMode::Default ? FullAl::kAutoPointerCells : 0, s_.hb_cutoff, len_a(i), len_b(i));
+        // Hirschberg pairs past the cutoff split: no shared fill.  Score only keeps no path, so
+        // the question does not arise there: until 2026-12-27 it sent int16 / int32 affine
+        // Global and Glocal DNA pairs of 513 rows and more to their own score kernel (8900
+        // Mcell/s on unrelated pairs, nighthaven AVX2) from groups that run them at 15000.
+        return rows || !hb_splits(own_tb_(tracked_), s_.traceback == TracebackMode::Default ? FullAl::kAutoPointerCells : 0, s_.hb_cutoff, len_a(i), len_b(i));
+    }
+    // The band-first rule of a Global score-only plan (ensure_plan_): the share of the table
+    // under which a pair's own band beats the int16 groups, per level; which pairs are asked;
+    // and whether the batch asks at all.  Floating T: 0.20 / 0.16 (affine / linear) on AVX2,
+    // 0.095 on AVX-512 (the tables are at the rule).  Integer T, AVX2 (nighthaven, 2026-12-27,
+    // int16 and int32, own band against the groups' 15000 affine / 19800 linear): linear as
+    // floating (5 % + 2 %: 25400-34000; 10 % + 6 %: 11800-16300); affine the band is held to
+    // 0.6 of the budget under 1000 residues (band_max_pct), so pairs near the bound decline
+    // one by one and the batch falls between: 0.14.
+    double band_share_(int level) const noexcept {
+        double aff = std::is_floating_point_v<T> ? 0.20 : 0.14, lin = 0.16;
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+        if (level == static_cast<int>(SimdLevel::Avx512)) aff = lin = 0.095;
+#else
+        (void)level;
+#endif
+        return GM == GapModel::Affine ? aff : lin;
+    }
+    bool band_share_pair_(size_t i) const noexcept {
+        const size_t mn = std::min(len_a(i), len_b(i));
+        return mn != 0 && mn >= static_cast<size_t>(band_min_len());
+    }
+    bool band_share_on_(bool rows) const noexcept {
+        return rows && params_ && alpha_->size() <= 8 && band_mode() != 0 && band_batch_ok_(params_->p, tracked_) &&
+               gate_override(Gate::InterScoreSmallCells) < 0;
     }
     // What the adaptive band needs of the batch (Aligner::band_call_ / band_run): untracked,
     // every gap parameter it reads >= 0 (linear gaps: the extends).
@@ -3035,7 +3063,9 @@ private:
         if constexpr (GM == GapModel::Linear)
             if ((la + 1) * (lb + 1) > inter_linear_cap<NI, AM != AlignMode::Local>(alpha_->size(), K.level))
                 return false;
-        return !hb_splits(own_tb_(tracked_), s_.traceback == TracebackMode::Default ? FullAl::kAutoPointerCells : 0, s_.hb_cutoff, la, lb);
+        // (a score-only call keeps no path: whether the pair's traceback would split says
+        // nothing about its score kernel)
+        return rows || !hb_splits(own_tb_(tracked_), s_.traceback == TracebackMode::Default ? FullAl::kAutoPointerCells : 0, s_.hb_cutoff, la, lb);
     }
 
     // Built once and reused until the default ISA changes, the Hirschberg cutoff moves or
@@ -3163,21 +3193,13 @@ private:
             // 18300, L600 linear 36700 / 31300).  The band's speed is about a constant over its
             // share (AVX-512 linear ~3300 / share, affine ~2200 / share), and 0.11 for affine still lost at 5 % L520 (15700-17600 / 19000): 0.095 for both.
             // SSE: int16's score caps end under band_min_len, so the question never comes up.
-            static constexpr double kFloatBandShareAffine = 0.20, kFloatBandShareLinear = 0.16;
-            [[maybe_unused]] static constexpr double kFloatBandShareAffine512 = 0.095, kFloatBandShareLinear512 = 0.095;
-            double fshare = GM == GapModel::Affine ? kFloatBandShareAffine : kFloatBandShareLinear;
-#if !(defined(__aarch64__) || defined(_M_ARM64))
-            if (KN.level == static_cast<int>(SimdLevel::Avx512))
-                fshare = GM == GapModel::Affine ? kFloatBandShareAffine512 : kFloatBandShareLinear512;
-#endif
+            // The integer classes take the same rule (int32 / int64 here, every integer type
+            // in T's own plan below): band_share_.
+            const double fshare = band_share_(KN.level);
             bool fband = false;
-            auto fband_pair = [&](size_t i) {
-                const size_t mn = std::min(len_a(i), len_b(i));
-                return mn != 0 && mn >= static_cast<size_t>(band_min_len());
-            };
-            if constexpr (kFloatNarrow && AM == AlignMode::Global) {
-                if (rows && params_ && alpha_->size() <= 8 && band_mode() != 0 && band_batch_ok_(params_->p, tracked_) &&
-                    gate_override(Gate::InterScoreSmallCells) < 0) {
+            auto fband_pair = [&](size_t i) { return band_share_pair_(i); };
+            if constexpr (AM == AlignMode::Global) {
+                if (band_share_on_(rows)) {
                     std::vector<size_t> cand;
                     for (size_t i = 0; i < N; ++i)
                         if (!unit_pair(i) && fband_pair(i) && narrow_eligible_(i, KN, rows, own_narrows)) cand.push_back(i);
@@ -3231,8 +3253,23 @@ private:
                                                 a = codes_a(i); b = codes_b(i);
                                             });
             }
+        // Integer T, Global, score only: the band-first rule of the narrow plan above, for the
+        // pairs T's own groups would take (int16: all of them).
+        bool iband = false;
+        if constexpr (AM == AlignMode::Global && nw_is_int<T>)
+            if (band_share_on_(rows)) {
+                std::vector<size_t> cand;
+                for (size_t i : back)
+                    if (!unit_pair(i) && band_share_pair_(i) && inter_eligible_(i, K, rows, band_take)) cand.push_back(i);
+                if (!cand.empty())
+                    iband = band_probe_(cand, params_->p, P.backend,
+                                        [&](size_t i, std::span<const uint8_t>& a, std::span<const uint8_t>& b) {
+                                            a = codes_a(i); b = codes_b(i);
+                                        },
+                                        band_share_(K.level));
+            }
         for (size_t i : back) {
-            if (unit_pair(i) || !inter_eligible_(i, K, rows, band_take)) { P.other.push_back(i); continue; }
+            if (unit_pair(i) || !inter_eligible_(i, K, rows, band_take) || (iband && band_share_pair_(i))) { P.other.push_back(i); continue; }
             keys.push_back({len_b(i), len_a(i), i});
         }
         std::sort(keys.begin(), keys.end(), by_len);
