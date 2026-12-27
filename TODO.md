@@ -651,8 +651,10 @@ several threads.
   of the band's share itself as AVX2's do.
 
 - **float score plans, what the 2026-12-27 sweep left** (`perf/float-score-caps`): double's
-  small-alphabet caps are still the ones measured with integral parameters (run
-  `gate_sweep_dna.py --probs frac --types double`); Local and Glocal likewise; SSE and NEON
+  small-alphabet caps: measured on AVX2 the same day, one hole, not expressible as a cap --
+  affine, unrelated, non-integral: the 4-lane groups lose at L200-L800 (0.90 falling to
+  0.66) and win again from L1000 (1.15-1.31), where the own kernel's six double rows leave
+  the L1; a window rule, or the own kernel's row count, would fix it. AVX-512 unmeasured; Local and Glocal likewise; SSE and NEON
   likewise. The plan's band probe runs on the calling thread: at 8+ threads and few long
   pairs it is a visible share of the call (AVX-512 affine L1500, 64 pairs: a quarter) --
   cache its fills' results, or probe inside the workers.
