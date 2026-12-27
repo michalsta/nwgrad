@@ -130,8 +130,8 @@ def mk(L, n, sub, indel):
     return A, B
 P = nwgrad.AlignParams(nwgrad.SubstMatrix(np.where(np.eye(4, dtype=bool), 2.0, -3.0), alphabet="ACGT"), 4.0, 2.0, 4.0, 2.0)
 out = []
-for sub, indel in ((0.01, 0.005), (0.30, 0.06)):
-    A, B = mk(400, 64, sub, indel)
+for sub, indel in ((0.004, 0.0), (0.30, 0.06)):     # (close enough for AVX-512's tighter share too)
+    A, B = mk(600, 64, sub, indel)
     for cls in (nwgrad.SeqPairBatch, nwgrad.SeqPairBatchDouble):
         for gm in ("affine", "linear"):
             b = cls(A, B, P, n_threads=1, gap_model=gm, mode="global", grad_mode="none")

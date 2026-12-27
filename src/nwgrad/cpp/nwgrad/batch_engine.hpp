@@ -3156,7 +3156,20 @@ private:
             // So the band wins under ~0.20 of the table (affine) and ~0.16 (linear): between
             // 5 % + 2 % (wins everywhere) and 7 % + 3 % (affine loses; linear loses at L320-400
             // and ties from L520).  The share is the mean over up to 8 sampled pairs.
+            // AVX-512: the groups run 32 lanes there, 18500 (affine) / 31000 (linear) Mcell/s
+            // on solace, so the band must cover less: with AVX2's bounds close pairs lost at
+            // L320-L400 (2-5 % divergence, band / groups: linear 18700-24200 / 31000, affine
+            // 13300 / 19400) and won only where the share is ~0.09 (2 % at L520 affine 24500 /
+            // 18300, L600 linear 36700 / 31300).  The band's speed is about a constant over its
+            // share (AVX-512 linear ~3300 / share, affine ~2200 / share): 0.095 and 0.11.
+            // SSE: int16's score caps end under band_min_len, so the question never comes up.
             static constexpr double kFloatBandShareAffine = 0.20, kFloatBandShareLinear = 0.16;
+            [[maybe_unused]] static constexpr double kFloatBandShareAffine512 = 0.11, kFloatBandShareLinear512 = 0.095;
+            double fshare = GM == GapModel::Affine ? kFloatBandShareAffine : kFloatBandShareLinear;
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+            if (KN.level == static_cast<int>(SimdLevel::Avx512))
+                fshare = GM == GapModel::Affine ? kFloatBandShareAffine512 : kFloatBandShareLinear512;
+#endif
             bool fband = false;
             auto fband_pair = [&](size_t i) {
                 const size_t mn = std::min(len_a(i), len_b(i));
@@ -3173,7 +3186,7 @@ private:
                                             [&](size_t i, std::span<const uint8_t>& a, std::span<const uint8_t>& b) {
                                                 a = codes_a(i); b = codes_b(i);
                                             },
-                                            GM == GapModel::Affine ? kFloatBandShareAffine : kFloatBandShareLinear);
+                                            fshare);
                 }
             }
             for (size_t i = 0; i < N; ++i) {
