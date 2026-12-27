@@ -1540,10 +1540,19 @@ inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20
 // int32's caps are the same and are the ones that bind: a pair an int16 group refuses goes
 // back to its batch's own plan, where an int64 batch's narrow groups are int32's and an
 // int32 batch's groups are its own -- with int16 capped alone the sweep did not move.
+// int32 small_glob_lin (2026-12-27, solace, Gentoo, 1 thread, tools/gate_sweep_dna.py
+// --probs big: parameters past int16 at every length, so the groups are int32 lanes; ragged
+// batches, 32 cells).  The own linear score route has the band and the int16 proving tier;
+// the 16-lane int32 groups have neither.  Shared / own, related pairs: +-10 % lengths L300
+// 1.21, L400 1.06, L500 0.90, L620 0.76, L800 0.57, L1000-L1500 0.51-0.46; mixed 0.95 at
+// L300, 0.50 at L800; wide 0.88 at L300, 0.31 at L1500.  Unrelated: 1.39 at L300, 1.13 at
+// L620, 1.03 at L1000, 0.96 at L1500.  Cap / better arm, geomean (worst): 150000 0.989
+// (0.85), 250000 0.992 (0.89), 400000 0.968 (0.84), 600000 0.936, 1 M 0.881, the 4 M before
+// 0.777 (0.46).  Affine has no such gap (0.93-1.06 either way) and keeps its cap.
 inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33000,     3072,      18432,   30000000,   40000000, kGateNoCap,     520000,      31000,     520000,     520000 },
                                                  {     160000,    14700,      33000,     3072,      18432,   16000000,   31000000, kGateNoCap,     160000,      23000,     160000,     160000 },
                                                  {       1700,     1700,       4000,     1536,       1536,    4000000,    4000000, kGateNoCap,       1700,       1700,       1700,       1700 },   // int16 (small_*: 2026-12-17, above; group_kb: 2026-12-25, "AVX-512 routing" below)
-                                                 {       2600,     3800,       4000,     2048,       2048,    4000000,    4000000, kGateNoCap,       2600,       3800,       2600,       2600 },   // int32 (small_*: as int16's; group_kb: 2026-12-25, an int64 batch's groups, kInt64NarrowGroupKb512)
+                                                 {       2600,     3800,       4000,     2048,       2048,    4000000,    4000000, kGateNoCap,       2600,       3800,       2600,       2600,     250000 },   // int32 (small_*: as int16's; small_glob_lin: 2026-12-27, below; group_kb: 2026-12-25, an int64 batch's groups, kInt64NarrowGroupKb512)
                                                  {       1700,     3800,       6600,     1500,       2048,       4700,    2500000, kGateNoCap,       1700,       3800,       1700,       1700 },   // int64 (small_glob: 2026-12-17, below)
                                                  3072, 8192, 20000,
                                                  { 7000, 10000, 1000, 7000 }, { 5000, 5000, 0, 0 }, 16384, 40000000 };

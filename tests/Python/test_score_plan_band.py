@@ -87,3 +87,26 @@ def test_a_group_past_one_threads_share_is_cut(cls):
     assert (s1 == s4).all()
     if WIDE:
         assert p1[0] == 16 and p4[1] == 16
+
+
+def test_avx512_int32_lanes_linear_cap():
+    # Parameters past int16: an int32 batch's groups are int32 lanes.  On AVX-512 their
+    # linear Global score cap ends between 500 x 500 and 620 x 620 cells (the own route has
+    # the band and the proving tier, the groups neither); unrelated pairs, so that the
+    # band-first rule leaves the plan to the cap.  Same scores either way.
+    if LEVEL != "avx512":
+        pytest.skip("the AVX-512 table")
+    m = np.where(np.eye(4, dtype=bool), 600.0, -900.0)
+    p = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet="ACGT"), 0.0, 600.0, 0.0, 600.0)
+    rng = np.random.default_rng(9)
+    for L, shared in ((400, True), (620, False)):
+        A = ["".join("ACGT"[i] for i in rng.integers(0, 4, L)) for _ in range(32)]
+        B = ["".join("ACGT"[i] for i in rng.integers(0, 4, L)) for _ in range(32)]
+        b = nwgrad.SeqPairBatchInt32(A, B, p, n_threads=1, gap_model="linear", mode="global", grad_mode="none")
+        ref = nwgrad.SeqPairBatchInt32(A, B, p, n_threads=1, gap_model="linear", mode="global", grad_mode="none")
+        ref.fill = "striped"
+        b.score_and_grad()
+        ref.score_and_grad()
+        assert (np.asarray(b.scores()) == np.asarray(ref.scores())).all()
+        plan = list(b._inter_plan(score_only=True))
+        assert (plan[0] == 32) if shared else (plan[1] == 32), (L, plan)

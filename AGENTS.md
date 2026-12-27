@@ -5118,6 +5118,16 @@ AVX2's: three groups of 32 int16 lanes (96 uniform L300 pairs) cut into own fill
 outruns its pairs' own fills by more than the 1.4x the rule assumes; and the mixed batch
 at L800, 8 threads, reads 0.81-0.85 of main. Both in TODO.md.
 
+**AVX-512 int32-lane groups, linear Global: capped at 250000 cells** (branch
+`perf/avx512-int32-lin-cap`, the same day; `score_small_global_lin` of the int32 row, which
+also serves an int64 batch's narrow groups). The ragged sweep above put a number on the
+hole: with parameters past int16 (`gate_sweep_dna.py --probs big`, alt x 300) the 16-lane
+int32 groups ran related pairs at 0.90 of their own fills at L500, 0.57 at L800, 0.46 at
+L1500 (wide batches 0.31), since the own route has the band and the int16 proving tier.
+Unrelated pairs favour the groups to ~L1000 (1.39 at L300, 1.03 at L1000). Cap / better
+arm, geomean over 32 cells (worst): 150000 0.989 (0.85), 250000 0.992 (0.89), 400000
+0.968, 1 M 0.881, the 4 M before 0.777 (0.46). Affine shows no such gap.
+
 Not done: the streaming `align()`
 (its plan has no band probe for integers, so it keeps the traceback rule, which is what
 sends its close pairs to the band); a real int32 score cap for AVX-512.
