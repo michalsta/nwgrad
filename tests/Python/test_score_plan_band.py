@@ -15,6 +15,14 @@ LEVEL = nwgrad.get_isa_level()
 WIDE = LEVEL in ("avx2", "avx512")      # (narrower levels' int16 score caps end below these lengths)
 
 
+def _other_backend_forced():
+    """NWGRAD_FORCE_KERNEL=simd runs the suite once per level, passing kernel=<level> to every
+    batch (conftest); a test of the strongest level's table has nothing to say then."""
+    import sys
+    cur = getattr(sys.modules.get("conftest"), "_current_backend", None)
+    return cur not in (None, "auto", "simd", LEVEL)
+
+
 def _pairs(L, n, sub, indel, seed):
     rng = np.random.default_rng(seed)
     A = ["".join("ACGT"[i] for i in rng.integers(0, 4, L)) for _ in range(n)]
@@ -170,7 +178,7 @@ def test_float_kernel_score_caps():
     # Parameters that are not integral: the batch runs its floating kernels, and the shared
     # ones end at caps measured against the floating own fills (2026-12-27): AVX2 affine
     # 220000 cells, linear 125000; AVX-512 linear 800000, affine 1.6 M.
-    if not WIDE:
+    if not WIDE or _other_backend_forced():
         pytest.skip("the AVX2 and AVX-512 tables")
     m = np.where(np.eye(4, dtype=bool), 0.74, -1.11)
     aff = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet="ACGT"), 1.85, 0.74, 1.85, 0.74)
@@ -229,7 +237,7 @@ def test_avx512_int32_pairs_the_int16_groups_left(gap, L):
     # AVX-512, an int32 batch of 12 equal pairs: too few for an int16 group (32 lanes), enough
     # for an int32 one (16).  Past ~L140 (affine) / ~L250 (linear) the pair's own int16 score
     # beats that group (0.61-0.84), so each runs alone; shorter ones keep the group.
-    if LEVEL != "avx512":
+    if LEVEL != "avx512" or _other_backend_forced():
         pytest.skip("the AVX-512 rule")
     m = np.where(np.eye(4, dtype=bool), 1.0, -1.0)
     p = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet="ACGT"), 2.0 if gap == "affine" else 0.0, 1.0,
