@@ -237,17 +237,26 @@ static void band_antidiag(BandJob<T>& job) {
         if constexpr (Codes) job.codes[static_cast<std::size_t>(e)] = 3;
     }
 
+    // STEADY rows: the whole band, no border cell (kmin == lo, kmax == hi, t past both
+    // borders' cells).  Nearly every row of a narrow band is one, and a narrow row is two or
+    // three vectors, so what a row costs is its bookkeeping: there the row's extent is two
+    // constants (by parity) and the first vector needs no trimming.
+    const int tS = std::max(hi, -lo) + 1, tE = std::min(2 * m + lo, 2 * n - hi);
     for (int t = 1; t <= m + n; ++t) {
         const int p = (t - lo) & 1;
-        const int kmin = std::max({lo, -t, t - 2 * m});
-        const int kmax = std::min({hi, t, 2 * n - t});
-        const int e_lo = (kmin - lo - p + 1) >> 1;
-        const int e_hi = (kmax - lo - p) >> 1;
+        const bool steady = t >= tS && t <= tE;
+        int e_lo = 0, e_hi = (hi - lo - p) >> 1;
+        if (!steady) {
+            const int kmin = std::max({lo, -t, t - 2 * m});
+            const int kmax = std::min({hi, t, 2 * n - t});
+            e_lo = (kmin - lo - p + 1) >> 1;
+            e_hi = (kmax - lo - p) >> 1;
+        }
         const int i0 = (t - lo - p) / 2;        // i = i0 - e
         const int j0 = (t + lo + p) >> 1;       // j = j0 + e
         int el = e_lo, eh = e_hi;
-        const bool top = e_hi >= e_lo && i0 - e_hi == 0;    // the cell (0, t)
-        const bool left = e_hi >= e_lo && j0 + e_lo == 0;   // the cell (t, 0)
+        const bool top = !steady && e_hi >= e_lo && i0 - e_hi == 0;    // the cell (0, t)
+        const bool left = !steady && e_hi >= e_lo && j0 + e_lo == 0;   // the cell (t, 0)
         if (top) --eh;
         if (left) ++el;
         const unsigned char* arow = ar + (m - i0);           // code of a_i at arow[e]
@@ -258,9 +267,10 @@ static void band_antidiag(BandJob<T>& job) {
                 sbuf[e] = blk[static_cast<std::size_t>(arow[e]) * nalpha + brow[e]];
         }
         // Vectors kb .. ke of the grid hold the row's cells el .. eh.
-        const int kb = el / W, ke = eh / W;
-        const V cut_lo(static_cast<T>(el - kb * W)), cut_hi(static_cast<T>(eh - ke * W));
-        const auto row = [&]<bool P1>() __attribute__((always_inline)) {
+        const int kb_row = el / W, ke = eh / W;
+        const V cut_lo(static_cast<T>(el - kb_row * W)), cut_hi(static_cast<T>(eh - ke * W));
+        const auto row = [&]<bool P1, bool Steady>() __attribute__((always_inline)) {
+        const int kb = Steady ? 0 : kb_row;
         V cur[3], nbr[3];   // of t - 1: vector k, and its neighbour (k - 1 when p = 0, k + 1 when p = 1)
         for (int tb = 0; tb < kTables; ++tb) {
             if constexpr (P1) cur[tb] = ld(g[1][tb] + kb * W);
@@ -282,7 +292,7 @@ static void band_antidiag(BandJob<T>& job) {
             }
             // Lanes outside el .. eh take the sentinel (band_set_lt: where a < b).
             const auto trim = [&](V& v) __attribute__((always_inline)) {
-                if (k == kb) band_set_lt(v, viota, cut_lo, vninf);
+                if constexpr (!Steady) if (k == kb) band_set_lt(v, viota, cut_lo, vninf);
                 if (k == ke) band_set_lt(v, cut_hi, viota, vninf);
             };
             V s;
@@ -347,12 +357,18 @@ static void band_antidiag(BandJob<T>& job) {
             }
         }
         };
-        if (eh >= el) {
-            if (p) row.template operator()<true>();
-            else   row.template operator()<false>();
+        if (steady) {
+            if (p) row.template operator()<true, true>();
+            else   row.template operator()<false, true>();
+            // (vector -1 holds sentinels in every generation: nothing but sentinels is ever stored there)
+            if (e_hi + 2 >= (ke + 1) * W)
+                for (int tb = 0; tb < kTables; ++tb) st(g[0][tb] + (ke + 1) * W, vninf);
+        } else if (eh >= el) {
+            if (p) row.template operator()<true, false>();
+            else   row.template operator()<false, false>();
             // The two sentinels below e_lo and above e_hi that no stored vector covered.
             for (int tb = 0; tb < kTables; ++tb) {
-                if (e_lo - 2 < kb * W) st(g[0][tb] + (kb - 1) * W, vninf);
+                if (e_lo - 2 < kb_row * W) st(g[0][tb] + (kb_row - 1) * W, vninf);
                 if (e_hi + 2 >= (ke + 1) * W) st(g[0][tb] + (ke + 1) * W, vninf);
             }
         } else {
