@@ -1515,10 +1515,18 @@ inline constexpr GateLevelCaps kGateCapsSse    { {       6600,     1700,      20
                                                  {          0,     1700,          0,     3072,      12288,          0,          0,          0,          0,       1700,       3800,       3800 },   // int64
                                                  3072, 8192, 33000,
                                                  { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0, 200000 };
+// AVX2 int32 lanes, score-only caps over small alphabets, re-measured 2026-12-27 (nighthaven,
+// DNA L x L +-10 %, parameters int16 cannot hold -- so these are the 8-lane int32 groups
+// against the pair's own int32 score, which is also what an int64 batch's groups are; 1 and
+// 6 threads alike; groups / own): Global linear L60 1.50, L80 1.26, L100 1.12, L150 0.96;
+// Global affine L60 1.26, L80 1.07, L100 0.95; Local linear L60 1.36, L80 1.05, L100 0.83;
+// Local affine L60 1.16, L80 0.91.  The caps had all been 1900 cells (L43): the default ran at
+// 0.67-0.80 of the groups at L40-L60, and an int64 batch with narrow parameters at 0.49-0.63
+// at L60-L100 (its groups take the byte-table lookup: 9500 Mcell/s against 6200).
 inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20000,     3072,      12288,       4700,     220000, kGateNoCap,      31000,      10300,      31000,      31000,          0, 600, 300 },   // float32 (band: 2026-12-24, below)
                                                  {       6600,     1700,      20000,     3072,      12288,       1900, kGateNoCap, kGateNoCap,       6600,       6600,       6600,       6600,      30000, 350,   0 },   // double (small_glob_lin, band: 2026-12-24)
                                                  {       1700,     1700,       4000,     1280,       1536,      41000,    1000000, kGateNoCap,       1700,       1700,       1700,       1700,     600000 },   // int16 (2026-12-16, below)
-                                                 {       1700,     3800,       4000,     2560,       2048,       1900,       1900, kGateNoCap,       1700,       3800,       1700,       1700 },
+                                                 {       1700,     3800,       4000,     2560,       2048,       5000,       8000, kGateNoCap,       1700,       3800,       1700,       1700,      14000, 0, 0, 8000 },   // int32 (small_*: 2026-12-27, below)
                                                  {       3800,     1700,       2500,     3072,      12288,       2800,       1900, kGateNoCap,       3800,       1700,       3800,       3800 },
                                                  3072, 8192, 20000,
                                                  { 1000, 2000, 0, 5000 }, { 0, 0, 0, 0 }, 16384, 125000 };
