@@ -208,6 +208,22 @@ struct InterScoreGate {
                 return false;
         return true;
     };
+    // A group that PASSES the gate but holds more cells than one thread's share of the batch
+    // (2 cut_cells) is cut too: a group is one task, and a call lasts at least as long as
+    // its longest task.  Its pairs' own fills cost ~1.4x the group's lanes (int16 affine,
+    // AVX2: 11000 against 15000 Mcell/s) but spread over the threads.  Until 2026-12-27 a
+    // rule about tracebacks (BatchEngine::inter_eligible_) did this by accident for int16
+    // Global pairs of 513 rows and more; without either, a mixed batch (half miRNA, half
+    // DNA of 300-835 residues, 320 pairs, 6 threads) ran at 0.63 of that.
+    auto big = [&](const std::vector<InterKey>& v, size_t g, size_t e) {
+        if (gate.cut_cells == SIZE_MAX || gate.cut_cells > SIZE_MAX / 2 || e - g < 2) return false;
+        size_t cells = 0;
+        for (size_t k = g; k < e; ++k) {
+            if (gate.int8 && std::max(v[k].len_a, v[k].len_b) <= 127) return false;   // (ensure_plan8_ moves whole groups)
+            cells += (v[k].len_a + 1) * (v[k].len_b + 1);
+        }
+        return cells > 2 * gate.cut_cells;
+    };
     const size_t tile = inter_group_tiles(keys.size(), W);
     elig.reserve(elig.size() + keys.size());
     if (gate.ok) {
@@ -234,6 +250,10 @@ struct InterScoreGate {
                 }
                 groups.emplace_back(elig.size(), elig.size() + (e - g));
                 for (size_t k = g; k < e; ++k) elig.push_back(old[k].i);
+                return;
+            }
+            if (big(old, g, e)) {
+                for (size_t k = g; k < e; ++k) gated.push_back(old[k].i);
                 return;
             }
             if (tile > 1) { keep.insert(keep.end(), old.begin() + g, old.begin() + e); return; }
@@ -3868,8 +3888,12 @@ private:
             };
             for (size_t t; (t = idx.fetch_add(1, std::memory_order_relaxed)) < tasks; ) {
                 if (!inter) { own(t); continue; }
+                // Groups are taken LONGEST FIRST (the plans hold them by rising length): the
+                // workers take tasks as they come, so with the longest group last one worker
+                // ran it alone after the others had finished (10 groups of 300-835 residues on
+                // 6 threads: the call lasts 13.2 units of work that way, 10.2 this way).
                 if (t < NG) {   // a narrow group (narrow_score_group_), else its pairs' own scores
-                    const auto [ns, ne] = PL.ngroups[t];
+                    const auto [ns, ne] = PL.ngroups[NG - 1 - t];
                     if (!narrow_score_group_(PL.nbackend, PL.nelig.data() + ns, ne - ns, w))
                         narrow_refused(PL.nelig, ns, ne - ns);
                     continue;
@@ -3905,7 +3929,7 @@ private:
                     continue;
                 }
                 if (t >= G8 + G) { own(other[t - G8 - G]); continue; }
-                const auto [s, e] = groups[t - G8];
+                const auto [s, e] = groups[G - 1 - (t - G8)];
                 run16(elig, s, e - s);
             }
             // The last re-runs: a group if it fills one (inter_group_filled), else their own fills.
