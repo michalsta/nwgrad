@@ -234,14 +234,19 @@ def test_avx512_int32_pairs_the_int16_groups_left(gap, L):
     m = np.where(np.eye(4, dtype=bool), 1.0, -1.0)
     p = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet="ACGT"), 2.0 if gap == "affine" else 0.0, 1.0,
                            2.0 if gap == "affine" else 0.0, 1.0)
-    for mode in ("global", "local"):
-        for length, alone in ((L, True), (100, False)):
-            A, B = _unrelated(length, 12, 41)
-            b = nwgrad.SeqPairBatchInt32(A, B, p, n_threads=1, gap_model=gap, mode=mode, grad_mode="none")
-            ref = nwgrad.SeqPairBatchInt32(A, B, p, n_threads=1, gap_model=gap, mode=mode, grad_mode="none")
-            ref.fill = "striped"
-            b.score_and_grad()
-            ref.score_and_grad()
-            assert (np.asarray(b.scores()) == np.asarray(ref.scores())).all()
-            plan = list(b._inter_plan(score_only=True))
-            assert (plan[1] == 12) if alone else (plan[0] == 12), (mode, length, plan)
+    from nwgrad import _tuning
+    _tuning.set_gate("inter_min_fill", "default")   # (the suite lets any group share: conftest)
+    try:
+        for mode in ("global", "local"):
+            for length, alone in ((L, True), (100, False)):
+                A, B = _unrelated(length, 12, 41)
+                b = nwgrad.SeqPairBatchInt32(A, B, p, n_threads=1, gap_model=gap, mode=mode, grad_mode="none")
+                ref = nwgrad.SeqPairBatchInt32(A, B, p, n_threads=1, gap_model=gap, mode=mode, grad_mode="none")
+                ref.fill = "striped"
+                b.score_and_grad()
+                ref.score_and_grad()
+                assert (np.asarray(b.scores()) == np.asarray(ref.scores())).all()
+                plan = list(b._inter_plan(score_only=True))
+                assert (plan[1] == 12) if alone else (plan[0] == 12), (mode, length, plan)
+    finally:
+        _tuning.set_gate("inter_min_fill", None)
