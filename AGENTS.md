@@ -5170,13 +5170,13 @@ not the floating kernels. `tools/gate_sweep_dna.py --probs frac` (DNA 0.74 / -1.
   still narrows. DNA +2 / -3 with 5 + 2k from ~L550: groups / own 0.43-0.57 on both levels.
   Now its own fill (Global, score only, alphabets up to 8, x86).
 Ragged sweep (352 cells, float32, three parameter sets, related and unrelated, scores equal
-across arms), new / before, geomean (range). solace AVX-512, 1 thread: linear 1.26-1.46 (0.96
-- 8.2), affine integral 1.27-1.64 (to 5.3), affine non-integral 1.07 (0.84-2.0); 8 threads
-linear 1.15-1.31, affine integral 1.09-1.49 (before the affine band length was dropped:
-non-integral 1.00, 0.73-1.32). nighthaven AVX2, 1 | 6 threads: affine integral 1.17 | 1.17 (to
+across arms), new / before, geomean (range). solace AVX-512, 1 thread: linear 1.28-1.47 (0.97
+- 8.4), affine integral 1.28-1.66 (to 5.6), affine non-integral 1.08 (0.82-2.3); 8 threads
+linear 1.13-1.31 (0.98-4.1), affine integral 1.07-1.49, affine non-integral 1.02 (0.99-1.23;
+with the affine band length it had read 1.00, 0.73-1.32). nighthaven AVX2, 1 | 6 threads: affine integral 1.17 | 1.17 (to
 2.9), affine non-integral 1.02 | 1.05 (0.94-1.71), linear 1.00-1.02 | 0.99-1.05. Default /
-better arm on AVX-512: 0.61-0.81 -> 0.95-1.01. One loss by design: AVX-512 affine unrelated
-L1500 at one thread, 0.84 (the groups still win there alone and lose at 8 threads). double is
+better arm on AVX-512: 0.61-0.79 -> 0.94-1.01. One loss by design: AVX-512 affine unrelated
+L1500 at one thread, 0.82 (the groups still win there alone and lose at 8 threads). double is
 unmeasured and unchanged.
 
 Not done: the streaming `align()`
