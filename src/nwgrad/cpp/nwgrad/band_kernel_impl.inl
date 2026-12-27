@@ -277,18 +277,21 @@ static void band_antidiag(BandJob<T>& job) {
         // Vectors kb .. ke of the grid hold the row's cells el .. eh.
         const int kb_row = el / W, ke = eh / W;
         const V cut_lo(static_cast<T>(el - kb_row * W)), cut_hi(static_cast<T>(eh - ke * W));
-        // Reg: the offset view of t - 1 as a window of two vectors (narrow rows); else a load
-        // at the offset (wide rows, whose stores have long retired: see band_down1).
-        const auto row = [&]<bool P1, bool Steady, bool Reg>() __attribute__((always_inline)) {
+        // Three forms of a row.  Grid, Reg: vectors on the grid, the offset view of t - 1 a
+        // window of two of them (the steady rows of a narrow band).  Grid alone: the same
+        // stores, the offset view loaded (that band's other rows).  Neither: vectors from the
+        // row's first cell, running past its last (a wide band: its stores have long retired
+        // when the next row loads them, and the trimming costs its rows ~10 %).
+        const auto row = [&]<bool P1, bool Steady, bool Reg, bool Grid>() __attribute__((always_inline)) {
         const int kb = Steady ? 0 : kb_row;
+        const int e0 = Grid ? kb * W : el, e1 = Grid ? ke * W : eh;
         V cur[3], nbr[3];   // of t - 1: vector k, and its neighbour (k - 1 when p = 0, k + 1 when p = 1)
         if constexpr (Reg)
         for (int tb = 0; tb < kTables; ++tb) {
             if constexpr (P1) cur[tb] = ld(g[1][tb] + kb * W);
             else              nbr[tb] = ld(g[1][tb] + (kb - 1) * W);
         }
-        for (int k = kb; k <= ke; ++k) {
-            const int e = k * W;
+        for (int e = e0; e <= e1; e += W) {
             V atv[3], ath[3];   // the rows of t - 1 at e + voff and at e + hoff
             for (int tb = 0; tb < kTables; ++tb) {
                 if constexpr (!Reg) {
@@ -305,9 +308,11 @@ static void band_antidiag(BandJob<T>& job) {
                 }
             }
             // Lanes outside el .. eh take the sentinel (band_set_lt: where a < b).
-            const auto trim = [&](V& v) __attribute__((always_inline)) {
-                if constexpr (!Steady) if (k == kb) band_set_lt(v, viota, cut_lo, vninf);
-                if (k == ke) band_set_lt(v, cut_hi, viota, vninf);
+            const auto trim = [&]([[maybe_unused]] V& v) __attribute__((always_inline)) {
+                if constexpr (Grid) {
+                    if constexpr (!Steady) if (e == e0) band_set_lt(v, viota, cut_lo, vninf);
+                    if (e == e1) band_set_lt(v, cut_hi, viota, vninf);
+                }
             };
             V s;
             if constexpr (Sub == 1) {
@@ -372,20 +377,23 @@ static void band_antidiag(BandJob<T>& job) {
             }
         }
         };
-        if (steady) {
-            if (reg) {
-                if (p) row.template operator()<true, true, true>();
-                else   row.template operator()<false, true, true>();
-            } else {
-                if (p) row.template operator()<true, true, false>();
-                else   row.template operator()<false, true, false>();
+        if (!reg) {
+            if (p) row.template operator()<true, false, false, false>();
+            else   row.template operator()<false, false, false, false>();
+            for (int tb = 0; tb < kTables; ++tb) {
+                T* r = g[0][tb];
+                r[e_lo - 2] = NINF; r[e_lo - 1] = NINF;
+                r[e_hi + 1] = NINF; r[e_hi + 2] = NINF;
             }
+        } else if (steady) {
+            if (p) row.template operator()<true, true, true, true>();
+            else   row.template operator()<false, true, true, true>();
             // (vector -1 holds sentinels in every generation: nothing but sentinels is ever stored there)
             if (e_hi + 2 >= (ke + 1) * W)
                 for (int tb = 0; tb < kTables; ++tb) st(g[0][tb] + (ke + 1) * W, vninf);
         } else if (eh >= el) {
-            if (p) row.template operator()<true, false, false>();
-            else   row.template operator()<false, false, false>();
+            if (p) row.template operator()<true, false, false, true>();
+            else   row.template operator()<false, false, false, true>();
             // The two sentinels below e_lo and above e_hi that no stored vector covered.
             for (int tb = 0; tb < kTables; ++tb) {
                 if (e_lo - 2 < kb_row * W) st(g[0][tb] + (kb_row - 1) * W, vninf);
