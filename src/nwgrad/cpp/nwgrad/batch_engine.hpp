@@ -2880,16 +2880,20 @@ private:
     // `wide`: the groups run lanes wider than int16 (an int32 / int64 batch's own groups, an
     // int64 batch's int32 ones).  Those are 2-5x slower than the band wherever it holds at
     // all (solace AVX-512, int32 linear, shared / own: 2 % + 1 % L900 15600 / 58000, 5 % + 2 %
-    // 15500 / 36600; unrelated, where it declines, 17400 / 17600): the band's own budget
-    // (half the table) is the bound.
+    // 15500 / 36600; unrelated, where it declines, 17400 / 17600).  The bound is the band's
+    // speed over the groups': ~3200 Mcell/s over its share, against AVX-512 int32 groups at
+    // 12400 (linear) / 8100 (affine): 0.25.  (With the band's own budget, 0.5, as the bound,
+    // 10 % + 6 % divergent L320-L400 linear ran its band at 8500-10200 against 12400.)
+    // Elsewhere wide groups are rare (their caps end them early) and slower still
+    // (AVX2 int32 linear 6600): 0.45.
     double band_share_(int level, bool wide = false) const noexcept {
-        if (wide) return 0.5;
-        double aff = 0.20, lin = 0.16;
+        double aff = 0.20, lin = 0.16, wid = 0.45;
 #if !(defined(__aarch64__) || defined(_M_ARM64))
-        if (level == static_cast<int>(SimdLevel::Avx512)) aff = lin = 0.095;
+        if (level == static_cast<int>(SimdLevel::Avx512)) { aff = lin = 0.095; wid = 0.25; }
 #else
         (void)level;
 #endif
+        if (wide) return wid;
         return GM == GapModel::Affine ? aff : lin;
     }
     // inter_plan_cut's cut of a passing group past one thread's share: only under the
