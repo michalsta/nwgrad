@@ -427,13 +427,13 @@ inline bool nw_int_bound_narrow(const NwIntBound<T>& ib, NwIntBound<N>& nb) noex
 // keep testing the floating kernels) or NWGRAD_FLOAT_NARROW=0 turns it off.
 struct FloatNarrowStats { std::atomic<bool> on{false}; std::atomic<long long> runs{0}, lanes{0}; };
 inline FloatNarrowStats& float_narrow_stats() noexcept { static FloatNarrowStats s; return s; }
-// AArch64: off unless NWGRAD_FLOAT_NARROW=1 -- untimed there (correct: the suite and the probes
-// run it), and the float route's int32 lanes lost on the M1 for float32 affine scores.
-#if defined(__aarch64__) || defined(_M_ARM64)
-inline constexpr bool kFloatNarrowDefault = false;
-#else
+// AArch64 too since 2026-12-27 (it had been off, untimed).  spot (M1, macOS), float32 / double
+// batches with integral parameters, DNA 30-800 residues, paths and hard gradients, 1 thread,
+// on / off, results identical: float32 Global affine 1.7-2.7, linear 1.4-3.3, Local 2.0-3.2;
+// double Global affine 2.7-5.0, linear 3.3-7.0, Local 3.4-5.8 (L800: 1.0-1.6).  The one loss,
+// related Global linear pairs of 400-800 residues (0.41-0.80: int16 groups took them from the
+// band), is what BatchEngine::band_share_paths_ answers.
 inline constexpr bool kFloatNarrowDefault = true;
-#endif
 inline bool nw_float_narrow_on() noexcept {
     static const bool on = [] {
         const int64_t v = env_nonneg_int("NWGRAD_FLOAT_NARROW");

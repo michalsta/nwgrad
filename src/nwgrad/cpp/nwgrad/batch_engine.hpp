@@ -2963,8 +2963,31 @@ private:
         return mn != 0 && mn >= static_cast<size_t>(band_min_len());
     }
     bool band_share_on_(bool rows) const noexcept {
-        return rows && params_ && alpha_->size() <= 8 && band_mode() != 0 && band_batch_ok_(params_->p, tracked_) &&
-               gate_override(Gate::InterScoreSmallCells) < 0;
+        return (rows || band_share_paths_()) && params_ && alpha_->size() <= 8 && band_mode() != 0 &&
+               band_batch_ok_(params_->p, tracked_) && gate_override(Gate::InterScoreSmallCells) < 0;
+    }
+    // AArch64, linear gaps: the band-first rule for TABLE fills too (paths, hard gradients).
+    // The M1's group budgets are wide (int16 12 MiB at one thread: linear pairs to ~L850), so
+    // related Global pairs of 300-850 residues sat in int16 groups that the band never reaches:
+    // spot, 2026-12-27, Global linear paths, 5 % + 2 % divergent, band on / off: int16 and int32
+    // L600 1.00, L1000 1.00 (in groups either way), L2000 6.2-6.9 (past the budget); float32
+    // (own fills at these sizes) L600 3.2, L1000 3.3.  x86's budgets end the groups near the
+    // band's minimum length; affine's three tables end them at ~L500 on the M1 as well.
+    // Only where the pair's own fill may take the band's path: the Pointers class.
+    bool band_share_paths_() const noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        if constexpr (GM == GapModel::Linear)
+            return grad_mode_ != GradMode::Soft &&
+                   (s_.traceback == TracebackMode::Default || s_.traceback == TracebackMode::Pointers ||
+                    s_.traceback == TracebackMode::Grid);
+#endif
+        return false;
+    }
+    // The share of the table under which the band beats the groups: the score plans' measured
+    // values, and for table fills the band's own budget (its paths ran 2.4-3x the groups' at
+    // 10 % + 6 % divergence, the widest band the policy runs).
+    double band_first_share_(int level, bool wide, bool rows) const noexcept {
+        return rows ? band_share_(level, wide) : 0.5;
     }
     // What the adaptive band needs of the batch (Aligner::band_call_ / band_run): untracked,
     // every gap parameter it reads >= 0 (linear gaps: the extends).
@@ -3335,7 +3358,7 @@ private:
             auto wide_own = [&](size_t i) {
                 return wide_rows_own && (len_a(i) + 1) * (len_b(i) + 1) > wide_from && narrow_holds_(i);
             };
-            const double fshare = band_share_(KN.level, sizeof(NI) > 2);
+            const double fshare = band_first_share_(KN.level, sizeof(NI) > 2, rows);
             bool fband = false;
             auto fband_pair = [&](size_t i) { return band_share_pair_(i); };
             if constexpr (AM == AlignMode::Global) {
@@ -3418,7 +3441,7 @@ private:
                                         [&](size_t i, std::span<const uint8_t>& a, std::span<const uint8_t>& b) {
                                             a = codes_a(i); b = codes_b(i);
                                         },
-                                        band_share_(K.level, sizeof(T) > 2));
+                                        band_first_share_(K.level, sizeof(T) > 2, rows));
             }
         for (size_t i : back) {
             if (unit_pair(i) || !inter_eligible_(i, K, rows, band_take) || (iband && band_share_pair_(i))) { P.other.push_back(i); continue; }
