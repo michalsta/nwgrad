@@ -580,3 +580,38 @@ def test_one_worker_alternates_shared_and_own_table_fills(prec, mode, traceback)
                 assert u == v
             else:
                 assert np.array_equal(u, v)
+
+
+@pytest.mark.parametrize("prec", ["double", "float32"])
+@pytest.mark.parametrize("mode", ["global", "local", "glocal"])
+@pytest.mark.parametrize("ragged", [False, True])
+def test_padded_row_strides(prec, mode, ragged):
+    """The one table's rows are padded where a row would be a multiple of 4096 bytes or
+    just past one (inter_table_stride); the lanes must adopt that stride.  B lengths that
+    hit it at 48, 96 and 192 bytes a cell (and their neighbours), in groups of one B length
+    and in ragged ones, on every level: the same as the own fills, banded steps included."""
+    rng = np.random.default_rng(92)
+    hits = [20, 21, 22, 41, 42, 43, 44, 63, 64, 84, 85, 86, 90, 106, 127, 128, 170, 171]
+    A, B = [], []
+    for n in hits:
+        for _ in range(17):
+            nb = n - int(rng.integers(0, 3)) if ragged else n
+            A.append("".join(rng.choice(list(DNA), int(rng.integers(8, 40)))))
+            B.append("".join(rng.choice(list(DNA), nb)))
+    p = _params("ties")
+    for level in [l for l in nwgrad.available_isa_levels() if l != "scalar_fallback"]:
+        out = []
+        for fill in ("striped", "interpair"):
+            b = _CLS[prec][0](A, B, p, n_threads=2, traceback="pointers", gap_model="affine",
+                              mode=mode, grad_mode="hard", kernel=level)
+            b.fill = fill
+            b.score_and_grad(keep_paths=True)
+            res = [np.array(b.scores()), *b.grads(), b.cigars()]
+            b.banded_grad(4)
+            res += [np.array(b.scores()), *b.grads()]
+            out.append(res)
+        for u, v in zip(*out):
+            if isinstance(u, list):
+                assert u == v, level
+            else:
+                assert np.array_equal(u, v), level

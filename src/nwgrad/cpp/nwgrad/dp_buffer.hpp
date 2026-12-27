@@ -126,6 +126,23 @@ using BVec = std::vector<unsigned char, AlignedAllocator<unsigned char>>;
 #define NWGRAD_INTER_ONE_TABLE 1
 #endif
 inline constexpr bool kInterOneTable = NWGRAD_INTER_ONE_TABLE;
+// The one table's row stride, in cells (>= `cells`, a row's n + 1).  The fill stores row i
+// while it loads row i - 1 one stride behind, and the loads of the iterations ahead issue
+// before the stores they follow have their addresses: where the stride's bytes are a
+// multiple of 4096, or up to ~1 KB past one, those loads alias pending stores in the low
+// 12 address bits.  On a Piledriver that cost 15-22 % (int16 at sse4, 48 B a cell, exact
+// L84-L90 and L170: 1075-1205 Mcell/s where the padded stride runs 1280-1360; padding to
+// 512 B gave 1255, to 2048 B 1290-1395); Alder Lake does not care (0.98-1.02).  So such a
+// stride is padded to kInterStrideHi bytes past the multiple.  The padding cells are never
+// touched; a row grows by at most (kInterStrideLo + kInterStrideHi) bytes.
+inline constexpr std::size_t kInterStrideLo = 128, kInterStrideHi = 1024;
+inline constexpr std::size_t inter_table_stride(std::size_t cells, std::size_t cell_bytes) noexcept {
+    const std::size_t r = (cells * cell_bytes) % 4096;
+    std::size_t pad = 0;                                   // bytes to add
+    if (r < kInterStrideHi) pad = kInterStrideHi - r;
+    else if (r >= 4096 - kInterStrideLo) pad = 4096 - r + kInterStrideHi;
+    return cells + (pad + cell_bytes - 1) / cell_bytes;
+}
 
 template <class T>
 class PlacedVec {

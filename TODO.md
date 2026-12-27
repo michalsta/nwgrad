@@ -674,76 +674,33 @@ several threads.
   float32 score-only batches: the own fill beats the 4-lane float groups from L60 (0.28-0.39
   at L200-L300); (2) would answer it. (4) int64 with wide parameters gained 1.36-1.43 from the
   band's int32 lanes there; nothing else moved against main.
-- **The two-state launches of short inter-pair fills on nighthaven** (2026-12-27; the "bimodal
-  L100 cells" of the fleet maps).  Every inter-pair path / gradient cell at L60-L300, every
-  scalar type, Global and Local, DNA and protein: a process runs in a fast state or 15-25 %
-  slower (DNA L100 int16 Local paths: 5050-5150 or 3700-3950 Mcell/s; a third level,
-  4150-4300, also occurs), a fifth to a third of the launches.  Every build since at least
-  2026-12-20 does it.  Judge these cells on several launches, never one.
-  What is established (each measured, mostly 24-40 launches an arm):
-  - **It is a state of the core, not of the process's memory, and it can change during a
-    run.**  Without system calls in the loop it holds (11 measurements a process, to
-    0.2 %); a build that writes a line to a file every 400 fills changed state in 5 of 14
-    processes, either way, on the same CPU (`3903@4 5109@4`); after `fork()` a child is slow
-    about half the time whatever its parent was, and 2 of 16 parents changed too;
-    `drop_paths()` (munmap of the pool) turned 7 of 7 slow processes fast or middle.
-    Discarding the tables' pages in place (`MADV_DONTNEED`) behaves like any other system
-    call.  8 of 14 launches began slow in one series, 3 of those healed within a second.
-  - **In the slow state the L1 hardware prefetcher issues nothing**: `l1d.hwpf_miss` 0.000
-    per 1000 instructions against 11-21 in fast launches (27 at the middle level),
-    `resource_stalls.sb` 82 against 20 (middle 4.8), `mem_store_retired.l2_hit` 17 against
-    6.7 (middle 1.0); RFO counts, L1 replacements, L2 prefetches and fill-buffer stalls equal.
-    So the fill's three table stores go unprefetched and the store buffer backs up.
-  - **Not the frequency** (4.57-4.60 GHz in both states, `scaling_cur_freq` after every
-    measurement), **not the sibling thread** (idle at 800 MHz; `/proc/stat` shows one busy
-    CPU), not a migration.
-  - **Not a virtual address.**  With address randomization off and the hash seed fixed both
-    states still occur; every stream of the fill (the three tables, the lanes' profile and
-    code rows, the sequences) sits at the same offset in its page in fast and slow launches;
-    no page-number feature (one region's, or the difference of two, modulo 2 .. 512)
-    separates 40 launches; the memory map has the same regions either way.
-  - **Not the tables' physical pages**: with all three in huge pages (6144 kB mapped,
-    checked in smaps) 5-6 of 40 launches are slow, as 7-8 of 40 without.
-  - **Not** page faults (0 a pass in both states), system time, the core (cpus 4, 5, 6 in both
-    states; pinned: both), speculation mitigations (`Speculation_Store_Bypass: thread
-    vulnerable`, `SpeculationIndirectBranch: conditional enabled` in both), transparent huge
-    pages (0 kB), OpenBLAS threads, a busy sibling, the tables' size against the L2 (L60:
-    360 kB).
-  - Sampled loads and stores (`perf record -d --phys-data -W`, PEBS): the same cache levels
-    per region in a slow and a fast launch (table stores 93 % L1 / 6.6 % L2 slow, 88 % / 12 %
-    fast; load latencies 5.1-5.5 in both); the pool's physical pages are fully scattered in
-    both (no two adjacent among 160).
-  - Whole-process counters in the slow state: instructions equal, cycles +17 %, backend-bound,
-    `exe_activity.bound_on_stores` 2x, `l2_rqsts.demand_data_rd_hit` +30 %, load STLB hits
-    +20 %; no more 4 KB aliases, machine clears, L2 misses or page walks.  The extra samples
-    sit on the three table stores of `inter_fill_affine`'s column loop.
-  - The allocator arms (30 launches each, slow / middle / fast): default 10 / 0 / 20; one
-    `drop_paths()` after three passes 0 / 6 / 24, three drops 0 / 2 / 28; every large block on
-    the heap (`MALLOC_MMAP_THRESHOLD_=33554432`) 0 / 14 / 16; every block its own mapping
-    (`=65536`) 1 / 1 / 28, and that with three drops 8 / 0 / 22.  Read with the first item:
-    these change the system calls a process makes as much as where its tables lie.
-  - **A software prefetch of the three table rows is not the cure** (branch
-    `perf/inter-prefetch`, local: `__builtin_prefetch(row + 256 B, 1, 3)` per column or per
-    cache line in `inter_fill_affine`; 8-12 launches a build, medians, DNA int16 paths,
-    base | per column | per line).  It removes the two states and gains where the base is
-    often slow: Global L60 3980 or 4430 | 5030-5090 | 5000-5050, Global L100 4900 | 5300-5600 |
-    5100-5500.  It costs where the hardware prefetcher works: Local L100 4780 | 4560 | 4670,
-    Local L60 4155 | 4015 | 4115.  And it loses badly at L150-L200: Local L150 4670 | 3900 |
-    3950, Local L200 4750 | 3800 | 3840, Global L150 4600 | 3750 | 3750, with two launches in
-    eight near 2300.  float32 gradients kept their slow launches with it.
-  What that leaves: why the L1 prefetcher stops (its tables are indexed by instruction
-  address and shared with the kernel; a training outcome that depends on the order of the
-  first accesses would fit a state that a kernel entry can flip).  Reading MSR 0x1A4 on
-  the core in both states needs root.  A fill whose stores the prefetcher cannot lose (one
-  stream instead of three: M, X, Y interleaved in one table) is the untried design.
-- **The inter-pair tables at staggered page offsets** (prototype, branch
-  `proto/inter-spread`, `NWGRAD_INTER_SPREAD=k`: VX at line k, VY at line 2k of their 4 KB
-  page, VM at 0; they are separate mappings and otherwise share one offset).  The int16
-  class, DNA paths, any k that separates all three: fast state +1-5 % (L100 5000 -> 5200,
-  L60 4320 -> 4550), slow state +9-10 % (3900 -> 4300); nothing at L200 and up; the two
-  states remain.  The prototype does not reach the narrowed int32 / int64 / float route's
-  tables (`w.nw.nbuf`), which is why the other classes read 1.00.  Small, and it needs
-  both table sites and a check on a 4-way L1D host before it is worth a PR.
+- **After the one-table inter-pair affine fill** (AGENTS.md, "One table for the inter-pair
+  affine fill", 2026-12-28; it ended the two-state launches of the short affine path and
+  gradient cells on nighthaven):
+  - **Re-measure the shared-fill gates.** `inter_group_bytes`, `group_small_kb_1` and the
+    int16 budgets were set against the three-table fill; the shared affine fill is now
+    1.2-1.35x faster for Global and 1.02-1.13x for Local at L60-L300 (AVX2), so its
+    crossover against the own fills lies further out (Global L200 and up still run own fills
+    and did not move).  `tools/gate_sweep_paths.py`, nighthaven first.
+  - **The other three-table writers**: the striped Scores kernel (`traceback="scores"`,
+    and int16 `auto`'s own fill for short affine pairs on AVX2 / SSE4) and the row-wise
+    kernel (banded own fills, `fill="rowwise"`) still write VM, VX and VY as three streams.
+    Whether they have a slow state on Alder Lake is unmeasured; the striped one would need
+    `cell_index`'s striped branch at three vectors a slot.
+  - **AVX-512 and NEON**: time `-DNWGRAD_INTER_ONE_TABLE=0` against the default on solace
+    and spot (the layout is the same code at every level; only AVX2 and SSE were timed).
+  - **Why the L1 prefetcher stops** on Alder Lake when three streams are written in
+    lockstep at one page offset, for the life of a process or until some system call, is
+    not known (its tables are indexed by instruction address and shared with the kernel;
+    reading MSR 0x1A4 in both states needs root).  The one remaining sign of it: at L300,
+    where a group's table is past the L2, one launch in eight still reads 10 % low.
+  - **Piledriver: the own linear fill halves at L255-L256** (found beside this work,
+    wloczykij, sse4, exact lengths, Global paths, Mcell/s: int16 L250 3175, L254 2945, L255
+    1760, L256 1725, L260 2690; float32 the same).  A row of the striped H table is 4096 B
+    there; `table_spread()` pads that stride on a narrow L1, so either the padding is not
+    reaching this fill or the walk is the one that suffers.  Not looked into.
+  - Dropped on the way, kept as local branches: the tables at staggered page offsets
+    (`proto/inter-spread`), a software prefetch of the table rows (`perf/inter-prefetch`).
 - **Huge pages for the inter-pair tables** (prototype, branch `proto/hugepage-small`,
   `NWGRAD_HUGEPAGE=1 NWGRAD_HUGEPAGE_MIN_KB=128`): the same cell's fast state 5000 -> 5340
   (+6.5 %; a heap on huge pages via glibc tunables: 5540).  Load STLB hits are 4e7 a run

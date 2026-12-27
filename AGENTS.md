@@ -1066,6 +1066,116 @@ is gone by default (the gate still sets one for A/B). solace (AVX-512) unmeasure
 untested at runtime (at W = 16 / 32 the interleaves cross 128-bit halves: gcc's lowering
 there is unexamined).
 
+### One table for the inter-pair affine fill (branch `perf/inter-one-table`, 2026-12-28)
+
+**What.** The shared affine table fill (`inter_fill_affine`, Full and banded, every type and
+mode) writes M, X and Y into ONE table, three vectors of W lanes a cell, where it wrote
+three tables. `buf.VM` holds it; `buf.VX` / `buf.VY` alias the same memory one and two
+vectors on (`PlacedVec::alias`), and `adopt_interleaved` sets the cell stride to 3 W, so
+every reader (`rat` / `cell_index`: the walks, the guides, the end searches, k-best's
+check) is unchanged and still names three tables. The values stored are the same, so
+every result is bit for bit what it was. `-DNWGRAD_INTER_ONE_TABLE=0` builds the
+three-table layout (the A/B switch). An aliased table reports `size() == 0`, so the next
+user of that buffer's `VX` / `VY` (a pair's own Scores or banded fill on the same worker)
+resizes and gets its own storage back; `wire_inter_tables_` takes W and is for table fills
+only, the score kernels' rows have `wire_inter_rows_` (one function with a default
+argument let the deferred-guide unit keep three tables under a 3 W stride: a segfault in
+the first prototype, on soft batches whose guides are read).
+
+**Why: the two-state launches.** On nighthaven (Alder Lake) every short inter-pair path
+or gradient cell ran in one of two states from process to process, the slow one 20-25 %
+slower, in a fifth to a half of all launches. What that was (2026-12-27, each item
+measured, mostly 14-40 launches an arm):
+- A state of the core, not of the process's memory. Without system calls in the loop it
+  holds (11 measurements a process, to 0.2 %); a build that wrote a line to a file every
+  400 fills changed state in 5 of 14 processes, either way, on the same CPU; after
+  `fork()` children were slow about half the time whatever the parent was; a `munmap` of
+  the worker pool (`drop_paths()`) turned 7 of 7 slow processes fast. With address
+  randomization off both states still occurred, and the fill's streams sat at the same
+  virtual offsets in fast and slow launches.
+- In the slow state **the L1 hardware prefetcher issues nothing**: `l1d.hwpf_miss` 0.000
+  per 1000 instructions against 11-21 in fast launches, `resource_stalls.sb` 82 against
+  20, `mem_store_retired.l2_hit` 17 against 6.7; instructions, RFO counts and L2 traffic
+  equal. The three table stores go unprefetched and the store buffer backs up.
+- Not the frequency (4.57-4.60 GHz in both), not the sibling thread (idle), not a
+  migration, not page faults, not transparent huge pages (the tables in verified huge
+  pages: still 5-6 slow of 40), not the tables' physical pages (`MADV_DONTNEED` on them
+  acts as any other system call), not speculation mitigations.
+- **The linear shared fill, one table, has no slow state** (14 of 14 launches within
+  0.5 %, int16 and float32), where the affine fill on the same pairs was slow in 4 and 2
+  of 14. That is what pointed here.
+- Tried first and dropped: the three tables at staggered page offsets (slow state +9-10 %,
+  fast +1-5 %, int16 at L60-L100 only; both states remain), a software prefetch of the
+  three rows 256 B ahead (Global L60-L100 +14-27 % and one state, but Local L100 -2 to
+  -5 %, L150-L200 -17 to -50 %).
+
+**Measured** (nighthaven, AVX2, gcc 16.2, release-wheel flags; the same source built with
+the switch off and on; DNA 2 / -4, 4 + 2k, pairs within +-10 % of L, 10 % substituted and
+3 % deleted; `score_and_grad(keep_paths=True)`, median of ~1.6 s of passes a launch, 4-14
+launches a build, alternated; Mcell/s; "slow" = launches in the slow state):
+
+| paths, 1 thread | three tables | one table |
+|---|---|---|
+| int16 Global L60 / L100 / L150 | 4510 (slow 3650) / 4960 / 4630 (slow 3730) | 5650 / 6600 / 5880 |
+| int16 Local L60 / L100 / L150 / L200 / L300 | 4245 (slow 3770) / 4830 (slow 3880) / 4700 / 4785 / 4700 (slow 3860) | 4290 / 4910 / 4985 / 5200 / 5310 |
+| float32 Global L60 / L100 / L150 | 4610 (slow 4100) / 5010 (slow 3960) / 4640 | 5800 / 6700 / 5900 |
+| float32 Local L60 / L100 / L150 / L200 / L300 | 4265 / 4800 (slow 3880) / 4720 (slow 3710) / 4780 (slow 3750) / 4695 (slow 3840) | 4410 / 4980 / 5030 / 5215 / 5310 |
+| int32 Global L100, double Local L100, int64 Local L60 | 5030 / 4850 / 2625 | 6740 / 4950 / 2775 |
+| protein float32 Global L100, int16 Local L100, double Global L60 (hard) | 3120 / 3065 (slow 2750) / 2195 | 3785 / 3055 / 2402 |
+| miRNA-sized (22): int16 Global / Local, float32 Global / Local | 2400 / 2070 / 2620 / 2180 | 2460 / 2085 / 2660 / 2210 |
+
+No slow launch in any one-table cell up to L200 (about 250 launches); at L300, where a
+group's table is past the L2, one launch in eight still read 10 % low. Six threads: int16
+Global L100 25800 -> 32800, float32 Global L60 22150 -> 26850, float32 Local L100 hard
+25650 -> 26230, int16 Local L150 21000 -> 21900, miRNA float32 hard 6450 -> 6490. Long
+cells that run their own fills (Global L200 and up) are unchanged. Banded steps
+(`banded_grad(8)`): float32 Local L100 4.86 -> 4.81 ms, double Global 22-mers 19.07 ->
+18.93; soft steps with guides read: 23.92 -> 23.87 ms (float32 Local L60), 39.5 -> 38.1
+(double Global L100); a tracked glocal miRNA step (K = 25) 65.4 -> 61.1 ms. At the sse4
+level on the same host (16-byte vectors, where there were no two states): int16 Global
+L100 4280 -> 4570, double Global L100 4280 -> 4620, protein float32 Global L100 3010 ->
+3400, float32 Local L100 hard 3310 -> 3337, int16 Local L60 2970 -> 3010.
+
+**Piledriver (wloczykij, sse4) and the row stride.** There the old layout's speed depended
+on where malloc put the three tables: each its own page-aligned mapping (what a batch of a
+few thousand pairs gets by default) or staggered on the heap (after the mmap threshold has
+moved, as in large multi-thread batches; `MALLOC_MMAP_THRESHOLD_` forces either). int16
+Global L100 paths, pairs within +-10 %, Mcell/s: three tables 1000 mapped / 1360 on the
+heap (8 threads: 4870-6790 / 9420); one table 1285 / 1290 (8 threads: 8330 / 8930). So one
+table is the same either way, 19-28 % over the mapped case at 1-4 threads and 4-5 % under
+the heap case at 8-32 threads (float32 Global L60 at 32 threads: equal).
+The one table has a hazard of its own, which the three tables had only from L255: a row is
+three times the bytes, and the fill loads row i - 1 one row behind its stores, so where a
+row's bytes are a multiple of 4096 or up to ~1 KB past one, the loads of the iterations
+ahead alias pending stores in the low 12 address bits. Exact lengths, int16 Global, 48 B a
+cell: L84 1078, L86 1160, L90 1180, L170 1204 against 1350-1540 for the three tables on
+the heap. `inter_table_stride` (dp_buffer.hpp) pads such a stride to 1024 B past the
+multiple (the cells are never touched; `InterJobT::st`, and every lane adopts it through
+`adopt_interleaved`'s stride): L84 1279, L86 1279, L90 1296, L170 1350 (512 B: 1255-1360;
+2048 B: 1280-1395). What is left against the heap-staggered three tables: L80 +5 %, L120
+equal, L84-L100 -5 to -6 %, L170 -10 %. Alder Lake is indifferent to the padding
+(0.98-1.02 at L42-L43, L85-L86, L127-L128, where its rows hit the multiples).
+Global gains more than Local because Local's column loop carries the row-best
+bookkeeping beside the stores; the stores were never Local's whole cost.
+
+**Identity.** A hash of scores, CIGARs, summed gradients and banded scores over five
+scalar types x three modes x DNA and protein x lengths 22-180 x 1 and 3 threads: equal
+with the switch off, on (padded strides or not), and on the build before. Two tests in
+`test_fill.py`: `test_one_worker_alternates_shared_and_own_table_fills` runs one worker
+through shared groups and own Scores / banded fills in turn (both precisions, three
+modes, Scores and Pointers tracebacks), twice over the same buffers;
+`test_padded_row_strides` runs B lengths that hit the padding at 48, 96 and 192 B a cell,
+ragged or not, at every level, banded steps included. MUTANTS_PLACEHOLDER
+
+**Not done.** (1) The shared-fill byte budgets and score caps (`inter_group_bytes`, ...)
+were measured against the three-table fill; the shared fill now wins further out, so the
+crossovers want re-measuring (TODO.md). (2) The other three-table writers are untouched:
+the striped Scores kernel (int16 `auto` short pairs' own fill) and the row-wise banded
+kernel. Whether they have a slow state on Alder Lake is unmeasured. (3) AVX-512 and NEON
+untimed (the laptops were away); the layout is the same code at every level. (4) On
+Piledriver the three tables staggered on purpose (`PlacedVec::place`) would be its best
+layout at L84-L170; a second layout per level was not worth the kernels' doubling.
+
 ### Score only: `compute_score` and the inter-pair score kernel (2026-10-08)
 
 `Aligner::compute_score()` returns the optimal score with no table and no traceback:

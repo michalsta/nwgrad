@@ -773,7 +773,7 @@ NWGRAD_PAGE_ALIGNED_FN static void inter_fill_affine(InterJobT<T>& J) noexcept {
     using ivd = typename C::ivd; using ivl = typename C::ivl;
     const C cm(J);
     const auto sub = cm.sub();
-    const int n = J.n, M = J.M, st = n + 1;
+    const int n = J.n, M = J.M, st = J.st ? J.st : n + 1;   // (the row stride may be padded: inter_table_stride)
     constexpr int S = kInterOneTable ? 3 : 1;   // vectors a cell: one table holds M, X, Y (VX = VM + 1, VY = VM + 2)
     ivd* VM = reinterpret_cast<ivd*>(J.VM);
     ivd* VX = reinterpret_cast<ivd*>(J.VX);

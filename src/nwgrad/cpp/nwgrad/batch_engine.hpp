@@ -1294,7 +1294,7 @@ private:
                 n = std::max(n, nb[l]);
                 ragged |= nb[l] != nb[0];
             }
-            const size_t gstride = ragged ? static_cast<size_t>(n) + 1 : 0;
+            size_t gstride = ragged ? static_cast<size_t>(n) + 1 : 0;
             if (soft) {
                 if (trk) {
                     bool fin = true;
@@ -1386,7 +1386,8 @@ private:
                 job.tr = tj.data();
             }
             set_inter_params_(job, params, blkT);
-            wire_inter_tables_(job, buf, static_cast<size_t>(M + 1) * (n + 1) * W, static_cast<size_t>(W));
+            { const size_t tst = wire_inter_tables_(job, buf, M, n, static_cast<size_t>(W));
+              if (tst != static_cast<size_t>(n) + 1) gstride = tst; }
             job.best = best.data(); job.best_i = bi.data(); job.best_j = bj.data();
             if constexpr (AB == AlignBand::GuideBanded) {
                 job.blo = blo.data(); job.bhi = bhi.data();
@@ -2674,7 +2675,7 @@ private:
         w.band.banded_lane_rows(W, lane, M, blo, bhi, slo, shi, bri, brj);
     }
     void banded_interleaved_(size_t i, Work& w, int bandwidth, int W, int lane,
-                             double best, int bi, int bj, BandAl* pre = nullptr) {
+                             double best, int bi, int bj, BandAl* pre = nullptr, size_t stride = 0) {
         // The lane's problem was set by banded_lane_setup_ on a fresh BandAl per lane?
         // No: one BandAl per worker, so set it again (set_problem is cheap and the
         // banded tables live in the shared buffer, untouched by set_problem).  Tracked
@@ -2686,7 +2687,7 @@ private:
             problem_(al, i, *params_, bandwidth, std::vector<int>(g, g + len_a(i) + 1));
         }
         flags_[i] &= static_cast<uint8_t>(~kStored);
-        al.adopt_interleaved(w.buf, W, lane, best, bi, bj);
+        al.adopt_interleaved(w.buf, W, lane, best, bi, bj, stride);
         score_[i] = al.score();
         if (grad_mode_ == GradMode::Hard) {
             NWGRAD_HARD_GRAD_GUIDE(i, al, w, NoMoves{});
@@ -2827,23 +2828,33 @@ private:
         set_inter_params_(job, params_->p, blkT);
         if (pp) job.blk = pp;
     }
-    // A table fill's tables, `sz` elements each (W lanes a cell).  Affine: M, X, Y are one
-    // table, three vectors of W lanes a cell: buf.VM, with buf.VX / buf.VY aliasing it one
-    // and two vectors on (kInterOneTable, dp_buffer.hpp; adopt_interleaved indexes cells at
-    // 3 W).  Not for a score kernel's rows: wire_inter_rows_.
-    static void wire_inter_tables_(InterJobT<T>& job, DpBuffer& buf, size_t sz, size_t W) {
+    // A table fill's tables for a group of W lanes, M + 1 rows of n + 1 cells; returns the
+    // row stride in cells, which every lane must adopt (adopt_interleaved's `stride`).
+    // Affine: M, X, Y are one table, three vectors of W lanes a cell: buf.VM, with buf.VX /
+    // buf.VY aliasing it one and two vectors on (kInterOneTable, dp_buffer.hpp;
+    // adopt_interleaved indexes cells at 3 W), its rows at inter_table_stride.  Not for a
+    // score kernel's rows: wire_inter_rows_.
+    template <class TT>
+    static size_t wire_inter_tables_(InterJobT<TT>& job, DpBufferT<TT>& buf, int M, int n, size_t W) {
+        size_t st = static_cast<size_t>(n) + 1;
         if constexpr (GM == GapModel::Linear) {
             // Linear's one table rides in the H slot (adopt_interleaved reads buf.H).
+            const size_t sz = static_cast<size_t>(M + 1) * st * W;
             if (buf.H.size() < sz) buf.H.resize(sz);
             job.VM = buf.H.data();
         } else if (kInterOneTable) {
+            st = inter_table_stride(st, 3 * W * sizeof(TT));
+            const size_t sz = static_cast<size_t>(M + 1) * st * W;
             if (buf.VM.size() < 3 * sz) buf.VM.resize(3 * sz, false);
             buf.VX.alias(buf.VM.data() + W); buf.VY.alias(buf.VM.data() + 2 * W);
             job.VM = buf.VM.data(); job.VX = buf.VX.data(); job.VY = buf.VY.data();
+            job.st = static_cast<int>(st);
         } else {
+            const size_t sz = static_cast<size_t>(M + 1) * st * W;
             for (auto* v : {&buf.VM, &buf.VX, &buf.VY}) if (v->size() < sz) v->resize(sz);
             job.VM = buf.VM.data(); job.VX = buf.VX.data(); job.VY = buf.VY.data();
         }
+        return st;
     }
     // The inter-pair score kernels' rows (one row a table: three separate rows for affine).
     static void wire_inter_rows_(InterJobT<T>& job, DpBuffer& buf, size_t sz) {
@@ -3535,7 +3546,7 @@ private:
                     n = std::max(n, nb[l]);
                     ragged |= nb[l] != nb[0];
                 }
-                const size_t gstride_ = ragged ? static_cast<size_t>(n) + 1 : 0;
+                size_t gstride_ = ragged ? static_cast<size_t>(n) + 1 : 0;
                 const AlignParams& P = params();
                 constexpr bool lin = GM == GapModel::Linear;
                 const bool skip_fill = no_viterbi || !linear_fill_ok_(K);
@@ -3551,7 +3562,8 @@ private:
                 }
                 if (!skip_fill) {
                     block_for_(job, blkT);
-                    wire_inter_tables_(job, buf, static_cast<size_t>(M + 1) * (n + 1) * W, static_cast<size_t>(W));
+                    { const size_t tst = wire_inter_tables_(job, buf, M, n, static_cast<size_t>(W));
+                      if (tst != static_cast<size_t>(n) + 1) gstride_ = tst; }
                     job.best = best.data(); job.best_i = bi.data(); job.best_j = bj.data();
                     run_inter_fill_(K, job);
                 }
@@ -3769,7 +3781,7 @@ private:
                 job.align_mode = (AM == AlignMode::Local) ? 1 : (AM == AlignMode::Glocal ? 2 : 0);
                 if (tracked_) job.tr = w.tjobs.data();
                 block_for_(job, blkT);   // affine: this path runs for affine only
-                wire_inter_tables_(job, w.buf, static_cast<size_t>(M + 1) * (n + 1) * W, static_cast<size_t>(W));
+                const size_t tst = wire_inter_tables_(job, w.buf, M, n, static_cast<size_t>(W));
                 job.best = best.data(); job.best_i = bi.data(); job.best_j = bj.data();
                 job.blo = blo.data(); job.bhi = bhi.data();
                 job.ulo = ulo.data(); job.uhi = uhi.data();
@@ -3777,7 +3789,8 @@ private:
                 run_inter_fill_(K, job);
                 for (size_t l = 0; l < real; ++l)
                     banded_interleaved_(elig[s + l], w, bandwidth, W, static_cast<int>(l),
-                                        best[l], bi[l], bj[l], tracked_ ? &w.blanes[l] : nullptr);
+                                        best[l], bi[l], bj[l], tracked_ ? &w.blanes[l] : nullptr,
+                                        tst != static_cast<size_t>(n) + 1 ? tst : 0);
             }
         };
         if constexpr (GM == GapModel::Affine) run_workers_(tasks, worker);
@@ -3841,25 +3854,13 @@ private:
             NarrowLanes& L = w.nw.nl;
             InterJobT<NI> job;
             narrow_job_(PL, s, e, W, L, job);
-            const size_t sz = static_cast<size_t>(L.M + 1) * (L.n + 1) * W;
-            if constexpr (GM == GapModel::Linear) {
-                if (w.nw.nbuf.H.size() < sz) w.nw.nbuf.H.resize(sz);
-                job.VM = w.nw.nbuf.H.data();
-            } else if (kInterOneTable) {   // one table, as wire_inter_tables_
-                auto& nb = w.nw.nbuf;
-                if (nb.VM.size() < 3 * sz) nb.VM.resize(3 * sz, false);
-                nb.VX.alias(nb.VM.data() + W); nb.VY.alias(nb.VM.data() + 2 * W);
-                job.VM = nb.VM.data(); job.VX = nb.VX.data(); job.VY = nb.VY.data();
-            } else {
-                for (auto* v : {&w.nw.nbuf.VM, &w.nw.nbuf.VX, &w.nw.nbuf.VY}) if (v->size() < sz) v->resize(sz);
-                job.VM = w.nw.nbuf.VM.data(); job.VX = w.nw.nbuf.VX.data(); job.VY = w.nw.nbuf.VY.data();
-            }
+            const size_t tst = wire_inter_tables_(job, w.nw.nbuf, L.M, L.n, static_cast<size_t>(W));
             job.best = L.best.data(); job.best_i = L.bi.data(); job.best_j = L.bj.data();
             K.template of<NI>().inter_fill(job);
             if constexpr (kFloatNarrow)
                 if (FloatNarrowStats& st = float_narrow_stats(); st.on.load(std::memory_order_relaxed))
                     st.lanes.fetch_add(static_cast<long long>(e - s), std::memory_order_relaxed);
-            const size_t gstride = L.ragged ? static_cast<size_t>(L.n) + 1 : 0;
+            const size_t gstride = tst != static_cast<size_t>(L.n) + 1 ? tst : (L.ragged ? static_cast<size_t>(L.n) + 1 : 0);
             NarrowAl& al = w.nw.nfull;
             for (size_t l = 0; l < e - s; ++l) {
                 const size_t i = PL.nelig[s + l];
