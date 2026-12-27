@@ -1599,12 +1599,14 @@ inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33
 // NEON float32 Global score caps over small alphabets, re-measured 2026-12-27 (spot, M1, macOS;
 // +-10 % L x L, 1 and 4 threads alike; 4-lane float groups / own fill).  Parameters that are
 // not integral (the floating kernels on both sides): linear L100 1.32-1.50, L150 1.00-1.11, L200
-// 0.88, L300 0.76; affine L150 1.07-1.39, L200 0.98, L300 0.84.  So 30000 cells linear, 40000
-// affine (both 250000 before: the default ran at 0.76-0.88 of the own fill at L200-L300).
+// 0.88, L300 0.76; affine L150 1.07-1.39, L200 0.98, L300 0.84 unrelated but 1.20 related (12 %
+// substituted), L620 0.63-0.71.  So 30000 cells linear (250000 before: the default ran at
+// 0.76-0.88 of the own fill at L200-L300, and 1.76-1.97x slower than it on related L300 pairs)
+// and 100000 affine (L300 shared, L620 not).
 // Integral parameters cross far sooner -- the own score is the float route's integer kernel:
 // linear L40 1.13-1.25, L60 0.88-0.99, L100 0.66-0.75, L150 0.35-0.38, L300 0.28; affine L40 1.18,
 // L60 0.80, L100 0.52, L300 0.35 -- which one cap cannot also serve (TODO.md).
-inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8000,     5120,      12288,       2800,      40000, kGateNoCap,      14700,      10300,      10300,      14700 },
+inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8000,     5120,      12288,       2800,     100000, kGateNoCap,      14700,      10300,      10300,      14700 },
                                                  {          0,        0,       3000,     3072,      12288,        800,       1900, kGateNoCap,          0,          0,          0,          0 },
                                                  {       1700,     1700,       8000,     3072,       5120,      17000,     100000, kGateNoCap,       1700,       1700,       1700,       1700,      17000 },   // int16 (2026-12-17, below)
                                                  {       1700,     1700,       8000,     4608,       6144,       4700,       4700, kGateNoCap,       1700,       1700,       1700,       1700 },

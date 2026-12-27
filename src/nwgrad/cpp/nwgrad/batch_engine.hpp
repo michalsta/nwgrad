@@ -3064,13 +3064,14 @@ public:
     // refused groups inter_plan_cut sends to their pairs' own fills.)
     std::array<size_t, 3> inter_plan_counts(bool score_only = false) {
         const bool rows = score_only && grad_mode_ == GradMode::None;
-        const InterPlan& P = ensure_plan_(rows, narrow_inter_on_());
+        const InterPlan& P = ensure_plan_(rows, narrow_inter_on_(rows));
         return {P.elig.size() + P.nelig.size(), P.other.size(), P.groups.size() + P.ngroups.size()};
     }
     // The plan's groups at T as pair indices, in group order (nwgrad._tuning, tests); the
     // narrow groups (int32 / int64 at the narrower type) are not listed.
     std::vector<std::vector<size_t>> inter_plan_groups(bool score_only = false) {
-        const InterPlan& P = ensure_plan_(score_only && grad_mode_ == GradMode::None, narrow_inter_on_());
+        const InterPlan& P = ensure_plan_(score_only && grad_mode_ == GradMode::None,
+                                          narrow_inter_on_(score_only && grad_mode_ == GradMode::None));
         std::vector<std::vector<size_t>> g;
         g.reserve(P.groups.size());
         for (auto [s, e] : P.groups) g.emplace_back(P.elig.begin() + s, P.elig.begin() + e);
@@ -3130,9 +3131,11 @@ private:
     // and W_NI; no new gate).  A pair NI cannot hold, or left in an under-filled narrow
     // group, takes T's plan as before.  Off: NWGRAD_INT_NARROW=0, NWGRAD_INT_NARROW_PATHS=0
     // / =own, a tracked batch, soft (integer batches have none), the scalar backend.
-    bool narrow_inter_on_() const noexcept {
+    bool narrow_inter_on_(bool rows = false) const noexcept {
         if constexpr (!kNarrowInter) return false;
         else {
+            if constexpr (kFloatNarrow)
+                if (rows && !nw_float_narrow_rows_on()) return false;
             if (tracked_ || grad_mode_ == GradMode::Soft || !params_) return false;
             const int m = int_narrow_mode().load(std::memory_order_relaxed);
             const bool on = m >= 0 ? m != 0 : FullAl::int_narrow_env();
@@ -3919,7 +3922,7 @@ private:
         // them: then the plan is plan8_'s split of the unnarrowed plan (an int8 group beats the
         // narrower type's; the pairs left over run at T); else the narrowed plan (main's
         // inter-pair groups at the narrower type, "Inter-pair groups at the narrower type").
-        const InterPlan& PB = inter ? (kNarrowInter ? ensure_plan_(true, narrow_inter_on_()) : ensure_plan_(true)) : plan_;
+        const InterPlan& PB = inter ? (kNarrowInter ? ensure_plan_(true, narrow_inter_on_(true)) : ensure_plan_(true)) : plan_;
         Inter8Call c8;
         const Inter8Plan* P8 = inter ? ensure_plan8_(PB, c8) : nullptr;
         if (P8 && P8->groups8.empty()) P8 = nullptr;
