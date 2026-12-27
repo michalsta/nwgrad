@@ -1,0 +1,70 @@
+"""Global score-only plans of the integer classes: the band is asked first, and a pair's
+traceback mode has no say in a call that keeps no path.
+
+Close DNA pairs run their own fills (the adaptive band covers a small share of the table and
+beats an int16 group); divergent ones keep the shared score kernel -- past 512 rows too, where
+int16 `auto` would split its traceback (until 2026-12-27 that sent them to their own kernel).
+The scores are the own fills' either way.
+"""
+import numpy as np
+import pytest
+
+import nwgrad
+
+LEVEL = nwgrad.get_isa_level()
+WIDE = LEVEL in ("avx2", "avx512")      # (narrower levels' int16 score caps end below these lengths)
+
+
+def _pairs(L, n, sub, indel, seed):
+    rng = np.random.default_rng(seed)
+    A = ["".join("ACGT"[i] for i in rng.integers(0, 4, L)) for _ in range(n)]
+    B = []
+    for a in A:
+        o = []
+        for c in a:
+            r = rng.random()
+            if r < indel / 2:
+                continue
+            if r < indel:
+                o.append("ACGT"[rng.integers(4)])
+            o.append("ACGT"[rng.integers(4)] if rng.random() < sub else c)
+        B.append("".join(o))
+    return A, B
+
+
+def _params():
+    m = np.where(np.eye(4, dtype=bool), 2.0, -3.0)
+    return nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet="ACGT"), 4.0, 2.0, 4.0, 2.0)
+
+
+def _run(cls, A, B, gm, mode, fill=None):
+    b = cls(A, B, _params(), n_threads=1, gap_model=gm, mode=mode, grad_mode="none")
+    if fill:
+        b.fill = fill
+    b.score_and_grad()
+    return np.asarray(b.scores()).copy(), list(b._inter_plan(score_only=True))
+
+
+CLASSES = [nwgrad.SeqPairBatchInt16, nwgrad.SeqPairBatchInt32]
+
+
+@pytest.mark.parametrize("cls", CLASSES)
+@pytest.mark.parametrize("gm", ["affine", "linear"])
+def test_close_pairs_run_the_band(cls, gm):
+    A, B = _pairs(600, 64, 0.004, 0.0, 3)
+    s, plan = _run(cls, A, B, gm, "global")
+    ref, _ = _run(cls, A, B, gm, "global", "striped")
+    assert (s == ref).all()
+    if LEVEL != "scalar_fallback":
+        assert plan[1] == 64                    # every pair its own fill
+
+
+@pytest.mark.parametrize("cls", CLASSES)
+@pytest.mark.parametrize("mode", ["global", "glocal"])
+def test_divergent_pairs_past_the_hirschberg_cutoff_share(cls, mode):
+    A, B = _pairs(560, 64, 0.30, 0.06, 4)       # 513+ rows: int16 `auto` would split a traceback
+    s, plan = _run(cls, A, B, "affine", mode)
+    ref, _ = _run(cls, A, B, "affine", mode, "striped")
+    assert (s == ref).all()
+    if WIDE:
+        assert plan[0] == 64                    # the shared score kernel
