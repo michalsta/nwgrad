@@ -5139,7 +5139,10 @@ slower than no band at all (the problem with `NWGRAD_BAND=0`, narrowed to int32 
 band as an int32 problem (the block copied to int32, `tkind` 3): the same integers at
 either width, so the same fills, proof and walk. Scores, paths and gradients; every
 level. (The planner's probe, `band_probe_`, still asks in the batch's own type.)
-solace, related L620 / L1500, linear score, own fill: 3523 -> 18120 and 4023 -> 25845.
+solace, related L620 / L1500, linear score, own fill: 3523 -> 18120 and 4023 -> 25845;
+nighthaven (AVX2) 7543 -> 14062 and 8841 -> 19280. Ragged sweep on nighthaven (480 cells,
+1 / 6 threads, new / before): int64 with parameters past int16 linear 1.63 / 1.60, affine
+1.81 / 1.74; every other class 0.99-1.03 (the AVX-512 cap and rule do not act there).
 
 **And an int64 batch's pair that int32 holds no longer falls through to int64-lane
 groups** (AVX-512, score-only; `wide_rows_own` in `ensure_plan_`). The narrow pass hands
