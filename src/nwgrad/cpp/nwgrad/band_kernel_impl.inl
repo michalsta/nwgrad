@@ -242,11 +242,19 @@ static void band_antidiag(BandJob<T>& job) {
     // three vectors, so what a row costs is its bookkeeping: there the row's extent is two
     // constants (by parity) and the first vector needs no trimming.
     const int tS = std::max(hi, -lo) + 1, tE = std::min(2 * m + lo, 2 * n - hi);
-    // Register windows up to this many vectors a row (nighthaven, AVX2, int16 / int32 lanes,
-    // per band cell against the offset loads: linear 0.77 at 3 vectors, 0.86 at 11, 0.95-1.01
-    // at 21, 1.08 at 52; affine 0.86-0.90, 0.97, 1.08, 1.13).
-#ifdef NWGRAD_BAND_SHIFT_REG
-    const bool reg = (Wd + W - 1) / W <= (Linear ? 16 : 10);
+    // The grid rows with register windows: where they measured faster, which is 256-bit
+    // vectors of 16- / 32-bit lanes, up to this many vectors a row.  nighthaven (AVX2),
+    // 2 %-substituted DNA pairs, time / the original rows: int16 lanes, 3 vectors a row
+    // (L1200) linear 0.83, affine 0.87, paths 0.80-0.86; 5 vectors (L5000) 0.78 / 0.91; 11
+    // vectors 0.93 / 0.98; float32 lanes, 5 vectors, 0.93 / 0.86, paths 0.81.  Slower, so
+    // left on the original rows: double lanes (9 vectors: linear 1.05, affine 1.13) and both
+    // SSE levels (128-bit: L1200 1.03-1.19 at sse4, 1.10-1.28 at sse2; L5000 1.25 / 1.30).
+    // AVX-512 and NEON: not timed, the original rows.  NWGRAD_BAND_GRID=1 / 0 forces either
+    // at compile time (measuring).
+#if defined(NWGRAD_BAND_SHIFT_REG) && defined(NWGRAD_BAND_GRID)
+    const bool reg = NWGRAD_BAND_GRID != 0;
+#elif defined(NWGRAD_BAND_SHIFT_REG) && defined(__AVX2__) && !defined(__AVX512F__)
+    const bool reg = sizeof(T) < 8 && W >= 8 && (Wd + W - 1) / W <= (Linear ? 16 : 10);
 #else
     const bool reg = false;
 #endif
