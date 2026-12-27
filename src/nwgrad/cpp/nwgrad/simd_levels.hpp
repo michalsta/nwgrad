@@ -1474,6 +1474,7 @@ struct GateTypeCaps {
     // band can run takes its own fill whatever the cell cap (0 = never), affine / linear
     // gaps (band_score_own below).
     uint32_t score_small_band = 0, score_small_band_lin = 0;
+    uint32_t score_small_local_lin = 0;        // score_small_local for LINEAR gaps (0: the same cap)
 };
 // A float32 batch's soft pass runs in float32 from these cells (M+1)(n+1) on; below, in
 // double (0 = always float32).  bench_soft_f32 on nighthaven, solace and the M1, 1 thread
@@ -1574,7 +1575,10 @@ inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20
 //     L1000 0.87-0.90 | 0.42-0.50.
 //   int32 lanes (parameters past int16; an int64 batch's narrow groups), Local (4 M -> 80000):
 //     affine L200 1.00-1.06, L300 0.90-0.94, L500 0.85, L1000 0.77-0.89; linear L300 1.07-1.13,
-//     L400 1.00-1.04, L500 0.95-0.99, L1000 0.76-0.83.
+//     L400 1.00-1.04, L500 0.95-0.99, L1000 0.76-0.83.  Linear gets its own cap, 250000
+//     (small_local_lin): an int64 batch with parameters within int16 keeps winning in these
+//     groups to L800 (L300 1.28, L400 1.19, L620 1.07, L800 1.02), and under the affine cap
+//     its L300 batches ran at 0.78.
 //   int32 lanes, Global affine (small_glob 4 M -> 400000; an int32 batch's own groups already
 //     ended at 512 rows): an int64 batch with parameters past int16, unrelated L500 0.98, L620
 //     0.94, L1000 0.90 | 0.79, L1500 0.83 | 0.47; related L800 0.72, L1500 0.55 | 0.31.  With
@@ -1583,7 +1587,7 @@ inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20
 inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33000,     3072,      18432,   30000000,    1600000, kGateNoCap,     520000,      31000,     520000,     520000,          0,    0, 400 },   // float32 (small_glob, band: 2026-12-27, above)
                                                  {     160000,    14700,      33000,     3072,      18432,   16000000,   31000000, kGateNoCap,     160000,      23000,     160000,     160000 },
                                                  {       1700,     1700,       4000,     1536,       1536,     500000,    4000000, kGateNoCap,       1700,       1700,       1700,       1700 },   // int16 (small_*: 2026-12-17, above; group_kb: 2026-12-25, "AVX-512 routing" below)
-                                                 {       2600,     3800,       4000,     2048,       2048,      80000,     400000, kGateNoCap,       2600,       3800,       2600,       2600,     250000 },   // int32 (small_*: as int16's; small_glob_lin: 2026-12-27, below; group_kb: 2026-12-25, an int64 batch's groups, kInt64NarrowGroupKb512)
+                                                 {       2600,     3800,       4000,     2048,       2048,      80000,     400000, kGateNoCap,       2600,       3800,       2600,       2600,     250000, 0, 0, 250000 },   // int32 (small_*: as int16's; small_glob_lin: 2026-12-27, below; group_kb: 2026-12-25, an int64 batch's groups, kInt64NarrowGroupKb512)
                                                  {       1700,     3800,       6600,     1500,       2048,       4700,    2500000, kGateNoCap,       1700,       3800,       1700,       1700 },   // int64 (small_glob: 2026-12-17, below)
                                                  3072, 8192, 20000,
                                                  { 7000, 10000, 1000, 7000 }, { 5000, 5000, 0, 0 }, 16384, 800000 };
@@ -1766,7 +1770,7 @@ inline bool inter_score_ok(size_t nalpha, int M, int n, bool affine, bool local,
     const GateTypeCaps& c = gate_caps(level).of<T>();
     const uint32_t aff = local ? (single ? c.score_affine_1 : c.score_affine)
                                : (single ? c.score_affine_g1 : c.score_affine_g);
-    const uint32_t small = local ? c.score_small_local
+    const uint32_t small = local ? ((!affine && c.score_small_local_lin) ? c.score_small_local_lin : c.score_small_local)
                          : (std::is_same_v<T, float> && !affine) ? gate_caps(level).f32_small_global_lin
                          : (!affine && c.score_small_global_lin)  ? c.score_small_global_lin
                                                                  : c.score_small_global;
