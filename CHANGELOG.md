@@ -133,7 +133,9 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   AVX2, 1 thread: short pairs score-only 3-5x in float32 and 6-9x in double (miRNA 22 x 50:
   4719 -> 15172 Mcell/s), paths and hard gradients 1.7x (float32) and 2.4x (double) in the
   median, up to 3.2x / 5.7x (protein L300 affine Global hard gradient 1702 -> 5322).
-  `NWGRAD_FLOAT_NARROW=0` turns it off.
+  `NWGRAD_FLOAT_NARROW=0` turns it off. A float pair's own score-only call does the same
+  (protein L70-L300: throughput up 7-46 %); Global score-only DNA pairs first ask the
+  adaptive band and take it when it covers a small share of the table.
   Local score-only calls also take the int8 tier (as the integer classes do): long
   unrelated pairs 1.6-2.9x over the route without it.
 - **Adaptive band for Global alignment**: a Global problem with non-negative gap
