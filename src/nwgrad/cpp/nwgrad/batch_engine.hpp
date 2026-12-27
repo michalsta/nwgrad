@@ -2835,13 +2835,13 @@ private:
     // The band-first rule of a Global score-only plan (ensure_plan_): the share of the table
     // under which a pair's own band beats the int16 groups, per level; which pairs are asked;
     // and whether the batch asks at all.  Floating T: 0.20 / 0.16 (affine / linear) on AVX2,
-    // 0.095 on AVX-512 (the tables are at the rule).  Integer T, AVX2 (nighthaven, 2026-12-27,
-    // int16 and int32, own band against the groups' 15000 affine / 19800 linear): linear as
-    // floating (5 % + 2 %: 25400-34000; 10 % + 6 %: 11800-16300); affine the band is held to
-    // 0.6 of the budget under 1000 residues (band_max_pct), so pairs near the bound decline
-    // one by one and the batch falls between: 0.14.
+    // 0.095 on AVX-512 (the tables are at the rule).  Integer T the same: the groups are the
+    // same int16 groups and the band the same band (nighthaven AVX2, 2026-12-27, int16 and
+    // int32, own Mcell/s against the groups' 15000 affine / 19800 linear, L400-L640: affine
+    // 2 % + 1 % 20600-33000, 5 % + 2 % 16400-18300, 10 % + 6 % 10500-13800; linear 26100-
+    // 41700, 25100-33600, 11800-16300).
     double band_share_(int level) const noexcept {
-        double aff = std::is_floating_point_v<T> ? 0.20 : 0.14, lin = 0.16;
+        double aff = 0.20, lin = 0.16;
 #if !(defined(__aarch64__) || defined(_M_ARM64))
         if (level == static_cast<int>(SimdLevel::Avx512)) aff = lin = 0.095;
 #else
