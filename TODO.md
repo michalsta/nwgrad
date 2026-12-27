@@ -650,3 +650,24 @@ several threads.
   0.095) come from a model fitted to one sweep made with AVX2's bounds, not from a sweep
   of the band's share itself as AVX2's do.
 
+- **float score plans, what the 2026-12-27 sweep left** (`perf/float-score-caps`): double's
+  small-alphabet caps: measured on AVX2 the same day, one hole, not expressible as a cap --
+  affine, unrelated, non-integral: the 4-lane groups lose at L200-L800 (0.90 falling to
+  0.66) and win again from L1000 (1.15-1.31), where the own kernel's six double rows leave
+  the L1; a window rule, or the own kernel's row count, would fix it. AVX-512 unmeasured; Local and Glocal likewise; SSE and NEON
+  likewise. The plan's band probe runs on the calling thread: at 8+ threads and few long
+  pairs it is a visible share of the call (AVX-512 affine L1500, 64 pairs: a quarter) --
+  cache its fills' results, or probe inside the workers.
+- **AArch64, from the 2026-12-27 session on spot** (numbers in AGENTS.md): (1) the band
+  loses on double linear Global scores at L300-L500 (0.88-0.93 of band off) and nowhere
+  else. (2) The float
+  narrow route for score-only calls: find why linear L150-L300 reads 0.75-0.88 with it on
+  (`nprobe.py`-style: default vs striped, NWGRAD_FLOAT_NARROW 0 / 1) -- the suspect is the
+  narrowed own score missing a tier the float route's own kernel has. (3) Integral-parameter
+  float32 score-only batches: the own fill beats the 4-lane float groups from L60 (0.28-0.39
+  at L200-L300); (2) would answer it. (4) int64 with wide parameters gained 1.36-1.43 from the
+  band's int32 lanes there; nothing else moved against main.
+- **The score-only schedule model** (branch `perf/score-plan-sched`, prototype, not merged):
+  +2-3 % over the share rule on AVX2 (remainder batches +7-18 %), but 0.90 on AVX-512 ragged
+  float32 batches (worst 0.31): it assumes a group beats its pairs' own fills, and where a
+  cap is wrong the share rule's cut was hiding that. Re-measure after the float caps.

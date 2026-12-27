@@ -5152,9 +5152,79 @@ plan's cap -- to the batch's own plan, and AVX-512's int64 row lets Global pairs
 4600-4900 Mcell/s (affine 3700-4600) where their own fills, which narrow, run 23000-37000
 (11400-17300). Those pairs now run their own fills.
 
+**float32 Global score plans, measured with parameters that are not integral (branch
+`perf/float-score-caps`, 2026-12-27).** Every earlier sweep of the float32 small-alphabet
+score caps used integral parameters, and since the float route those time the int16 groups,
+not the floating kernels. `tools/gate_sweep_dna.py --probs frac` (DNA 0.74 / -1.11, 1.85 +
+0.74k) times the floating ones. Found and changed (simd_levels.hpp has the crossovers):
+- AVX-512 linear: the 16-lane float groups lost to the own fill from L400 on related pairs
+  (0.80, 0.46 at L1000: the band) and from L1000 on unrelated ones, under a cap of 40 M
+  cells. Now the band from 400 residues (`score_small_band_lin`) and a cap of 800000.
+- AVX-512 affine: cap 40 M -> 1.6 M (L1500: 0.63 related, 0.69 unrelated at 8 threads). No
+  band length there: the plan's probe runs a few band fills on the calling thread, and for a
+  64-pair L1500 batch at 8 threads that cost a quarter of the call (39900 against 52800).
+- AVX2 affine: uncapped -> 220000 cells (unrelated pairs from L500: 0.98 falling to 0.77, 0.60
+  at 6 threads); linear 200000 -> 125000.
+- **Integral parameters, a pair past int16's quarter rule** (`float_past_bound_own_`): it
+  cannot join an int16 group and fell through to the floating groups, while its own score
+  still narrows. DNA +2 / -3 with 5 + 2k from ~L550: groups / own 0.43-0.57 on both levels.
+  Now its own fill (Global, score only, alphabets up to 8, x86).
+- **Integral parameters, a pair the int16 groups left** (`float_shared_small_cells_`; the
+  small-alphabet twin of `float_shared_score_cells_`): too few pairs of one length to fill
+  an int16 group -- any small batch -- and the pairs fell through to a floating group at
+  every size, in every mode. Batches of 3/4 of the float lanes, exact L x L, floating group
+  / own narrowed score: AVX2 float32 Global L80 0.76-0.85, L200 0.40-0.44, double L100
+  0.35-0.38, L200 0.22; AVX-512 float32 L100 0.82 affine, L200 0.48, L300 0.32-0.39 (Local
+  0.37-0.40), double L300 0.16-0.20; SSE4 0.57-0.78 at L40 falling to 0.34. Now the pair runs
+  alone past a cap per level, type, gap model and mode (1000-16000 cells; the crossovers are
+  at the function). After, nighthaven AVX2, same batches, default / own: 0.98-1.00 from L80,
+  the floating group kept (and ahead, 1.02-1.64) at L40-L60; double 0.96-1.00.
+Ragged sweep (352 cells, float32, three parameter sets, related and unrelated, scores equal
+across arms), new / before, geomean (range). solace AVX-512, 1 thread: linear 1.28-1.47 (0.97
+- 8.4), affine integral 1.28-1.66 (to 5.6), affine non-integral 1.08 (0.82-2.3); 8 threads
+linear 1.13-1.31 (0.98-4.1), affine integral 1.07-1.49, affine non-integral 1.02 (0.99-1.23;
+with the affine band length it had read 1.00, 0.73-1.32). nighthaven AVX2, 1 | 6 threads: affine integral 1.17 | 1.17 (to
+2.9), affine non-integral 1.02 | 1.05 (0.94-1.71), linear 1.00-1.02 | 0.99-1.05. Default /
+better arm on AVX-512: 0.61-0.79 -> 0.94-1.01. One loss by design: AVX-512 affine unrelated
+L1500 at one thread, 0.82 (the groups still win there alone and lose at 8 threads). double is
+unmeasured and unchanged.
+
+**The same branch, integers on AVX-512 and the M1 (2026-12-27).**
+- *int32 pairs the int16 groups left* (AVX-512 rows plans): as for float, a pair of an int32
+  batch that `narrow_holds_` but found no int16 group ran in a 16-lane int32 group; its own
+  narrowed score wins from 20000 cells (affine) / 65000 (linear) (`wide_own`, `ensure_plan_`).
+  solace, batches of 12 equal pairs, default / own: 0.61-0.84 -> 1.00 from L160.
+- *AVX-512 integer score caps over small alphabets* (simd_levels.hpp has the ratios): int16
+  Local 4 M -> 500000 cells, int32 Local 4 M -> 80000 (linear its own, 250000:
+  `score_small_local_lin`, a new `GateTypeCaps` field), int32 Global affine 4 M -> 400000.
+  solace, new / before, geomean over L300-L1500 (1 | 8 threads): int32 / int64 Local affine
+  big parameters 1.22 | 1.11-1.13, linear 1.11 | 1.05; int16 Local 1.04-1.07 | 1.03-1.04;
+  int64 Global affine 1.24 | 1.10-1.12 (to 2.2); int32 Global affine 1.00-1.03.
+- *NEON* (spot, M1, macOS, gcc 16; the laptop's first full session since the band landed):
+  - The band tier (on by default there since 2026-12-17) against `NWGRAD_BAND=0`, re-read
+    on the final kernel: integer Global score-only, five divergences, L300-L3000, median
+    1.99 / 2.02 / 1.76 (int16 / int32 / int32 with wide parameters; min 0.97, max 8.6), 4
+    threads 1.89 / 2.04 / 1.78 (0.92-9.7); related paths and hard gradients 2.1-12.5 from L600,
+    unrelated 1.00; floats 1.5-3.7 from L500-L800 (double linear L300-L500 0.88-0.93).  Suite
+    with the band on: 7090 passed.
+  - `float_shared_small_cells_` / NEON float32 Global caps: with parameters that are not
+    integral the 4-lane float groups cross the own fill at L150-L200 linear and L200-L300
+    affine: caps 250000 -> 30000 / 100000 (related L300 linear 1.76-1.97).
+  - The float narrow route (int16 groups and narrowed own fills for float batches with
+    integral parameters) is ON on AArch64 for TABLE fills: paths and hard gradients, DNA
+    L30-L800, on / off, results identical: float32 1.4-3.3, double 2.7-7.0 (L800 1.0-1.6), 4
+    threads the same.  Score-only stays off there (`nw_float_narrow_rows_on`): L60 2.0-2.9
+    but linear L150-L300 0.75-0.88, unexplained when the laptop left.
+  - Band-first for linear TABLE fills on AArch64 (`band_share_paths_`): the M1's wide int16
+    group budget (12 MiB at one thread) kept related Global linear pairs of L300-L850 in
+    groups the band never reached.  After (rebuilt and re-timed on spot, new / before):
+    linear int16 / int32 paths L600 1.7-2.25, L1000 2.8-4.4 at 2-10 % divergence; float32
+    linear L400 4.2 (was 0.41-0.80 with the narrow route alone); nothing below 0.98; plan and
+    band tests 400 passed, the suite 7090 passed.
+
 Not done: the streaming `align()`
 (its plan has no band probe for integers, so it keeps the traceback rule, which is what
-sends its close pairs to the band); a real int32 score cap for AVX-512.
+sends its close pairs to the band).
 
 ### The soft path: scaled probability space (2026-10-05)
 

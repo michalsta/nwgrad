@@ -20,6 +20,9 @@ PROBS = {  # name: (match, mismatch, go, ge) by (gap, mode); fleet = the fleetbe
     # alt x 300: past int16 at every length, so an int32 batch runs its own lanes (int32 groups)
     "big":   {("affine", "global"): (600, -900, 1500, 600), ("affine", "local"): (600, -900, 1500, 600),
               ("linear", "global"): (600, -900, 0, 600), ("linear", "local"): (600, -900, 0, 600)},
+    # alt x 0.37: not integral, so a float batch runs its floating kernels (no integer route)
+    "frac":  {("affine", "global"): (0.74, -1.11, 1.85, 0.74), ("affine", "local"): (0.74, -1.11, 1.85, 0.74),
+              ("linear", "global"): (0.74, -1.11, 0, 0.74), ("linear", "local"): (0.74, -1.11, 0, 0.74)},
 }
 def params(pr, gap, mode):
     ma, mi, go, ge = PROBS[pr][(gap, mode)]

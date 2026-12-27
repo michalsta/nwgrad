@@ -1541,8 +1541,57 @@ private:
     }
     bool float_rows_own_(size_t i, int level, bool rows) const noexcept {
         if constexpr (kFloatNarrow)
-            return rows && alpha_->size() > 8 && (len_a(i) + 1) * (len_b(i) + 1) > float_shared_score_cells_(level);
+            return rows && (len_a(i) + 1) * (len_b(i) + 1) >
+                               (alpha_->size() > 8 ? float_shared_score_cells_(level) : float_shared_small_cells_(level));
         else { (void)i; (void)level; (void)rows; return false; }
+    }
+    // The same question for alphabets of up to 8 letters: the cells up to which a pair the
+    // int16 groups left -- too few pairs of its length to fill one, the usual case of a small
+    // batch -- keeps T's shared score kernel.  Above, its own score, which narrows; before
+    // this rule it ran in a floating group at any size.  Batches of 3/4 of T's lanes (no
+    // int16 group forms), exact L x L, 1 thread, floating group / own fill, 2026-12-27,
+    // related and unrelated alike:
+    //   AVX2 float32 (6 pairs), Global and Glocal: affine L60 1.01, L80 0.76, L100 0.68, L200
+    //     0.44, L300 0.36-0.39; linear L60 1.18, L80 0.85, L200 0.40.  Local leaves by its own
+    //     cap from L60 (L40 1.14-1.37).  double (3 pairs): L40 0.77-0.92, L100 0.35-0.38, L200
+    //     0.22.
+    //   AVX-512 float32 (12 pairs): Global / Glocal affine L60 1.16, L80 0.96, L100 0.82, L200
+    //     0.48, L300 0.32-0.39; linear L100 1.24, L130 0.97, L200 0.70, L300 0.37-0.53; Local
+    //     affine L60 1.08, L80 0.89, L300 0.37; linear L80 1.08, L100 0.90, L300 0.40.  double
+    //     (6 pairs): Global affine L40 1.02, L60 0.63, L300 0.16-0.19; linear L40 1.60, L60
+    //     1.00, L80 0.80, L300 0.19-0.27; Local affine L40 0.93; linear L40 1.19, L60 0.70.
+    //   SSE4 (nighthaven, 3 pairs of 4 float lanes): 0.57-0.78 at L40 in every mode, falling
+    //     to 0.34.
+    size_t float_shared_small_cells_(int level) const noexcept {
+        if constexpr (kFloatNarrow) {
+            static const int64_t env = env_nonneg_int("NWGRAD_FLOAT_SHARED_SMALL_CELLS");   // measuring
+            if (env >= 0) return static_cast<size_t>(env);
+            const bool aff = GM == GapModel::Affine, loc = AM == AlignMode::Local, f32 = sizeof(T) == 4;
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+            if (level == static_cast<int>(SimdLevel::Avx512))
+                return f32 ? (aff ? (loc ? 5000 : 6000) : (loc ? 8500 : 16000))
+                           : (aff ? (loc ? 1000 : 2400) : (loc ? 2400 : 3000));
+            if (level == static_cast<int>(SimdLevel::Avx2)) return f32 ? (loc ? 2600 : 5000) : 1000;
+#endif
+            (void)level; (void)aff; (void)loc; (void)f32;
+            return 1000;
+        }
+        (void)level;
+        return 0;
+    }
+    // Floating T with integral parameters, Global, score only, alphabets of up to 8 letters:
+    // a pair past int16's quarter rule cannot join an int16 group, and used to fall through
+    // to T's floating groups, while its own score still narrows (int16's saturating regime,
+    // the proving tier).  DNA +2 / -3 with 5 + 2k leaves the quarter rule at ~L550: float
+    // groups / own fill at L620, L1000, L1500, unrelated pairs, 1 thread: nighthaven AVX2
+    // 0.46, 0.44, 0.43 (6 threads 0.43, 0.42, 0.34), solace AVX-512 0.57, 0.51, 0.49; related
+    // 0.50-0.28.  x86 (AArch64 has the float route off).
+    bool float_past_bound_own_(size_t i, bool rows) const noexcept {
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+        if constexpr (kFloatNarrow && AM == AlignMode::Global)
+            return rows && alpha_->size() <= 8 && !narrow_holds_(i) && own_narrow_holds_(i);
+#endif
+        (void)i; (void)rows; return false;
     }
     // Floating T, linear gaps: a pair the narrow groups left keeps T's shared fill where that
     // beats its own narrowed fill -- float32's 16 lanes on AVX-512, alphabets over 8, up to
@@ -2914,8 +2963,31 @@ private:
         return mn != 0 && mn >= static_cast<size_t>(band_min_len());
     }
     bool band_share_on_(bool rows) const noexcept {
-        return rows && params_ && alpha_->size() <= 8 && band_mode() != 0 && band_batch_ok_(params_->p, tracked_) &&
-               gate_override(Gate::InterScoreSmallCells) < 0;
+        return (rows || band_share_paths_()) && params_ && alpha_->size() <= 8 && band_mode() != 0 &&
+               band_batch_ok_(params_->p, tracked_) && gate_override(Gate::InterScoreSmallCells) < 0;
+    }
+    // AArch64, linear gaps: the band-first rule for TABLE fills too (paths, hard gradients).
+    // The M1's group budgets are wide (int16 12 MiB at one thread: linear pairs to ~L850), so
+    // related Global pairs of 300-850 residues sat in int16 groups that the band never reaches:
+    // spot, 2026-12-27, Global linear paths, 5 % + 2 % divergent, band on / off: int16 and int32
+    // L600 1.00, L1000 1.00 (in groups either way), L2000 6.2-6.9 (past the budget); float32
+    // (own fills at these sizes) L600 3.2, L1000 3.3.  x86's budgets end the groups near the
+    // band's minimum length; affine's three tables end them at ~L500 on the M1 as well.
+    // Only where the pair's own fill may take the band's path: the Pointers class.
+    bool band_share_paths_() const noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        if constexpr (GM == GapModel::Linear)
+            return grad_mode_ != GradMode::Soft &&
+                   (s_.traceback == TracebackMode::Default || s_.traceback == TracebackMode::Pointers ||
+                    s_.traceback == TracebackMode::Grid);
+#endif
+        return false;
+    }
+    // The share of the table under which the band beats the groups: the score plans' measured
+    // values, and for table fills the band's own budget (its paths ran 2.4-3x the groups' at
+    // 10 % + 6 % divergence, the widest band the policy runs).
+    double band_first_share_(int level, bool wide, bool rows) const noexcept {
+        return rows ? band_share_(level, wide) : 0.5;
     }
     // What the adaptive band needs of the batch (Aligner::band_call_ / band_run): untracked,
     // every gap parameter it reads >= 0 (linear gaps: the extends).
@@ -2992,13 +3064,14 @@ public:
     // refused groups inter_plan_cut sends to their pairs' own fills.)
     std::array<size_t, 3> inter_plan_counts(bool score_only = false) {
         const bool rows = score_only && grad_mode_ == GradMode::None;
-        const InterPlan& P = ensure_plan_(rows, narrow_inter_on_());
+        const InterPlan& P = ensure_plan_(rows, narrow_inter_on_(rows));
         return {P.elig.size() + P.nelig.size(), P.other.size(), P.groups.size() + P.ngroups.size()};
     }
     // The plan's groups at T as pair indices, in group order (nwgrad._tuning, tests); the
     // narrow groups (int32 / int64 at the narrower type) are not listed.
     std::vector<std::vector<size_t>> inter_plan_groups(bool score_only = false) {
-        const InterPlan& P = ensure_plan_(score_only && grad_mode_ == GradMode::None, narrow_inter_on_());
+        const InterPlan& P = ensure_plan_(score_only && grad_mode_ == GradMode::None,
+                                          narrow_inter_on_(score_only && grad_mode_ == GradMode::None));
         std::vector<std::vector<size_t>> g;
         g.reserve(P.groups.size());
         for (auto [s, e] : P.groups) g.emplace_back(P.elig.begin() + s, P.elig.begin() + e);
@@ -3058,9 +3131,11 @@ private:
     // and W_NI; no new gate).  A pair NI cannot hold, or left in an under-filled narrow
     // group, takes T's plan as before.  Off: NWGRAD_INT_NARROW=0, NWGRAD_INT_NARROW_PATHS=0
     // / =own, a tracked batch, soft (integer batches have none), the scalar backend.
-    bool narrow_inter_on_() const noexcept {
+    bool narrow_inter_on_(bool rows = false) const noexcept {
         if constexpr (!kNarrowInter) return false;
         else {
+            if constexpr (kFloatNarrow)
+                if (rows && !nw_float_narrow_rows_on()) return false;
             if (tracked_ || grad_mode_ == GradMode::Soft || !params_) return false;
             const int m = int_narrow_mode().load(std::memory_order_relaxed);
             const bool on = m >= 0 ? m != 0 : FullAl::int_narrow_env();
@@ -3266,12 +3341,27 @@ private:
             // run 23000-37000 (solace, 2026-12-27; linear and affine alike: 3700-4600 against
             // 11400-17300).  Elsewhere the int64 row ends its groups at a few thousand cells
             // (AVX2 2500) or is unmeasured against today's own fills (NEON 450000).
+            // An int32 batch likewise, from a size: its 16-lane int32 groups take what the
+            // int16 groups left (a small batch: too few pairs of one length), and lose to the
+            // pair's own int16 score from L130-L250.  12 pairs, exact L x L, 1 thread, int32
+            // group / own (solace, 2026-12-27; related and unrelated alike): affine Global L130
+            // 1.05, L160 0.84, L200 0.80, L300 0.65; Local 1.02, 0.81, 0.76, 0.61; linear
+            // Global L200 1.23, L300 0.97; Local L200 1.06, L300 0.84.  (AVX2's int32 row ends
+            // its groups at ~L60 already; its int64 groups lose only at L40, 0.38-0.54.)
             bool wide_rows_own = false;
+            size_t wide_from = 0;   // cells (m+1)(n+1) above which the rule applies
 #if !(defined(__aarch64__) || defined(_M_ARM64))
             if constexpr (std::is_same_v<T, std::int64_t>)
                 wide_rows_own = rows && KN.level == static_cast<int>(SimdLevel::Avx512);
+            else if constexpr (std::is_same_v<T, std::int32_t>) {
+                wide_rows_own = rows && KN.level == static_cast<int>(SimdLevel::Avx512);
+                wide_from = GM == GapModel::Affine ? 20000 : 65000;
+            }
 #endif
-            const double fshare = band_share_(KN.level, sizeof(NI) > 2);
+            auto wide_own = [&](size_t i) {
+                return wide_rows_own && (len_a(i) + 1) * (len_b(i) + 1) > wide_from && narrow_holds_(i);
+            };
+            const double fshare = band_first_share_(KN.level, sizeof(NI) > 2, rows);
             bool fband = false;
             auto fband_pair = [&](size_t i) { return band_share_pair_(i); };
             if constexpr (AM == AlignMode::Global) {
@@ -3294,7 +3384,8 @@ private:
                     nkeys.push_back({len_b(i), len_a(i), i});
                 else if (own_narrows && own_narrow_holds_(i) && !float_linear_keeps_shared_(i, KN.level)) P.other.push_back(i);
                 else if (float_rows_own_(i, KN.level, rows)) P.other.push_back(i);
-                else if (wide_rows_own && narrow_holds_(i)) P.other.push_back(i);
+                else if (float_past_bound_own_(i, rows)) P.other.push_back(i);
+                else if (wide_own(i)) P.other.push_back(i);
                 else rest.push_back(i);
             }
             std::sort(nkeys.begin(), nkeys.end(), by_len);
@@ -3302,7 +3393,17 @@ private:
                            InterScoreGate{(rows && KN.template of<NI>().inter_score) ? &inter_score_ok<NI> : nullptr,
                                           static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
                                           s_.n_threads == 1, P.nbackend, true, cut, big},
-                           P.nelig, P.ngroups, (own_narrows || wide_rows_own) ? P.other : rest, P.other);
+                           P.nelig, P.ngroups, (own_narrows || (wide_rows_own && wide_from == 0)) ? P.other : rest, P.other);
+            // (the pairs the cut left over are asked float_rows_own_ too: an under-filled
+            // int16 group's pairs otherwise fell through to T's floating groups)
+            if (rows && (kFloatNarrow || wide_from != 0)) {
+                size_t k = 0;
+                for (size_t i : rest) {
+                    if (float_rows_own_(i, KN.level, rows) || wide_own(i)) P.other.push_back(i);
+                    else rest[k++] = i;
+                }
+                rest.resize(k);
+            }
             back = std::move(rest);
         } else {
             back.resize(N);
@@ -3343,7 +3444,7 @@ private:
                                         [&](size_t i, std::span<const uint8_t>& a, std::span<const uint8_t>& b) {
                                             a = codes_a(i); b = codes_b(i);
                                         },
-                                        band_share_(K.level, sizeof(T) > 2));
+                                        band_first_share_(K.level, sizeof(T) > 2, rows));
             }
         for (size_t i : back) {
             if (unit_pair(i) || !inter_eligible_(i, K, rows, band_take) || (iband && band_share_pair_(i))) { P.other.push_back(i); continue; }
@@ -3821,7 +3922,7 @@ private:
         // them: then the plan is plan8_'s split of the unnarrowed plan (an int8 group beats the
         // narrower type's; the pairs left over run at T); else the narrowed plan (main's
         // inter-pair groups at the narrower type, "Inter-pair groups at the narrower type").
-        const InterPlan& PB = inter ? (kNarrowInter ? ensure_plan_(true, narrow_inter_on_()) : ensure_plan_(true)) : plan_;
+        const InterPlan& PB = inter ? (kNarrowInter ? ensure_plan_(true, narrow_inter_on_(true)) : ensure_plan_(true)) : plan_;
         Inter8Call c8;
         const Inter8Plan* P8 = inter ? ensure_plan8_(PB, c8) : nullptr;
         if (P8 && P8->groups8.empty()) P8 = nullptr;

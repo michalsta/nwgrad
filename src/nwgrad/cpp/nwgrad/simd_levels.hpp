@@ -1474,6 +1474,7 @@ struct GateTypeCaps {
     // band can run takes its own fill whatever the cell cap (0 = never), affine / linear
     // gaps (band_score_own below).
     uint32_t score_small_band = 0, score_small_band_lin = 0;
+    uint32_t score_small_local_lin = 0;        // score_small_local for LINEAR gaps (0: the same cap)
 };
 // A float32 batch's soft pass runs in float32 from these cells (M+1)(n+1) on; below, in
 // double (0 = always float32).  bench_soft_f32 on nighthaven, solace and the M1, 1 thread
@@ -1514,13 +1515,13 @@ inline constexpr GateLevelCaps kGateCapsSse    { {       6600,     1700,      20
                                                  {          0,     1700,          0,     3072,      12288,          0,          0,          0,          0,       1700,       3800,       3800 },   // int64
                                                  3072, 8192, 33000,
                                                  { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0, 200000 };
-inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20000,     3072,      12288,       4700, kGateNoCap, kGateNoCap,      31000,      10300,      31000,      31000,          0, 600, 300 },   // float32 (band: 2026-12-24, below)
+inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20000,     3072,      12288,       4700,     220000, kGateNoCap,      31000,      10300,      31000,      31000,          0, 600, 300 },   // float32 (band: 2026-12-24, below)
                                                  {       6600,     1700,      20000,     3072,      12288,       1900, kGateNoCap, kGateNoCap,       6600,       6600,       6600,       6600,      30000, 350,   0 },   // double (small_glob_lin, band: 2026-12-24)
                                                  {       1700,     1700,       4000,     1280,       1536,      41000,    1000000, kGateNoCap,       1700,       1700,       1700,       1700,     600000 },   // int16 (2026-12-16, below)
                                                  {       1700,     3800,       4000,     2560,       2048,       1900,       1900, kGateNoCap,       1700,       3800,       1700,       1700 },
                                                  {       3800,     1700,       2500,     3072,      12288,       2800,       1900, kGateNoCap,       3800,       1700,       3800,       3800 },
                                                  3072, 8192, 20000,
-                                                 { 1000, 2000, 0, 5000 }, { 0, 0, 0, 0 }, 16384, 200000 };
+                                                 { 1000, 2000, 0, 5000 }, { 0, 0, 0, 0 }, 16384, 125000 };
 // int64 small_glob at AVX-512 (solace, 2026-12-17, DNA +2/-4 4/2, 90 % identity, score only,
 // 1 / 8 threads, the band off; own fill / shared 8-lane int64 fill): L1000 1.02-1.04 affine,
 // 0.67-0.68 linear; L1400 1.09-1.14 / 0.77-1.04; L1800 1.6-1.95 / 1.6-1.9; L2200-5000
@@ -1549,25 +1550,69 @@ inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20
 // L620, 1.03 at L1000, 0.96 at L1500.  Cap / better arm, geomean (worst): 150000 0.989
 // (0.85), 250000 0.992 (0.89), 400000 0.968 (0.84), 600000 0.936, 1 M 0.881, the 4 M before
 // 0.777 (0.46).  Affine has no such gap (0.93-1.06 either way) and keeps its cap.
-inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33000,     3072,      18432,   30000000,   40000000, kGateNoCap,     520000,      31000,     520000,     520000 },
+// float32 Global score caps over small alphabets, re-measured 2026-12-27 with parameters
+// that are NOT integral (DNA 0.74 / -1.11, 1.85 + 0.74k; linear 0.74): the batch then runs its
+// floating kernels, where every earlier sweep of these rows used integral parameters and so
+// timed the int16 groups.  Shared 16- / 8-lane float groups over the own fill, +-10 % L x L
+// batches, 1 thread | all cores:
+//   AVX-512 (solace), linear, 10 % + 3 % divergent: L300 1.14 | 1.19, L400 0.80 | 0.80, L620
+//     0.58 | 0.59, L1000 0.46 | 0.44 (the own fill is the band); unrelated L800 1.03 | 1.05,
+//     L1000 0.95 | 0.88, L1500 0.88 | 0.50.  So the band from 400 residues and a cap of
+//     800000 cells (was 40 M: the default ran at 0.40-0.80 of the own fill from L400).
+//   AVX-512 affine: divergent L800 1.08 | 1.15, L1000 0.97 | 0.97, L1500 0.63 | 0.37;
+//     unrelated L1000 1.36 | 1.24, L1500 1.21 | 0.69.  Cap 1.6 M, and no band length: with
+//     one (1000) the plan's probe, which runs a few band fills on the calling thread, cost
+//     64-pair L1500 batches a quarter of their speed at 8 threads (39900 against 52800
+//     Mcell/s), for pairs the cap sends to their own fills anyway.
+//   AVX2 (nighthaven) affine, unrelated: L400 1.04 | 1.02, L500 0.98 | 0.92, L620 0.94 | 0.84,
+//     L1000 0.82 | 0.75, L1500 0.77 | 0.60: 220000 cells (uncapped before; related pairs
+//     already left through the band from 600).  Linear unrelated L300 1.01 | 0.99, L400
+//     0.92 | 0.90: 125000 (was 200000).
+// AVX-512 integer score caps over small alphabets, re-measured 2026-12-27 (solace, +-10 % L x L
+// batches, related and unrelated, 1 | 8 threads; shared groups / own fill):
+//   int16 lanes, Local (small_local 4 M -> 500000): affine L500 0.99-1.04 | 0.82-0.86, L620
+//     0.95-0.99, L800 0.92-0.95, L1000 0.84-0.87 | 0.47; linear L620 1.08-1.13, L800 1.01-1.05,
+//     L1000 0.87-0.90 | 0.42-0.50.
+//   int32 lanes (parameters past int16; an int64 batch's narrow groups), Local (4 M -> 80000):
+//     affine L200 1.00-1.06, L300 0.90-0.94, L500 0.85, L1000 0.77-0.89; linear L300 1.07-1.13,
+//     L400 1.00-1.04, L500 0.95-0.99, L1000 0.76-0.83.  Linear gets its own cap, 250000
+//     (small_local_lin): an int64 batch with parameters within int16 keeps winning in these
+//     groups to L800 (L300 1.28, L400 1.19, L620 1.07, L800 1.02), and under the affine cap
+//     its L300 batches ran at 0.78.
+//   int32 lanes, Global affine (small_glob 4 M -> 400000; an int32 batch's own groups already
+//     ended at 512 rows): an int64 batch with parameters past int16, unrelated L500 0.98, L620
+//     0.94, L1000 0.90 | 0.79, L1500 0.83 | 0.47; related L800 0.72, L1500 0.55 | 0.31.  With
+//     parameters within int16 its unrelated pairs still favour the groups (L1000 1.10, L1500
+//     1.04 at one thread; 0.96, 0.56 at 8), related ones do not (L800 0.63-0.73).
+inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33000,     3072,      18432,   30000000,    1600000, kGateNoCap,     520000,      31000,     520000,     520000,          0,    0, 400 },   // float32 (small_glob, band: 2026-12-27, above)
                                                  {     160000,    14700,      33000,     3072,      18432,   16000000,   31000000, kGateNoCap,     160000,      23000,     160000,     160000 },
-                                                 {       1700,     1700,       4000,     1536,       1536,    4000000,    4000000, kGateNoCap,       1700,       1700,       1700,       1700 },   // int16 (small_*: 2026-12-17, above; group_kb: 2026-12-25, "AVX-512 routing" below)
-                                                 {       2600,     3800,       4000,     2048,       2048,    4000000,    4000000, kGateNoCap,       2600,       3800,       2600,       2600,     250000 },   // int32 (small_*: as int16's; small_glob_lin: 2026-12-27, below; group_kb: 2026-12-25, an int64 batch's groups, kInt64NarrowGroupKb512)
+                                                 {       1700,     1700,       4000,     1536,       1536,     500000,    4000000, kGateNoCap,       1700,       1700,       1700,       1700 },   // int16 (small_*: 2026-12-17, above; group_kb: 2026-12-25, "AVX-512 routing" below)
+                                                 {       2600,     3800,       4000,     2048,       2048,      80000,     400000, kGateNoCap,       2600,       3800,       2600,       2600,     250000, 0, 0, 250000 },   // int32 (small_*: as int16's; small_glob_lin: 2026-12-27, below; group_kb: 2026-12-25, an int64 batch's groups, kInt64NarrowGroupKb512)
                                                  {       1700,     3800,       6600,     1500,       2048,       4700,    2500000, kGateNoCap,       1700,       3800,       1700,       1700 },   // int64 (small_glob: 2026-12-17, below)
                                                  3072, 8192, 20000,
-                                                 { 7000, 10000, 1000, 7000 }, { 5000, 5000, 0, 0 }, 16384, 40000000 };
+                                                 { 7000, 10000, 1000, 7000 }, { 5000, 5000, 0, 0 }, 16384, 800000 };
 // int64 small_glob at NEON (spot M1 under macOS, 2026-12-17, the same DNA batches as AVX-512's
 // note above, 1 thread; own fill / shared 2-lane int64 fill): the band off 1.00 at L700-5000
 // (1.12 at L1000 affine); the band on 2.26 at L1000 affine, and at 2 threads 2 of 6 x L5000
 // pairs shared a group and so missed the band and the int16 tier.  Uncapped before; 450000
 // cells is just under the smallest size measured (L700), nothing below it measured.
-inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8000,     5120,      12288,       2800,     250000, kGateNoCap,      14700,      10300,      10300,      14700 },
+// NEON float32 Global score caps over small alphabets, re-measured 2026-12-27 (spot, M1, macOS;
+// +-10 % L x L, 1 and 4 threads alike; 4-lane float groups / own fill).  Parameters that are
+// not integral (the floating kernels on both sides): linear L100 1.32-1.50, L150 1.00-1.11, L200
+// 0.88, L300 0.76; affine L150 1.07-1.39, L200 0.98, L300 0.84 unrelated but 1.20 related (12 %
+// substituted), L620 0.63-0.71.  So 30000 cells linear (250000 before: the default ran at
+// 0.76-0.88 of the own fill at L200-L300, and 1.76-1.97x slower than it on related L300 pairs)
+// and 100000 affine (L300 shared, L620 not).
+// Integral parameters cross far sooner -- the own score is the float route's integer kernel:
+// linear L40 1.13-1.25, L60 0.88-0.99, L100 0.66-0.75, L150 0.35-0.38, L300 0.28; affine L40 1.18,
+// L60 0.80, L100 0.52, L300 0.35 -- which one cap cannot also serve (TODO.md).
+inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8000,     5120,      12288,       2800,     100000, kGateNoCap,      14700,      10300,      10300,      14700 },
                                                  {          0,        0,       3000,     3072,      12288,        800,       1900, kGateNoCap,          0,          0,          0,          0 },
                                                  {       1700,     1700,       8000,     3072,       5120,      17000,     100000, kGateNoCap,       1700,       1700,       1700,       1700,      17000 },   // int16 (2026-12-17, below)
                                                  {       1700,     1700,       8000,     4608,       6144,       4700,       4700, kGateNoCap,       1700,       1700,       1700,       1700 },
                                                  {      14700,        0,          0,     4608,      12288,       2800,     450000,          0,      63100,          0,      14700,      63100 },   // int64 (small_glob: 2026-12-17, below)
                                                  3072, 8192, 20000,
-                                                 { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 16384, 250000 };
+                                                 { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 16384, 30000 };
 // int16 on AVX2, and int16's one-thread budget at SSE, re-measured 2026-12-16 on the 0.8.0
 // kernels (nighthaven, 1 / 6 threads; wloczykij sse4; AGENTS.md "The gates after 0.8.0"):
 //   score_small_* (DNA, score only, pair-sized L x L of +-10 % lengths, mixed and 22 x L
@@ -1727,7 +1772,7 @@ inline bool inter_score_ok(size_t nalpha, int M, int n, bool affine, bool local,
     const GateTypeCaps& c = gate_caps(level).of<T>();
     const uint32_t aff = local ? (single ? c.score_affine_1 : c.score_affine)
                                : (single ? c.score_affine_g1 : c.score_affine_g);
-    const uint32_t small = local ? c.score_small_local
+    const uint32_t small = local ? ((!affine && c.score_small_local_lin) ? c.score_small_local_lin : c.score_small_local)
                          : (std::is_same_v<T, float> && !affine) ? gate_caps(level).f32_small_global_lin
                          : (!affine && c.score_small_global_lin)  ? c.score_small_global_lin
                                                                  : c.score_small_global;

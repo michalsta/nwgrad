@@ -128,7 +128,9 @@ def test_unrelated_pairs_keep_the_shared_kernel(dtype):
     with _tuning.override(band_global=1):
         unrel = CLS[dtype](A, U, P, n_threads=2, mode="global", grad_mode="none", kernel="avx2")
         rel = CLS[dtype](R[0], R[1], P, n_threads=2, mode="global", grad_mode="none", kernel="avx2")
-        assert unrel._inter_plan(score_only=True)[:2] == [n, 0]
+        # float32: L700 is past the AVX2 affine score cap (220000 cells, 2026-12-27), so the
+        # unrelated pairs run their own score too; double has no cap and keeps the probe's say.
+        assert unrel._inter_plan(score_only=True)[:2] == ([n, 0] if dtype == "double" else [0, n])
         assert rel._inter_plan(score_only=True)[:2] == [0, n]
         unrel.score_and_grad(); s1 = np.abs(np.asarray(unrel.scores()))
         r1 = unrel.align(A, U, P, kernel="avx2")

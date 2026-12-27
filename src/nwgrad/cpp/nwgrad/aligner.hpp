@@ -427,19 +427,32 @@ inline bool nw_int_bound_narrow(const NwIntBound<T>& ib, NwIntBound<N>& nb) noex
 // keep testing the floating kernels) or NWGRAD_FLOAT_NARROW=0 turns it off.
 struct FloatNarrowStats { std::atomic<bool> on{false}; std::atomic<long long> runs{0}, lanes{0}; };
 inline FloatNarrowStats& float_narrow_stats() noexcept { static FloatNarrowStats s; return s; }
-// AArch64: off unless NWGRAD_FLOAT_NARROW=1 -- untimed there (correct: the suite and the probes
-// run it), and the float route's int32 lanes lost on the M1 for float32 affine scores.
-#if defined(__aarch64__) || defined(_M_ARM64)
-inline constexpr bool kFloatNarrowDefault = false;
-#else
+// AArch64 too since 2026-12-27 (it had been off, untimed).  spot (M1, macOS), float32 / double
+// batches with integral parameters, DNA 30-800 residues, paths and hard gradients, 1 thread,
+// on / off, results identical: float32 Global affine 1.7-2.7, linear 1.4-3.3, Local 2.0-3.2;
+// double Global affine 2.7-5.0, linear 3.3-7.0, Local 3.4-5.8 (L800: 1.0-1.6).  The one loss,
+// related Global linear pairs of 400-800 residues (0.41-0.80: int16 groups took them from the
+// band), is what BatchEngine::band_share_paths_ answers.
 inline constexpr bool kFloatNarrowDefault = true;
-#endif
 inline bool nw_float_narrow_on() noexcept {
     static const bool on = [] {
         const int64_t v = env_nonneg_int("NWGRAD_FLOAT_NARROW");
         return env_nonneg_int("NWGRAD_FLOAT_INT") != 0 && (v < 0 ? kFloatNarrowDefault : v != 0);
     }();
     return on;
+}
+// The route for SCORE-ONLY calls (the narrowed own score and the rows plans' int16 groups).
+// x86: as the route.  AArch64: only with NWGRAD_FLOAT_NARROW=1 -- spot (M1, 2026-12-27),
+// score-only DNA batches with integral parameters, on / off: L60 2.0-2.9, but linear L150
+// 0.77-0.88 and L300 0.75-0.87 (Global double, Local both types), unexplained when the laptop
+// left (TODO.md); table fills (paths, hard gradients) had no such cell.
+inline bool nw_float_narrow_rows_on() noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    static const bool on = env_nonneg_int("NWGRAD_FLOAT_NARROW") > 0;
+    return on && nw_float_narrow_on();
+#else
+    return nw_float_narrow_on();
+#endif
 }
 // The int32 block and bound facts of set 0 of `p`, or false (a non-integral or out-of-range
 // parameter, a negative open, an extend <= 0, a -0.0).  The gaps first: a learned parameter
@@ -1355,7 +1368,7 @@ struct Aligner {
     static constexpr std::size_t kFloatScoreNarrowCellsAffine = 200000, kFloatScoreNarrowCellsLinear = 200000;
     [[gnu::noinline]] bool float_score_narrow_(int backend, double& out) {
         if constexpr (std::is_floating_point_v<T> && AB == AlignBand::Full) {
-            if (!fint_->ready() || !nw_float_narrow_on()) return false;
+            if (!fint_->ready() || !nw_float_narrow_rows_on()) return false;
             const std::size_t cells = (static_cast<std::size_t>(m_) + 1) * (static_cast<std::size_t>(n_) + 1);
             if (cells > (GM == GapModel::Affine ? kFloatScoreNarrowCellsAffine : kFloatScoreNarrowCellsLinear)) return false;
             if (m_ < 1 || n_ < 1) return false;
