@@ -249,15 +249,19 @@ static void band_antidiag(BandJob<T>& job) {
     // vectors 0.93 / 0.98; float32 lanes, 5 vectors, 0.93 / 0.86, paths 0.81.  Slower, so
     // left on the original rows: double lanes (9 vectors: linear 1.05, affine 1.13) and both
     // SSE levels (128-bit: L1200 1.03-1.19 at sse4, 1.10-1.28 at sse2; L5000 1.25 / 1.30).
-    // AVX-512 and NEON: not timed, the original rows.  NWGRAD_BAND_GRID=1 / 0 forces either
-    // at compile time (measuring).
-#if defined(NWGRAD_BAND_SHIFT_REG) && defined(NWGRAD_BAND_GRID)
-    const bool reg = NWGRAD_BAND_GRID != 0;
-#elif defined(NWGRAD_BAND_SHIFT_REG) && defined(__AVX2__) && !defined(__AVX512F__)
-    const bool reg = sizeof(T) < 8 && W >= 8 && (Wd + W - 1) / W <= (Linear ? 16 : 10);
+    // AVX-512 and NEON: not timed, the original rows.  job.rows forces either form
+    // (NWGRAD_BAND_ROWS, simd_levels.hpp).
+#if defined(NWGRAD_BAND_SHIFT_REG) && defined(__AVX2__) && !defined(__AVX512F__)
+    const bool reg_auto = sizeof(T) < 8 && W >= 8 && (Wd + W - 1) / W <= (Linear ? 16 : 10);
 #else
-    const bool reg = false;
+    const bool reg_auto = false;
 #endif
+    const bool reg = job.rows == 1 || (job.rows == 0 && reg_auto);
+    // job.want_hash: every row as stored -- its cells, the two sentinels either side, its
+    // codes -- which both forms must write alike (band_rows_mode).
+    unsigned long long hsh = 0;
+    const auto hmix = [&hsh](unsigned long long v) { hsh = (hsh ^ v) * 0x9E3779B97F4A7C15ull + 0x632BE59BD9B4E019ull; };
+    const auto hval = [&hmix](T v) { unsigned long long u = 0; std::memcpy(&u, &v, sizeof(T)); hmix(u); };
     for (int t = 1; t <= m + n; ++t) {
         const int p = (t - lo) & 1;
         const bool steady = t >= tS && t <= tE;
@@ -427,6 +431,11 @@ static void band_antidiag(BandJob<T>& job) {
             else if constexpr (!Codes) { g[0][0][e_lo] = xb; g[0][1][e_lo] = xb; g[0][2][e_lo] = NINF; }
             else { g[0][0][e_lo] = NINF; g[0][1][e_lo] = xb; g[0][2][e_lo] = NINF; }
         }
+        if (job.want_hash) [[unlikely]] {
+            for (int tb = 0; tb < kTables; ++tb)
+                for (int e = e_lo - 2; e <= e_hi + 2; ++e) hval(g[0][tb][e]);
+            if constexpr (Codes) for (int e = el; e <= eh; ++e) hmix(crow[e]);
+        }
         for (int tb = 0; tb < kTables; ++tb) {
             T* r = g[2][tb]; g[2][tb] = g[1][tb]; g[1][tb] = g[0][tb]; g[0][tb] = r;
         }
@@ -435,6 +444,7 @@ static void band_antidiag(BandJob<T>& job) {
 #if defined(__x86_64__) && defined(__SSE2__)
     if constexpr (NT) _mm_sfence();
 #endif
+    job.hash = hsh;
     // The cell (m, n), in generation 1 now.
     const int t = m + n, p = (t - lo) & 1;
     const int e = ((n - m) - lo - p) / 2;

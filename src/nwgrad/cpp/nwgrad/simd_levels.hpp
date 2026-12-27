@@ -366,6 +366,9 @@ struct BandJob {
     T score;                                // out
     int end_state;                          // out (codes, affine): the state at (m, n), 0 M / 1 X / 2 Y
     int nt = 0;                             // codes: non-temporal stores (x86-64; band_store_codes)
+    int rows = 0;                           // the rows' form: 0 the level's rule, 1 grid rows, 2 the original rows
+    int want_hash = 0;                      // hash every row as stored (cells, sentinels, codes) into `hash`
+    unsigned long long hash = 0;            // out (want_hash): equal for both forms of the rows
 };
 template <class T> using band_fn_t = void (*)(BandJob<T>&);
 // The tier's out-of-line entry (simd_levels.cpp), as Score8Req: the problem as the
@@ -1319,8 +1322,18 @@ inline NarrowScoresStats& narrow_scores_stats() noexcept { static NarrowScoresSt
 struct BandStats {
     std::atomic<bool> on{false};
     std::atomic<long long> tries{0}, proved{0}, declined{0}, fills{0}, band_cells{0}, full_cells{0}, last_w{0},
-                           bitpar{0};      // problems the unit-cost tier scored (bitpar_unit.hpp)
+                           bitpar{0},      // problems the unit-cost tier scored (bitpar_unit.hpp)
+                           checked{0};     // fills run in both row forms and compared (NWGRAD_BAND_ROWS=3)
 };
+// NWGRAD_BAND_ROWS: the band kernel's row form (band_kernel_impl.inl, "three forms of a
+// row").  1: grid rows at every level and width; 2: the original rows; 3: every fill runs
+// both and the rows as stored -- every cell, the sentinels beside them, the codes -- must
+// hash equal, else std::logic_error (the tests: a wrong lane at a band's edge seldom
+// moves a score).  Unset / 0: the level's own rule.
+inline int band_rows_mode() noexcept {
+    static const int64_t v = env_nonneg_int("NWGRAD_BAND_ROWS");
+    return v < 0 || v > 3 ? 0 : static_cast<int>(v);
+}
 inline BandStats& band_stats() noexcept { static BandStats s; return s; }
 // Clears the tier's predictor (simd_levels.cpp; the extension's _band_stats(reset) and the
 // band gates' setter call it, so a test or a sweep starts from a clean slate).

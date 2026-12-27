@@ -138,6 +138,9 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   adaptive band and take it when it covers a small share of the table.
   Local score-only calls also take the int8 tier (as the integer classes do): long
   unrelated pairs 1.6-2.9x over the route without it.
+- The adaptive band's kernel on AVX2: narrow bands (close Global pairs of any length, the
+  int16 / int32 / float32 lanes) run 1.07-1.27x faster, scores and paths alike. Results
+  are unchanged.
 - Integer batches, Global score-only DNA: close pairs run the adaptive band instead of an
   int16 group (to 2.1x), and affine pairs of 513 rows and more stay in the int16 groups
   (1.2-1.4x on divergent pairs, Global and Glocal). Linear-gap pairs past about 770

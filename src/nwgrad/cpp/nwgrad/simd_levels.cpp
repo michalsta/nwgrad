@@ -1309,7 +1309,20 @@ int band_run(BandReq& q, double& score) {
         } else {
             job.codes = nullptr; job.cstride = 0;
         }
+        const int rmode = band_rows_mode();
+        job.rows = rmode == 3 ? 1 : rmode;
+        job.want_hash = rmode == 3;
         level_kernels(q.backend).template band_of<K>()(job);
+        if (rmode == 3) {   // the same fill in the original rows: every stored row must agree
+            const unsigned long long h1 = job.hash;
+            const K s1 = job.score;
+            const int e1 = job.end_state;
+            job.rows = 2; job.hash = 0;
+            level_kernels(q.backend).template band_of<K>()(job);
+            if (job.hash != h1 || std::memcmp(&s1, &job.score, sizeof(K)) != 0 || e1 != job.end_state)
+                throw std::logic_error("band kernel: the grid rows differ from the original rows");
+            st.checked.fetch_add(1, std::memory_order_relaxed);
+        }
         q.cells_done += frac(wr) * full_cells;
         if (counting) {
             st.fills.fetch_add(1, std::memory_order_relaxed);

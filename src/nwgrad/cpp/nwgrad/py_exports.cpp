@@ -1826,8 +1826,8 @@ NB_MODULE(nwgrad_ext, m) {
               if (!count.is_none()) st.on.store(nb::cast<bool>(count));
               const std::vector<long long> r{st.tries.load(), st.proved.load(), st.declined.load(), st.fills.load(),
                                              st.band_cells.load(), st.full_cells.load(), st.last_w.load(),
-                                             st.bitpar.load()};
-              if (reset) { st.bitpar = 0; st.tries = 0; st.proved = 0; st.declined = 0; st.fills = 0; st.band_cells = 0; st.full_cells = 0; band_pred_reset(); }
+                                             st.bitpar.load(), st.checked.load()};
+              if (reset) { st.checked = 0; st.bitpar = 0; st.tries = 0; st.proved = 0; st.declined = 0; st.fills = 0; st.band_cells = 0; st.full_cells = 0; band_pred_reset(); }
               return r;
           }, nb::arg("reset") = false, nb::arg("count") = nb::none());
     // The int8 score tier's counters (tests): (problems run in int8, of which overflowed).
