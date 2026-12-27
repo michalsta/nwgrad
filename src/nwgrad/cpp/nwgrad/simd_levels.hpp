@@ -1592,13 +1592,21 @@ inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33
 // (1.12 at L1000 affine); the band on 2.26 at L1000 affine, and at 2 threads 2 of 6 x L5000
 // pairs shared a group and so missed the band and the int16 tier.  Uncapped before; 450000
 // cells is just under the smallest size measured (L700), nothing below it measured.
-inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8000,     5120,      12288,       2800,     250000, kGateNoCap,      14700,      10300,      10300,      14700 },
+// NEON float32 Global score caps over small alphabets, re-measured 2026-12-27 (spot, M1, macOS;
+// +-10 % L x L, 1 and 4 threads alike; 4-lane float groups / own fill).  Parameters that are
+// not integral (the floating kernels on both sides): linear L100 1.32-1.50, L150 1.00-1.11, L200
+// 0.88, L300 0.76; affine L150 1.07-1.39, L200 0.98, L300 0.84.  So 30000 cells linear, 40000
+// affine (both 250000 before: the default ran at 0.76-0.88 of the own fill at L200-L300).
+// Integral parameters cross far sooner -- the own score is the float route's integer kernel:
+// linear L40 1.13-1.25, L60 0.88-0.99, L100 0.66-0.75, L150 0.35-0.38, L300 0.28; affine L40 1.18,
+// L60 0.80, L100 0.52, L300 0.35 -- which one cap cannot also serve (TODO.md).
+inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8000,     5120,      12288,       2800,      40000, kGateNoCap,      14700,      10300,      10300,      14700 },
                                                  {          0,        0,       3000,     3072,      12288,        800,       1900, kGateNoCap,          0,          0,          0,          0 },
                                                  {       1700,     1700,       8000,     3072,       5120,      17000,     100000, kGateNoCap,       1700,       1700,       1700,       1700,      17000 },   // int16 (2026-12-17, below)
                                                  {       1700,     1700,       8000,     4608,       6144,       4700,       4700, kGateNoCap,       1700,       1700,       1700,       1700 },
                                                  {      14700,        0,          0,     4608,      12288,       2800,     450000,          0,      63100,          0,      14700,      63100 },   // int64 (small_glob: 2026-12-17, below)
                                                  3072, 8192, 20000,
-                                                 { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 16384, 250000 };
+                                                 { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 16384, 30000 };
 // int16 on AVX2, and int16's one-thread budget at SSE, re-measured 2026-12-16 on the 0.8.0
 // kernels (nighthaven, 1 / 6 threads; wloczykij sse4; AGENTS.md "The gates after 0.8.0"):
 //   score_small_* (DNA, score only, pair-sized L x L of +-10 % lengths, mixed and 22 x L
