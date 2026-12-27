@@ -36,6 +36,18 @@ inline bool nwgrad_hugepage_enabled() {
     return on;
 }
 
+// PROTOTYPE (2026-12-27): with NWGRAD_HUGEPAGE=1, NWGRAD_HUGEPAGE_MIN_KB=<k> lowers the size
+// from which a table is 2 MiB-aligned, rounded up to whole huge pages and hinted (default
+// 2048: unchanged).  For the inter-pair fills' tables (~0.3 MiB each at DNA L100, AVX2).
+inline std::size_t nwgrad_hugepage_min_bytes() {
+    static const std::size_t v = [] {
+        const char* e = std::getenv("NWGRAD_HUGEPAGE_MIN_KB");
+        const long k = e ? std::atol(e) : 0;
+        return (nwgrad_hugepage_enabled() && k > 0) ? static_cast<std::size_t>(k) << 10 : std::size_t(2) << 20;
+    }();
+    return v;
+}
+
 // ── aligned, huge-page-hinting allocator for the DP tables ────────────────────
 //
 // Two things it does, both measured:
@@ -69,7 +81,11 @@ struct AlignedAllocator {
     static constexpr std::size_t kHugePage = std::size_t(2) << 20;   // 2 MiB (x86 THP)
 
     static std::align_val_t align_of(std::size_t bytes) noexcept {
-        return Huge && bytes >= kHugePage ? std::align_val_t(kHugePage) : std::align_val_t(Align);
+        return Huge && bytes >= std::min(kHugePage, nwgrad_hugepage_min_bytes()) ? std::align_val_t(kHugePage) : std::align_val_t(Align);
+    }
+    static std::size_t alloc_bytes(std::size_t bytes) noexcept {
+        if (Huge && bytes < kHugePage && bytes >= nwgrad_hugepage_min_bytes()) return kHugePage;
+        return bytes;
     }
 
     AlignedAllocator() noexcept = default;
@@ -78,10 +94,10 @@ struct AlignedAllocator {
     T* allocate(std::size_t n) {
         if (n == 0) return nullptr;
         const std::size_t bytes = n * sizeof(T);
-        void* p = ::operator new(bytes, align_of(bytes));
+        void* p = ::operator new(alloc_bytes(bytes), align_of(bytes));
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-        if (Huge && bytes >= kHugePage && nwgrad_hugepage_enabled())
-            ::madvise(p, bytes, MADV_HUGEPAGE);                       // best-effort
+        if (Huge && bytes >= std::min(kHugePage, nwgrad_hugepage_min_bytes()) && nwgrad_hugepage_enabled())
+            ::madvise(p, alloc_bytes(bytes), MADV_HUGEPAGE);          // best-effort
 #endif
         return static_cast<T*>(p);
     }
