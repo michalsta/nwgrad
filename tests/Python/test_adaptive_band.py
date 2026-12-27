@@ -254,6 +254,13 @@ def test_int16_lanes_and_their_fallback(dtype, gap):
         cases.append((pairs(rng, DNA, 8, 300, 600, "mixed"),
                       nwgrad.AlignParams(nwgrad.SubstMatrix(rich, alphabet=DNA), 11.0, 3.0, 9.0, 4.0)))
     cases.append((pairs(rng, AA, 8, 300, 900, "mixed"), nwgrad.AlignParams(BLOSUM62, 11.0, 1.0, 11.0, 1.0)))
+    if dtype == "int64":
+        # past int16 but within int32 (the `rich` case above too): the band asks as an int32
+        # problem and runs int32 lanes; past int32 as well: int64 lanes
+        for scale in (300.0, 3.0e6):
+            wide = np.where(np.eye(4, dtype=bool), 2.0 * scale, -3.0 * scale)
+            cases.append((pairs(rng, DNA, 8, 300, 600, "mixed"),
+                          nwgrad.AlignParams(nwgrad.SubstMatrix(wide, alphabet=DNA), 4 * scale, 2 * scale, 5 * scale, 2 * scale)))
     for (A, B), p in cases:
         for tb, keep, grad in ((None, False, "none"), ("pointers", True, "hard")):
             _tuning.set_gate("band_global", 0)

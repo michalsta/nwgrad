@@ -634,8 +634,9 @@ several threads.
   band at 0.89-0.90 of the int16 groups (a share bound that tightens under ~L400 would fix
   it); the integer classes took the rule the same day (AGENTS.md "Integer Global score
   plans"), which leaves (Local was swept and its cap confirmed): the streaming `align()` plan (no integer band probe, the traceback rule kept);
-  AVX-512's int32 groups, uncapped and slower than own fills from ~L900 (8100-10400
-  affine) -- a cap would replace the traceback rule that now stands in for one; the group cut assumes a group's lanes outrun its pairs' own fills by ~1.4x (AVX2); at
+  AVX-512's int32 groups: linear Global capped at 250000 cells on 2026-12-27 (shared /
+  own 0.46-0.57 from L800 before); affine reads 0.93-1.06 either way at one thread with the
+  traceback rule still standing in for a cap past 512 rows; Local and Glocal unswept; the group cut assumes a group's lanes outrun its pairs' own fills by ~1.4x (AVX2); at
   AVX-512's 32 int16 lanes the ratio is larger on short unrelated pairs, and three groups of
   uniform L300 pairs cut at 8-16 threads run at 0.52-0.70 of the groups left whole -- a
   per-level ratio (cut only when threads / groups exceeds it) would spare them;

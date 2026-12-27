@@ -5118,6 +5118,40 @@ AVX2's: three groups of 32 int16 lanes (96 uniform L300 pairs) cut into own fill
 outruns its pairs' own fills by more than the 1.4x the rule assumes; and the mixed batch
 at L800, 8 threads, reads 0.81-0.85 of main. Both in TODO.md.
 
+**AVX-512 int32-lane groups, linear Global: capped at 250000 cells** (branch
+`perf/avx512-int32-lin-cap`, the same day; `score_small_global_lin` of the int32 row, which
+also serves an int64 batch's narrow groups). The ragged sweep above put a number on the
+hole: with parameters past int16 (`gate_sweep_dna.py --probs big`, alt x 300) the 16-lane
+int32 groups ran related pairs at 0.90 of their own fills at L500, 0.57 at L800, 0.46 at
+L1500 (wide batches 0.31), since the own route has the band and the int16 proving tier.
+Unrelated pairs favour the groups to ~L1000 (1.39 at L300, 1.03 at L1000). Cap / better
+arm, geomean over 32 cells (worst): 150000 0.989 (0.85), 250000 0.992 (0.89), 400000
+0.968, 1 M 0.881, the 4 M before 0.777 (0.46). Affine shows no such gap.
+
+**The int64 class contradicted it, and the cause was the band's lane width.** The same
+row serves an int64 batch's narrow (int32-lane) groups, and there the cap read 0.54 of
+before (L620 0.28): an int64 pair's OWN fill ran 3500 Mcell/s where the int32 class's ran
+18700. The adaptive band runs int16 lanes where the values fit and otherwise the lanes
+of the block's own type, so an int64 problem past int16 got the band in 64-bit lanes --
+slower than no band at all (the problem with `NWGRAD_BAND=0`, narrowed to int32 by
+`narrow_score_`: 11500; AVX2: 4900 with the band, 5150 without, int32 class 9300).
+`Aligner::band_call_` now hands an int64 problem that passes int32's quarter rule to the
+band as an int32 problem (the block copied to int32, `tkind` 3): the same integers at
+either width, so the same fills, proof and walk. Scores, paths and gradients; every
+level. (The planner's probe, `band_probe_`, still asks in the batch's own type.)
+solace, related L620 / L1500, linear score, own fill: 3523 -> 18120 and 4023 -> 25845;
+nighthaven (AVX2) 7543 -> 14062 and 8841 -> 19280. Ragged sweep on nighthaven (480 cells,
+1 / 6 threads, new / before): int64 with parameters past int16 linear 1.63 / 1.60, affine
+1.81 / 1.74; every other class 0.99-1.03 (the AVX-512 cap and rule do not act there).
+
+**And an int64 batch's pair that int32 holds no longer falls through to int64-lane
+groups** (AVX-512, score-only; `wide_rows_own` in `ensure_plan_`). The narrow pass hands
+what it leaves -- a length with too few pairs for an int32-lane group, a pair past that
+plan's cap -- to the batch's own plan, and AVX-512's int64 row lets Global pairs of up to
+2.5 M cells share 8-lane int64 groups: the mixed batch's 32 pairs of ~L1000 ran there at
+4600-4900 Mcell/s (affine 3700-4600) where their own fills, which narrow, run 23000-37000
+(11400-17300). Those pairs now run their own fills.
+
 Not done: the streaming `align()`
 (its plan has no band probe for integers, so it keeps the traceback rule, which is what
 sends its close pairs to the band); a real int32 score cap for AVX-512.

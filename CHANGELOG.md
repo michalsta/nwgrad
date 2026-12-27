@@ -144,6 +144,14 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   residues run their own fills on AVX2 (the shared groups had fallen behind them: to 2.5x
   at 6 threads on related pairs; unrelated pairs of 800-1000 residues lose 12-16 % on one
   thread).
+- AVX-512: int32 / int64 linear Global score-only batches whose parameters do not fit 16
+  bits leave the shared int32 groups from about 500 residues (related pairs of 800-1500
+  residues: 1.8-2.2x).
+- int64 Global problems whose parameters do not fit 16 bits but fit 32 run the adaptive
+  band in 32-bit lanes instead of 64-bit ones (related DNA pairs, linear score: 5.1-6.4x
+  on AVX-512, 1.9-2.2x on AVX2). Results unchanged.
+- AVX-512, int64 score-only batches: a pair that 32 bits hold no longer runs in 64-bit
+  shared groups when it finds no 32-bit one (mixed batches with a few long pairs: 5-7x).
 - Score-only batches on several threads: a shared group that holds more than one thread's
   share of the batch is split into one task a pair, and the longest groups run first.
   A batch of 16-32 long pairs no longer runs on one or two threads (16 DNA pairs of 500

@@ -17,6 +17,9 @@ PROBS = {  # name: (match, mismatch, go, ge) by (gap, mode); fleet = the fleetbe
     # small steps: int16's quarter rule holds to m + n ~2600, so its caps can be swept past L650
     "small": {("affine", "global"): (1, -1, 2, 1), ("affine", "local"): (1, -1, 2, 1),
               ("linear", "global"): (1, -1, 0, 2), ("linear", "local"): (1, -1, 0, 2)},
+    # alt x 300: past int16 at every length, so an int32 batch runs its own lanes (int32 groups)
+    "big":   {("affine", "global"): (600, -900, 1500, 600), ("affine", "local"): (600, -900, 1500, 600),
+              ("linear", "global"): (600, -900, 0, 600), ("linear", "local"): (600, -900, 0, 600)},
 }
 def params(pr, gap, mode):
     ma, mi, go, ge = PROBS[pr][(gap, mode)]
