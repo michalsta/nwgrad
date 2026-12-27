@@ -164,6 +164,10 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   affine) size caps for the shared kernels re-measured, and int32 pairs that found no 16-bit
   group run their own score: 1.04-1.24x over 300-1500 residues, small batches of equal pairs
   1.2-1.6x. Results unchanged.
+- int64 score-only: a problem that 16-bit lanes hold runs there (it stopped at 32-bit
+  lanes), and on AVX2 the 32-bit shared kernels' size caps for DNA-sized alphabets were
+  re-measured: int64 batches 1.2-1.37x over 40-1000 residues (to 2x), int32 batches with
+  wide parameters 1.02-1.12x (to 1.5x at 60 residues). Results unchanged.
 - ARM64: float32 / double batches with integral parameters run paths and hard gradients in
   integer lanes, as on x86 (1.4-3.3x at float32, 2.7-7x at double on an M1, 30-400
   residues); related Global pairs with linear gaps take the adaptive band's path from 300
