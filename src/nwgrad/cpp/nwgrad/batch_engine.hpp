@@ -2898,7 +2898,7 @@ private:
             BandReq q;
             q.a = a.data(); q.m = static_cast<int>(a.size());
             q.b = b.data(); q.n = static_cast<int>(b.size());
-            q.blk = blkT.data(); q.tkind = std::is_same_v<T, double> ? 0 : 1; q.nalpha = p.matrix.size();
+            q.blk = blkT.data(); q.tkind = FullAl::kBandTkind; q.nalpha = p.matrix.size();   // (integer T too: 2 / 3 / 4)
             q.go_a = p.gap_open_a; q.ge_a = p.gap_extend_a; q.go_b = p.gap_open_b; q.ge_b = p.gap_extend_b;
             q.linear = GM == GapModel::Linear; q.backend = backend; q.mode = band_mode();
             q.probe = 1;
