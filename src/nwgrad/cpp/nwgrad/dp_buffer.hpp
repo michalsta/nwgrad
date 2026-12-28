@@ -113,23 +113,23 @@ using BVec = std::vector<unsigned char, AlignedAllocator<unsigned char>>;
 // meant a memmove of the largest size the buffer ever had (after one inter-pair group, W
 // pairs' tables) before every fill.  wloczykij, int16 DNA L185 Scores own fills with 4 % of
 // the batch in shared groups: 1.5-1.7x the time of the same fills with none.
-// The one table's row stride, in cells (>= `cells`, a row's n + 1).  The fill stores row i
-// while it loads row i - 1 one stride behind, and the loads of the iterations ahead issue
-// before the stores they follow have their addresses: where the stride's bytes are a
-// multiple of 4096, or up to ~1 KB past one, those loads alias pending stores in the low
-// 12 address bits.  On a Piledriver that cost 15-22 % (int16 at sse4, 48 B a cell, exact
-// L84-L90 and L170: 1075-1205 Mcell/s where the padded stride runs 1280-1360; padding to
-// 512 B gave 1255, to 2048 B 1290-1395); Alder Lake does not care (0.98-1.02).  So such a
-// stride is padded to kInterStrideHi bytes past the multiple.  The padding cells are never
-// touched; a row grows by at most (kInterStrideLo + kInterStrideHi) bytes.
+// The inter-pair affine fill stores row i of its tables while it loads row i - 1, and the
+// loads of the iterations ahead issue before the stores they follow have their addresses:
+// where a store sits a multiple of 4096 B, or up to ~1 KB more, past a load, the load waits
+// on it.  Measured on a Piledriver with M, X and Y in one table (a row three times the
+// bytes; int16 at sse4, 48 B a cell): exact L84-L90 and L170, rows 4080-4368 and 8208 B,
+// 1075-1205 Mcell/s against 1280-1360 with the row padded 1024 B past the multiple.  The
+// rows are not padded (it is up to a quarter more memory on a three-table row, where
+// memory is what limits the fill: nighthaven, 12 threads, DNA L100-L130, 0.74-0.94); the
+// three tables' stagger is chosen by these distances.
 inline constexpr std::size_t kInterStrideLo = 128, kInterStrideHi = 1024;
 // The three-table layout of the same fill: the bytes d between the tables' offsets in their
 // pages (X at d, Y at 2 d past M's; BatchEngine::wire_inter_tables_).  The fill stores row
 // i of the three while it loads row i - 1 of the three, so a store in table b sits
 // row_bytes + (b - a) d past a load in table a: d is the multiple of 64 (every vector
 // width stays aligned) nearest a third of a page that keeps all of row_bytes +- d and
-// row_bytes +- 2 d at least 256 B inside the distances inter_table_stride allows (the
-// deepest, where none does), with the tables at least 256 B apart in the page.  A fixed 1344 B cost a Piledriver 11 % where a row was 1360 B (int16 at sse4,
+// row_bytes +- 2 d at least 256 B clear of those distances (the clearest, where none
+// does), with the tables at least 256 B apart in the page.  A fixed 1344 B cost a Piledriver 11 % where a row was 1360 B (int16 at sse4,
 // exact L84: 1181 Mcell/s against 1331).
 inline constexpr std::size_t inter_table_stagger(std::size_t row_bytes) noexcept {
     const auto room = [](std::size_t x) noexcept -> std::size_t {
@@ -149,13 +149,6 @@ inline constexpr std::size_t inter_table_stagger(std::size_t row_bytes) noexcept
         if (q > best_room || (q == best_room && q > 0 && off < boff)) { best_room = q; best = d; }
     }
     return best;
-}
-inline constexpr std::size_t inter_table_stride(std::size_t cells, std::size_t cell_bytes) noexcept {
-    const std::size_t r = (cells * cell_bytes) % 4096;
-    std::size_t pad = 0;                                   // bytes to add
-    if (r < kInterStrideHi) pad = kInterStrideHi - r;
-    else if (r >= 4096 - kInterStrideLo) pad = 4096 - r + kInterStrideHi;
-    return cells + (pad + cell_bytes - 1) / cell_bytes;
 }
 
 template <class T>

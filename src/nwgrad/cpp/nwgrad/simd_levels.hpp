@@ -589,7 +589,6 @@ struct InterJobT {
     int align_mode;                  // 0 = Global, 1 = Local, 2 = Glocal (row 0 a free start)
     int linear;                      // 1 = linear gaps: H in VM only (go_*, VX, VY unused)
     T* VM; T* VX; T* VY;             // (M+1)*(n+1)*W each (affine table fill: one table, VX = VM + W, VY = VM + 2W)
-    int st = 0;                      // affine table fill: the row stride in cells (0: n + 1)
     int one = 0;      // affine table fill: 1 = M, X, Y in ONE table, three vectors a cell (VX = VM + 1 vector, VY = VM + 2)
     T* best; int* best_i; int* best_j;   // W each, Local only
     // GuideBanded (nullptr = Full): each lane around its own guide, its tables bit-

@@ -596,11 +596,12 @@ def test_one_worker_alternates_shared_and_own_table_fills(prec, mode, traceback,
 @pytest.mark.parametrize("prec", ["double", "float32"])
 @pytest.mark.parametrize("mode", ["global", "local", "glocal"])
 @pytest.mark.parametrize("ragged", [False, True])
-def test_padded_row_strides(prec, mode, ragged, table_layout):
-    """The one table's rows are padded where a row would be a multiple of 4096 bytes or
-    just past one (inter_table_stride); the lanes must adopt that stride.  B lengths that
-    hit it at 48, 96 and 192 bytes a cell (and their neighbours), in groups of one B length
-    and in ragged ones, on every level: the same as the own fills, banded steps included."""
+def test_rows_at_page_multiples(prec, mode, ragged, table_layout):
+    """B lengths that put a group's rows at or just past a multiple of 4096 bytes, at 48, 96
+    and 192 bytes a cell and at a third of those (and their neighbours): where the tables'
+    stagger is chosen by the row's bytes, and where the row above sits at the same offset in
+    its page.  Groups of one B length and ragged ones, every level, each table layout: the
+    same as the own fills, banded steps included."""
     rng = np.random.default_rng(92)
     hits = [20, 21, 22, 41, 42, 43, 44, 63, 64, 84, 85, 86, 90, 106, 127, 128, 170, 171]
     A, B = [], []
