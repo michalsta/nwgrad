@@ -2108,9 +2108,11 @@ inline bool level_is_sse(int level) noexcept {   // SimdLevel has no SSE levels 
 //               L120 20350 -> 8470
 // (A software prefetch of the one stream won back a third of that collapse and cost 16 %
 // inside the cache; huge pages a quarter.)  So: one table for one thread; with several, one
-// thread a core, while workers x table bytes stay within kOneTableTotalBytes (11 MiB:
-// 1.8 MiB a worker at six, ~L135; at 12 MiB, DNA Local L150 groups just under the limit ran
-// 0.91-0.96 of main); three tables with two threads a core.
+// thread a core, while workers x table bytes stay within kOneTableTotalBytes (9 MiB:
+// 1.5 MiB a worker at six, ~L122.  The margin under the cliff is for a batch's spread: at
+// +-10 % lengths the tables differ by +-21 %, and a group just under an 11 MiB limit, its
+// neighbours already past it, ran one table into a pressed cache -- 6 threads, DNA L140-
+// L150, 0.86-0.95 of main); three tables with two threads a core.
 // The SSE levels keep three tables, staggered in their pages (BatchEngine::
 // wire_inter_tables_), at every thread count, and their kernels have no other layout: on a
 // Piledriver one table ran 1203-1290 Mcell/s (int16 Global L100, one thread) where main's
@@ -2120,7 +2122,7 @@ inline bool level_is_sse(int level) noexcept {   // SimdLevel has no SSE levels 
 // NWGRAD_INTER_ONE_TABLE = 0 never, 1 the rule (default), 2 always (not at the SSE levels);
 // inter_one_table_mode() is the tests' switch (-1 = the environment's).  Results are
 // bit-identical either way.
-inline constexpr size_t kOneTableTotalBytes = size_t(11) << 20;
+inline constexpr size_t kOneTableTotalBytes = size_t(9) << 20;
 inline std::atomic<int>& inter_one_table_mode() noexcept {
     static std::atomic<int> m{-1};
     return m;

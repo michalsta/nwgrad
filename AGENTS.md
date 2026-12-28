@@ -1087,7 +1087,7 @@ prototype, on soft batches whose guides are read).
 
 **The rule** (`inter_one_table_max_bytes`, simd_levels.hpp): one table for one thread;
 with several threads, one a core, while workers x table bytes stay within
-`kOneTableTotalBytes` (11 MiB); three tables with two threads a core, at the SSE levels and
+`kOneTableTotalBytes` (9 MiB); three tables with two threads a core, at the SSE levels and
 on AArch64. `NWGRAD_INTER_ONE_TABLE` = 0 never / 1 the rule / 2 always;
 `inter_one_table_mode()` (C++) and `nwgrad_ext._inter_one_table(mode)` (Python) are the
 tests' switches.
@@ -1176,7 +1176,7 @@ the compile-time one table it reads 0.98-1.00 on AVX2 (float32 Global L100 6540 
 
 IL7_PLACEHOLDER
 
-**Piledriver (wloczykij, sse4): three staggered tables, and the strides.** There main's
+**Piledriver (wloczykij, sse4): three staggered tables.** There main's
 speed depended on where malloc put the three tables: each its own page-aligned mapping
 (what a batch of a few thousand pairs gets by default) or staggered on the heap (after
 the mmap threshold has moved, as in large many-thread batches; `MALLOC_MMAP_THRESHOLD_`
@@ -1185,18 +1185,21 @@ as mappings / 1336 on the heap; one table 1203-1210; three tables staggered on p
 1297-1313 (float32 Local hard 938 / 1095; 1055-1064; 1042-1046; protein float32 Global 731
 / 900; 829-832; 855-871). So the SSE levels take the three staggered tables at every
 thread count.
-Both layouts have a hazard in their row stride. The fill loads row i - 1 one row behind
-its stores, and the loads of the iterations ahead issue before the stores they follow have
-their addresses: where a store sits a multiple of 4096 B, or up to ~1 KB more, past a
-load, the load waits on it. For the one table (a row three times the bytes) exact lengths
-L84-L90 and L170 lost 15-22 % on Piledriver (int16, 48 B a cell: 1075-1205 against
-1280-1360 padded); Alder Lake is indifferent (0.98-1.02). `inter_table_stride` pads such a
-stride to 1024 B past the multiple (512 B: 1255-1360, 2048 B: 1280-1395; the cells are
-never touched; `InterJobT::st`, and every lane adopts it through `adopt_interleaved`'s
-stride). For three tables a store in table b sits row bytes + (b - a) d past a load in
-table a, d the stagger: a fixed d of 1344 B cost 11 % where a row was 1360 B (exact L84:
-1181 against main's 1331), so `inter_table_stagger` picks d per group, the multiple of 64
-nearest a third of a page that keeps row bytes +- d and +- 2 d clear.
+Where a store sits a multiple of 4096 B, or up to ~1 KB more, past a load, the load
+waits on it (the loads of the iterations ahead issue before the stores they follow have
+their addresses), and the fill stores row i while it loads row i - 1. With three tables a
+store in table b sits row bytes + (b - a) d past a load in table a, d the stagger: a
+fixed d of 1344 B cost 11 % where a row was 1360 B (exact L84: 1181 against main's 1331),
+so `inter_table_stagger` picks d per group, the multiple of 64 nearest a third of a page
+that keeps row bytes +- d and +- 2 d clear. The one table met the same thing in its own
+rows (three times the bytes: exact L84-L90 and L170 lost 15-22 %, 1075-1205 against
+1280-1360 with the stride padded 1024 B past the multiple), which is one more reason it is
+not Piledriver's layout. Rows are NOT padded in either layout: for three tables a padded
+row is up to a quarter more memory exactly where memory limits the fill (nighthaven, 12
+threads, DNA L100-L130: 0.74-0.94 of main with the padding, 1.00 without), and Alder Lake
+is indifferent to the one table's (0.98-1.02).
+The SSE kernels keep the layout a constant (`S = 1`): as a run-time value it cost
+Piledriver 3-6 % (one table, int16 Global L100: 1285-1290 compiled in, 1203-1210 tested).
 Global gains more than Local from one table because Local's column loop carries the
 row-best bookkeeping beside the stores; the stores were never Local's whole cost.
 
@@ -1212,8 +1215,10 @@ under each forced layout. Two tests in `test_fill.py`, each under three tables, 
 and the rule: `test_one_worker_alternates_shared_and_own_table_fills` runs one worker
 through shared groups and own Scores / banded fills in turn (both precisions, three
 modes, Scores and Pointers tracebacks), twice over the same buffers;
-`test_padded_row_strides` runs B lengths that hit the stride padding at 48, 96 and 192 B
-a cell, ragged or not, at every level, banded steps included. MUTANTS_PLACEHOLDER
+`test_rows_at_page_multiples` runs B lengths whose rows fall at or just past a multiple of
+4096 B at 16-192 B a cell, ragged or not, at every level, banded steps included. Two
+mutants, each failing the first test: an aliased table that keeps its size (the next own
+fill then writes into the shared table), and adoption that ignores the layout.
 
 **Not done.** (1) The shared-fill budgets and score caps were measured against the
 three-table fill; inside the cache the shared fill now wins further out (one thread, DNA
