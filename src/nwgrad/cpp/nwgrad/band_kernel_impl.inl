@@ -51,8 +51,29 @@
 // where(a == b, dst) = val and where(a < b, dst) = val.  Under clang at AVX-512 the
 // std::simd mask of a 64-bit lane does not compile (kernels_impl.inl, "AVX-512/clang
 // std::simd mask workaround"): those go through its avx512d_* substitutes.
+// The row forms' helpers and the row lambda are forced inline in optimized builds only.
+// Unoptimized (the sanitizer jobs build Debug), forcing them made one function of every
+// row form of every kernel: gcc's ASan + UBSan compile of one level's unit went from 83 s
+// and 1.0 GB to over ten minutes and 5 GB, and CI's runners died in the build step.
+// Likewise the row's form (P1, Steady, Reg, Grid): template arguments when optimizing, six
+// instantiations of the row a kernel; unoptimized, plain arguments of ONE body, the same
+// statements under runtime tests, so the sanitizers run every form and compile it once.
+#if defined(__OPTIMIZE__)
+#  define NWGRAD_BAND_FORCE_INLINE [[gnu::always_inline]]
+#  define NWGRAD_BAND_FORCE_INLINE_L __attribute__((always_inline))
+#  define NWGRAD_BAND_ROW_SIG <bool P1, bool Steady, bool Reg, bool Grid>()
+#  define NWGRAD_BAND_ROW(r, p1, steady, reg, grid) r.template operator()<p1, steady, reg, grid>()
+#  define NWGRAD_BAND_IF(c) if constexpr (c)
+#else
+#  define NWGRAD_BAND_FORCE_INLINE
+#  define NWGRAD_BAND_FORCE_INLINE_L
+#  define NWGRAD_BAND_ROW_SIG (const bool P1, const bool Steady, const bool Reg, const bool Grid)
+#  define NWGRAD_BAND_ROW(r, p1, steady, reg, grid) r(p1, steady, reg, grid)
+#  define NWGRAD_BAND_IF(c) if (c)
+#endif
+
 template <class V>
-[[gnu::always_inline]] static inline void band_set_eq(V& dst, const V& a, const V& b, const V& val) {
+NWGRAD_BAND_FORCE_INLINE static inline void band_set_eq(V& dst, const V& a, const V& b, const V& val) {
 #if defined(__clang__) && defined(__AVX512F__) && !defined(NWGRAD_STD_SIMD_AVX512_MASK_OK)
     if constexpr (sizeof(typename V::value_type) == 8) dst = avx512d_blend(avx512d_eq(a, b), dst, val);
     else stdx::where(a == b, dst) = val;
@@ -61,7 +82,7 @@ template <class V>
 #endif
 }
 template <class V>
-[[gnu::always_inline]] static inline void band_set_lt(V& dst, const V& a, const V& b, const V& val) {
+NWGRAD_BAND_FORCE_INLINE static inline void band_set_lt(V& dst, const V& a, const V& b, const V& val) {
 #if defined(__clang__) && defined(__AVX512F__) && !defined(NWGRAD_STD_SIMD_AVX512_MASK_OK)
     if constexpr (sizeof(typename V::value_type) == 8) dst = avx512d_blend(avx512d_gt(b, a), dst, val);
     else stdx::where(a < b, dst) = val;
@@ -100,13 +121,13 @@ NWGRAD_BNV(double, 16) NWGRAD_BNV(double, 32) NWGRAD_BNV(double, 64)
 // Lanes Off .. Off + W - 1 of the pair (a, b): one contiguous window (AVX2 vperm2i128 +
 // vpalignr, AVX-512 valign / vpermt2w, NEON ext).
 template <class NV, int Off, std::size_t... I>
-[[gnu::always_inline]] static inline NV band_window_(NV a, NV b, std::index_sequence<I...>) {
+NWGRAD_BAND_FORCE_INLINE static inline NV band_window_(NV a, NV b, std::index_sequence<I...>) {
     return __builtin_shufflevector(a, b, (Off + static_cast<int>(I))...);
 }
 #endif
 // The row at slots e - 1 .. e + W - 2: prev = slots e - W .., cur = slots e .. (at = &row[e]).
 template <class V>
-[[gnu::always_inline]] static inline V band_down1(const V& prev, const V& cur, const typename V::value_type* at) {
+NWGRAD_BAND_FORCE_INLINE static inline V band_down1(const V& prev, const V& cur, const typename V::value_type* at) {
 #ifdef NWGRAD_BAND_SHIFT_REG
     using T = typename V::value_type;
     constexpr int W = static_cast<int>(V::size());
@@ -120,7 +141,7 @@ template <class V>
 }
 // The row at slots e + 1 .. e + W: cur = slots e .., next = slots e + W ..
 template <class V>
-[[gnu::always_inline]] static inline V band_up1(const V& cur, const V& next, const typename V::value_type* at) {
+NWGRAD_BAND_FORCE_INLINE static inline V band_up1(const V& cur, const V& next, const typename V::value_type* at) {
 #ifdef NWGRAD_BAND_SHIFT_REG
     using T = typename V::value_type;
     constexpr int W = static_cast<int>(V::size());
@@ -294,22 +315,22 @@ static void band_antidiag(BandJob<T>& job) {
         // stores, the offset view loaded (that band's other rows).  Neither: vectors from the
         // row's first cell, running past its last (a wide band: its stores have long retired
         // when the next row loads them, and the trimming costs its rows ~10 %).
-        const auto row = [&]<bool P1, bool Steady, bool Reg, bool Grid>() __attribute__((always_inline)) {
+        const auto row = [&] NWGRAD_BAND_ROW_SIG NWGRAD_BAND_FORCE_INLINE_L {
         const int kb = Steady ? 0 : kb_row;
         const int e0 = Grid ? kb * W : el, e1 = Grid ? ke * W : eh;
         V cur[3], nbr[3];   // of t - 1: vector k, and its neighbour (k - 1 when p = 0, k + 1 when p = 1)
-        if constexpr (Reg)
+        NWGRAD_BAND_IF(Reg)
         for (int tb = 0; tb < kTables; ++tb) {
-            if constexpr (P1) cur[tb] = ld(g[1][tb] + kb * W);
+            NWGRAD_BAND_IF(P1) cur[tb] = ld(g[1][tb] + kb * W);
             else              nbr[tb] = ld(g[1][tb] + (kb - 1) * W);
         }
         for (int e = e0; e <= e1; e += W) {
             V atv[3], ath[3];   // the rows of t - 1 at e + voff and at e + hoff
             for (int tb = 0; tb < kTables; ++tb) {
-                if constexpr (!Reg) {
+                NWGRAD_BAND_IF(!Reg) {
                     atv[tb] = ld(g[1][tb] + e + (P1 ? 1 : 0));
                     ath[tb] = ld(g[1][tb] + e + (P1 ? 0 : -1));
-                } else if constexpr (P1) {   // voff 1, hoff 0
+                } else NWGRAD_BAND_IF(P1) {   // voff 1, hoff 0
                     nbr[tb] = ld(g[1][tb] + e + W);
                     atv[tb] = band_up1(cur[tb], nbr[tb], g[1][tb] + e);
                     ath[tb] = cur[tb];
@@ -320,9 +341,9 @@ static void band_antidiag(BandJob<T>& job) {
                 }
             }
             // Lanes outside el .. eh take the sentinel (band_set_lt: where a < b).
-            const auto trim = [&]([[maybe_unused]] V& v) __attribute__((always_inline)) {
-                if constexpr (Grid) {
-                    if constexpr (!Steady) if (e == e0) band_set_lt(v, viota, cut_lo, vninf);
+            const auto trim = [&]([[maybe_unused]] V& v) NWGRAD_BAND_FORCE_INLINE_L {
+                NWGRAD_BAND_IF(Grid) {
+                    NWGRAD_BAND_IF(!Steady) if (e == e0) band_set_lt(v, viota, cut_lo, vninf);
                     if (e == e1) band_set_lt(v, cut_hi, viota, vninf);
                 }
             };
@@ -382,30 +403,30 @@ static void band_antidiag(BandJob<T>& job) {
                 st(g[0][2] + e, y);
                 band_store_codes<T, W, NT>(km + kx + ky, crow + e);
             }
-            if constexpr (Reg)
+            NWGRAD_BAND_IF(Reg)
             for (int tb = 0; tb < kTables; ++tb) {
-                if constexpr (P1) cur[tb] = nbr[tb];
+                NWGRAD_BAND_IF(P1) cur[tb] = nbr[tb];
                 else              nbr[tb] = cur[tb];
             }
         }
         };
         if (!reg) {
-            if (p) row.template operator()<true, false, false, false>();
-            else   row.template operator()<false, false, false, false>();
+            if (p) NWGRAD_BAND_ROW(row, true, false, false, false);
+            else   NWGRAD_BAND_ROW(row, false, false, false, false);
             for (int tb = 0; tb < kTables; ++tb) {
                 T* r = g[0][tb];
                 r[e_lo - 2] = NINF; r[e_lo - 1] = NINF;
                 r[e_hi + 1] = NINF; r[e_hi + 2] = NINF;
             }
         } else if (steady) {
-            if (p) row.template operator()<true, true, true, true>();
-            else   row.template operator()<false, true, true, true>();
+            if (p) NWGRAD_BAND_ROW(row, true, true, true, true);
+            else   NWGRAD_BAND_ROW(row, false, true, true, true);
             // (vector -1 holds sentinels in every generation: nothing but sentinels is ever stored there)
             if (e_hi + 2 >= (ke + 1) * W)
                 for (int tb = 0; tb < kTables; ++tb) st(g[0][tb] + (ke + 1) * W, vninf);
         } else if (eh >= el) {
-            if (p) row.template operator()<true, false, false, true>();
-            else   row.template operator()<false, false, false, true>();
+            if (p) NWGRAD_BAND_ROW(row, true, false, false, true);
+            else   NWGRAD_BAND_ROW(row, false, false, false, true);
             // The two sentinels below e_lo and above e_hi that no stored vector covered.
             for (int tb = 0; tb < kTables; ++tb) {
                 if (e_lo - 2 < kb_row * W) st(g[0][tb] + (kb_row - 1) * W, vninf);
