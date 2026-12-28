@@ -1946,8 +1946,8 @@ struct Aligner {
         hirschberg_     = false;
         grid_           = false;
         // (affine: one table of three vectors a cell, VX / VY aliasing VM one and two
-        // vectors on -- kInterOneTable -- so a cell is 3 W elements in each of them)
-        inter_w_ = (kInterOneTable && GM == GapModel::Affine) ? 3 * W : W; inter_lane_ = lane;
+        // vectors on -- buf.inter_one, set by the wiring -- so a cell is 3 W elements in each of them)
+        inter_w_ = (buf.inter_one && GM == GapModel::Affine) ? 3 * W : W; inter_lane_ = lane;
         if constexpr (GM == GapModel::Linear) {
             // Linear: H in buf.H's slot of the interleaved fill (InterJob.linear).
             if constexpr (AM == AlignMode::Local) {

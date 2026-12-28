@@ -1066,21 +1066,31 @@ is gone by default (the gate still sets one for A/B). solace (AVX-512) unmeasure
 untested at runtime (at W = 16 / 32 the interleaves cross 128-bit halves: gcc's lowering
 there is unexamined).
 
-### One table for the inter-pair affine fill (branch `perf/inter-one-table`, 2026-12-28)
+### Two layouts for the inter-pair affine fill (branch `perf/inter-one-table`, 2026-12-28)
 
 **What.** The shared affine table fill (`inter_fill_affine`, Full and banded, every type and
-mode) writes M, X and Y into ONE table, three vectors of W lanes a cell, where it wrote
-three tables. `buf.VM` holds it; `buf.VX` / `buf.VY` alias the same memory one and two
-vectors on (`PlacedVec::alias`), and `adopt_interleaved` sets the cell stride to 3 W, so
-every reader (`rat` / `cell_index`: the walks, the guides, the end searches, k-best's
-check) is unchanged and still names three tables. The values stored are the same, so
-every result is bit for bit what it was. `-DNWGRAD_INTER_ONE_TABLE=0` builds the
-three-table layout (the A/B switch). An aliased table reports `size() == 0`, so the next
-user of that buffer's `VX` / `VY` (a pair's own Scores or banded fill on the same worker)
-resizes and gets its own storage back; `wire_inter_tables_` takes W and is for table fills
-only, the score kernels' rows have `wire_inter_rows_` (one function with a default
-argument let the deferred-guide unit keep three tables under a 3 W stride: a segfault in
-the first prototype, on soft batches whose guides are read).
+mode) has two layouts for its tables, chosen per group at run time (`InterJobT::one`,
+`DpBufferT::inter_one`, `wire_inter_tables_`):
+- **One table**: M, X and Y as three vectors of W lanes a cell in `buf.VM`. `buf.VX` /
+  `buf.VY` alias the same memory one and two vectors on (`PlacedVec::alias`), and
+  `adopt_interleaved` sets the cell stride to 3 W, so every reader (`rat` / `cell_index`:
+  the walks, the guides, the end searches) is unchanged and still names three tables.
+- **Three tables**, as before, but inside the same allocation (`VX` / `VY` alias `VM`'s
+  block here too) and staggered in their pages (`inter_table_stagger`).
+The values stored are the same, so every result is bit for bit what it was. An aliased
+table reports `size() == 0`, so the next user of that buffer's `VX` / `VY` (a pair's own
+Scores or banded fill on the same worker) resizes and gets its own storage back.
+`wire_inter_tables_` takes the group's shape and is for table fills only; the score
+kernels' rows have `wire_inter_rows_` (one function with a default argument let the
+deferred-guide unit keep three tables under a 3 W stride: a segfault in the first
+prototype, on soft batches whose guides are read).
+
+**The rule** (`inter_one_table_max_bytes`, simd_levels.hpp): one table for one thread;
+with several threads, one a core, while workers x table bytes stay within
+`kOneTableTotalBytes` (11 MiB); three tables with two threads a core, at the SSE levels and
+on AArch64. `NWGRAD_INTER_ONE_TABLE` = 0 never / 1 the rule / 2 always;
+`inter_one_table_mode()` (C++) and `nwgrad_ext._inter_one_table(mode)` (Python) are the
+tests' switches.
 
 **Why: the two-state launches.** On nighthaven (Alder Lake) every short inter-pair path
 or gradient cell ran in one of two states from process to process, the slow one 20-25 %
@@ -1109,8 +1119,8 @@ measured, mostly 14-40 launches an arm):
   three rows 256 B ahead (Global L60-L100 +14-27 % and one state, but Local L100 -2 to
   -5 %, L150-L200 -17 to -50 %).
 
-**Measured** (nighthaven, AVX2, gcc 16.2, release-wheel flags; the same source built with
-the switch off and on; DNA 2 / -4, 4 + 2k, pairs within +-10 % of L, 10 % substituted and
+**Measured** (nighthaven, AVX2, gcc 16.2, release-wheel flags; the first form of the branch, the layout a compile-time
+switch, built off and on; DNA 2 / -4, 4 + 2k, pairs within +-10 % of L, 10 % substituted and
 3 % deleted; `score_and_grad(keep_paths=True)`, median of ~1.6 s of passes a launch, 4-14
 launches a build, alternated; Mcell/s; "slow" = launches in the slow state):
 
@@ -1136,46 +1146,85 @@ level on the same host (16-byte vectors, where there were no two states): int16 
 L100 4280 -> 4570, double Global L100 4280 -> 4620, protein float32 Global L100 3010 ->
 3400, float32 Local L100 hard 3310 -> 3337, int16 Local L60 2970 -> 3010.
 
-**Piledriver (wloczykij, sse4) and the row stride.** There the old layout's speed depended
-on where malloc put the three tables: each its own page-aligned mapping (what a batch of a
-few thousand pairs gets by default) or staggered on the heap (after the mmap threshold has
-moved, as in large multi-thread batches; `MALLOC_MMAP_THRESHOLD_` forces either). int16
-Global L100 paths, pairs within +-10 %, Mcell/s: three tables 1000 mapped / 1360 on the
-heap (8 threads: 4870-6790 / 9420); one table 1285 / 1290 (8 threads: 8330 / 8930). So one
-table is the same either way, 19-28 % over the mapped case at 1-4 threads and 4-5 % under
-the heap case at 8-32 threads (float32 Global L60 at 32 threads: equal).
-The one table has a hazard of its own, which the three tables had only from L255: a row is
-three times the bytes, and the fill loads row i - 1 one row behind its stores, so where a
-row's bytes are a multiple of 4096 or up to ~1 KB past one, the loads of the iterations
-ahead alias pending stores in the low 12 address bits. Exact lengths, int16 Global, 48 B a
-cell: L84 1078, L86 1160, L90 1180, L170 1204 against 1350-1540 for the three tables on
-the heap. `inter_table_stride` (dp_buffer.hpp) pads such a stride to 1024 B past the
-multiple (the cells are never touched; `InterJobT::st`, and every lane adopts it through
-`adopt_interleaved`'s stride): L84 1279, L86 1279, L90 1296, L170 1350 (512 B: 1255-1360;
-2048 B: 1280-1395). What is left against the heap-staggered three tables: L80 +5 %, L120
-equal, L84-L100 -5 to -6 %, L170 -10 %. Alder Lake is indifferent to the padding
-(0.98-1.02 at L42-L43, L85-L86, L127-L128, where its rows hit the multiples).
-Global gains more than Local because Local's column loop carries the row-best
-bookkeeping beside the stores; the stores were never Local's whole cost.
+
+**Where one table loses, and why the rule.** One table is ONE store stream at three times
+the bytes. Inside the cache that is what wins; where the workers' tables together press on
+the last-level cache the hardware streamer does not keep up with it, and three slower
+streams each stay covered. nighthaven (6 cores / 12 threads, 18 MB L3), affine DNA paths
+of +-10 % lengths, every pair shared (no budget), Mcell/s three tables -> one:
+
+| threads | inside | at the edge | past it |
+|---|---|---|---|
+| 1 | L100 Global 5010 -> 6700 | L300 Local 4690 -> 5300 | L400 Local 3680-4300 -> 4810 |
+| 3 | L100 Local 11950 -> 14500 | L200 Local 10800 -> 14000 | |
+| 6 | L120 Global 25600 -> 29500 | L140 Global 24400 -> 27200, Local 22350 -> 23050 | L160 16950 -> 12900, L170 20000 -> 14950 |
+| 12 | L60 25000 -> 25500 | L80 27650 -> 27500, L90 27300 -> 26250 | L120 20350 -> 8470 |
+
+The cliff sits where threads x table bytes reach ~15 MB. Tried against it: a software
+prefetch of the one stream (12 threads L120 8020 -> 12980, but L100 at one thread 6610 ->
+5540), huge pages (11700): neither is a cure, so past the limit the fill writes three
+tables. Two things the first two-layout build got wrong, both measured:
+- With `VX` / `VY` in buffers of their own for the three-table layout, a worker whose
+  groups straddle the limit warmed two blocks of memory in turn: the shared fill of L130-
+  L150 groups at 6 threads ran 15000-18000 Mcell/s where either layout alone ran 21000-
+  26000. So the three tables live in the one table's allocation.
+- A ceiling on the budgets instead of a second layout (always one table, the shared fill
+  stopped before the cliff) cost the band between the new cliff and the old crossover:
+  6 threads DNA Local L140-L160 0.84-0.92 of main, 12 threads L100-L110 0.72-0.83.
+The layout is a run-time test in one kernel (`S = J.one ? 3 : 1` vectors a cell): against
+the compile-time one table it reads 0.98-1.00 on AVX2 (float32 Global L100 6540 / 6620).
+
+IL7_PLACEHOLDER
+
+**Piledriver (wloczykij, sse4): three staggered tables, and the strides.** There main's
+speed depended on where malloc put the three tables: each its own page-aligned mapping
+(what a batch of a few thousand pairs gets by default) or staggered on the heap (after
+the mmap threshold has moved, as in large many-thread batches; `MALLOC_MMAP_THRESHOLD_`
+forces either). int16 Global L100 paths, pairs within +-10 %, 1 thread, Mcell/s: main 1010
+as mappings / 1336 on the heap; one table 1203-1210; three tables staggered on purpose
+1297-1313 (float32 Local hard 938 / 1095; 1055-1064; 1042-1046; protein float32 Global 731
+/ 900; 829-832; 855-871). So the SSE levels take the three staggered tables at every
+thread count.
+Both layouts have a hazard in their row stride. The fill loads row i - 1 one row behind
+its stores, and the loads of the iterations ahead issue before the stores they follow have
+their addresses: where a store sits a multiple of 4096 B, or up to ~1 KB more, past a
+load, the load waits on it. For the one table (a row three times the bytes) exact lengths
+L84-L90 and L170 lost 15-22 % on Piledriver (int16, 48 B a cell: 1075-1205 against
+1280-1360 padded); Alder Lake is indifferent (0.98-1.02). `inter_table_stride` pads such a
+stride to 1024 B past the multiple (512 B: 1255-1360, 2048 B: 1280-1395; the cells are
+never touched; `InterJobT::st`, and every lane adopts it through `adopt_interleaved`'s
+stride). For three tables a store in table b sits row bytes + (b - a) d past a load in
+table a, d the stagger: a fixed d of 1344 B cost 11 % where a row was 1360 B (exact L84:
+1181 against main's 1331), so `inter_table_stagger` picks d per group, the multiple of 64
+nearest a third of a page that keeps row bytes +- d and +- 2 d clear.
+Global gains more than Local from one table because Local's column loop carries the
+row-best bookkeeping beside the stores; the stores were never Local's whole cost.
+
+**The budgets.** One measured change: protein Local paths on AVX2 with one thread a core
+share to 1600 KiB (`kProteinLocalGroupKbAvx2`; the types' budgets ended at ~L112, the
+shared fill wins to ~L130: 6 threads L110 1.17-1.27, L120 1.09-1.21, L130 1.02-1.10 of the
+own fill). Everything else is main's.
 
 **Identity.** A hash of scores, CIGARs, summed gradients and banded scores over five
 scalar types x three modes x DNA and protein x lengths 22-180 x 1 and 3 threads: equal
-with the switch off, on (padded strides or not), and on the build before. Two tests in
-`test_fill.py`: `test_one_worker_alternates_shared_and_own_table_fills` runs one worker
+under `NWGRAD_INTER_ONE_TABLE` 0, 1 and 2 and on main. The C++ `[interpair]` cases run
+under each forced layout. Two tests in `test_fill.py`, each under three tables, one table
+and the rule: `test_one_worker_alternates_shared_and_own_table_fills` runs one worker
 through shared groups and own Scores / banded fills in turn (both precisions, three
 modes, Scores and Pointers tracebacks), twice over the same buffers;
-`test_padded_row_strides` runs B lengths that hit the padding at 48, 96 and 192 B a cell,
-ragged or not, at every level, banded steps included. MUTANTS_PLACEHOLDER
+`test_padded_row_strides` runs B lengths that hit the stride padding at 48, 96 and 192 B
+a cell, ragged or not, at every level, banded steps included. MUTANTS_PLACEHOLDER
 
-**Not done.** (1) The shared-fill byte budgets and score caps (`inter_group_bytes`, ...)
-were measured against the three-table fill; the shared fill now wins further out, so the
-crossovers want re-measuring (TODO.md). (2) The other three-table writers are untouched:
-the striped Scores kernel (int16 `auto` short pairs' own fill, `traceback="scores"`) has no
-two states on Alder Lake (12 launches a cell, all within 3-6 %: its rows are one pair's);
-the row-wise banded kernel is unmeasured. (3) AVX-512 and NEON
-untimed (the laptops were away); the layout is the same code at every level. (4) On
-Piledriver the three tables staggered on purpose (`PlacedVec::place`) would be its best
-layout at L84-L170; a second layout per level was not worth the kernels' doubling.
+**Not done.** (1) The shared-fill budgets and score caps were measured against the
+three-table fill; inside the cache the shared fill now wins further out (one thread, DNA
+Global: 1.27-1.30 of the own fill at L160-L200, where an int16 budget of 2560 KiB and the
+floating types' Grid floor of 150 / 200 rows send pairs to their own fills), TODO.md.
+(2) The other three-table writers are untouched: the striped Scores kernel (int16 `auto`
+short pairs' own fill, `traceback="scores"`) has no two states on Alder Lake (12 launches
+a cell, all within 3-6 %: its rows are one pair's); the row-wise banded kernel is
+unmeasured. (3) AVX-512 takes AVX2's rule unmeasured (Tiger Lake's L3 is the same 3 MB a
+core); NEON keeps three tables, now staggered, unmeasured (the laptops were away). (4) Why
+the L1 prefetcher stops is not known.
 
 ### Score only: `compute_score` and the inter-pair score kernel (2026-10-08)
 

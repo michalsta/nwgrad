@@ -113,19 +113,6 @@ using BVec = std::vector<unsigned char, AlignedAllocator<unsigned char>>;
 // meant a memmove of the largest size the buffer ever had (after one inter-pair group, W
 // pairs' tables) before every fill.  wloczykij, int16 DNA L185 Scores own fills with 4 % of
 // the batch in shared groups: 1.5-1.7x the time of the same fills with none.
-
-// The inter-pair affine table fill keeps M, X and Y in ONE table: three vectors a cell in
-// buf.VM, with buf.VX / buf.VY reading the same memory one and two vectors on
-// (PlacedVec::alias), so every reader still indexes three tables (Aligner::cell_index at
-// 3 W elements a cell).  Three separate tables written in lockstep are three store streams
-// at one offset in their pages; on Alder Lake the L1 prefetcher then stops for a fifth to a
-// half of all processes (AGENTS.md, "One table for the inter-pair affine fill").
-// -DNWGRAD_INTER_ONE_TABLE=0 builds the three-table layout (the A/B switch); the values
-// stored, and so every result, are the same.
-#ifndef NWGRAD_INTER_ONE_TABLE
-#define NWGRAD_INTER_ONE_TABLE 1
-#endif
-inline constexpr bool kInterOneTable = NWGRAD_INTER_ONE_TABLE;
 // The one table's row stride, in cells (>= `cells`, a row's n + 1).  The fill stores row i
 // while it loads row i - 1 one stride behind, and the loads of the iterations ahead issue
 // before the stores they follow have their addresses: where the stride's bytes are a
@@ -136,6 +123,33 @@ inline constexpr bool kInterOneTable = NWGRAD_INTER_ONE_TABLE;
 // stride is padded to kInterStrideHi bytes past the multiple.  The padding cells are never
 // touched; a row grows by at most (kInterStrideLo + kInterStrideHi) bytes.
 inline constexpr std::size_t kInterStrideLo = 128, kInterStrideHi = 1024;
+// The three-table layout of the same fill: the bytes d between the tables' offsets in their
+// pages (X at d, Y at 2 d past M's; BatchEngine::wire_inter_tables_).  The fill stores row
+// i of the three while it loads row i - 1 of the three, so a store in table b sits
+// row_bytes + (b - a) d past a load in table a: d is the multiple of 64 (every vector
+// width stays aligned) nearest a third of a page that keeps all of row_bytes +- d and
+// row_bytes +- 2 d at least 256 B inside the distances inter_table_stride allows (the
+// deepest, where none does), with the tables at least 256 B apart in the page.  A fixed 1344 B cost a Piledriver 11 % where a row was 1360 B (int16 at sse4,
+// exact L84: 1181 Mcell/s against 1331).
+inline constexpr std::size_t inter_table_stagger(std::size_t row_bytes) noexcept {
+    const auto room = [](std::size_t x) noexcept -> std::size_t {
+        x %= 4096;
+        if (x < kInterStrideHi || x >= 4096 - kInterStrideLo) return 0;
+        return std::min(x - kInterStrideHi, 4096 - kInterStrideLo - x) + 1;
+    };
+    std::size_t best = 21 * 64, best_room = 0;
+    for (std::size_t d = 256; d <= 4096 - 256; d += 64) {
+        const std::size_t d2 = (2 * d) % 4096;
+        if (d2 < 256 || d2 > 4096 - 256) continue;
+        const std::size_t m = std::min(std::min(room(row_bytes + d), room(row_bytes + 4096 - d)),
+                                       std::min(room(row_bytes + d2), room(row_bytes + 4096 - d2)));
+        // (256 B of room is enough: among such, the d nearest a third of a page)
+        const std::size_t q = std::min<std::size_t>(m, 256);
+        const std::size_t off = d > 1344 ? d - 1344 : 1344 - d, boff = best > 1344 ? best - 1344 : 1344 - best;
+        if (q > best_room || (q == best_room && q > 0 && off < boff)) { best_room = q; best = d; }
+    }
+    return best;
+}
 inline constexpr std::size_t inter_table_stride(std::size_t cells, std::size_t cell_bytes) noexcept {
     const std::size_t r = (cells * cell_bytes) % 4096;
     std::size_t pad = 0;                                   // bytes to add
@@ -215,6 +229,11 @@ struct DpBufferT {
 
     TVec H;                        // linear viterbi
     PlacedVec<T> VM, VX, VY;       // affine viterbi (placed by the striped Scores kernel)
+    // The inter-pair affine fill's last wiring kept M, X and Y in ONE table: three vectors a
+    // cell in VM, with VX / VY reading the same memory one and two vectors on
+    // (PlacedVec::alias), so every reader still indexes three tables (Aligner::cell_index
+    // at 3 W elements a cell).  inter_one_table_max_bytes (simd_levels.hpp) decides.
+    bool inter_one = false;
     DVec F, B;                     // linear forward-backward   (always double)
     DVec FM, FX, FY, BM, BX, BY;  // affine forward-backward   (always double)
 

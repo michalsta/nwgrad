@@ -317,11 +317,15 @@ M1 (NEON). All builds use release-wheel compiler flags.
 - **Older x86 CPUs (the SSE levels), one thread, float32 / double pairs of about 280-500
   residues** no longer share a fill whose tables overflow the cache: the limit now follows
   the machine's L2 + L3 sizes. On an AMD Piledriver, 1.2-2.5x faster there. Same results.
-- The shared (inter-pair) affine fill keeps its three DP tables as one interleaved table.
-  Short affine paths and gradients on an AVX2 host: Global 1.2-1.35x faster, Local
-  1.02-1.13x (L60-L300, every scalar type, DNA and protein). It also ends a state in which
-  a fifth to a half of all processes on Alder Lake ran these fills 20-25 % slower from start
-  to finish (the L1 prefetcher issued nothing for the three store streams). Same results.
+- The shared (inter-pair) affine fill keeps its three DP tables as one interleaved table
+  while the workers' tables fit the cache (AVX2 and AVX-512; three tables, now staggered in
+  their pages, otherwise). Short affine paths and gradients on an AVX2 host: Global
+  1.2-1.35x faster, Local 1.02-1.13x (L60-L300 at one thread, every scalar type, DNA and
+  protein; six threads to ~L140). It also ends a state in which a fifth to a half of all
+  processes on Alder Lake ran these fills 20-25 % slower from start to finish (the L1
+  prefetcher issued nothing for the three store streams). On older x86 (the SSE levels) the
+  staggered tables no longer depend on where the allocator put them: up to 1.3x for small
+  batches. Same results.
 - **Integer batches on AVX2 pick the shared or the own fill where each wins** (results
   unchanged; int64 on the SSE levels too: up to 1.9x at 100-250 residues on an Intel core,
   more on older AMD ones). DNA-sized alphabets in int16 / int32 lanes share their fill up to ~160

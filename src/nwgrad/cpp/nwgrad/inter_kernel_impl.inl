@@ -774,7 +774,14 @@ NWGRAD_PAGE_ALIGNED_FN static void inter_fill_affine(InterJobT<T>& J) noexcept {
     const C cm(J);
     const auto sub = cm.sub();
     const int n = J.n, M = J.M, st = J.st ? J.st : n + 1;   // (the row stride may be padded: inter_table_stride)
-    constexpr int S = kInterOneTable ? 3 : 1;   // vectors a cell: one table holds M, X, Y (VX = VM + 1, VY = VM + 2)
+    // Vectors a cell: one table holds M, X, Y (VX = VM + 1, VY = VM + 2).  The SSE levels have
+    // the three-table layout only (inter_one_table_max_bytes never asks them for one), so
+    // their kernels keep the constant: as a run-time value it cost a Piledriver 3-6 %.
+#if defined(__AVX2__) || defined(__aarch64__) || defined(_M_ARM64)
+    const int S = J.one ? 3 : 1;
+#else
+    constexpr int S = 1;
+#endif
     ivd* VM = reinterpret_cast<ivd*>(J.VM);
     ivd* VX = reinterpret_cast<ivd*>(J.VX);
     ivd* VY = reinterpret_cast<ivd*>(J.VY);

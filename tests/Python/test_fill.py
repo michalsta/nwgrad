@@ -535,10 +535,21 @@ def test_protein_interpair(prec, gm, mode, grad, level):
         assert out[0][5] == out[1][5]
 
 
+@pytest.fixture(params=[0, 2, -1], ids=["three_tables", "one_table", "rule"])
+def table_layout(request):
+    """The inter-pair affine table fill's layout, forced for a test (0 / 2) or left to the
+    rule (-1): M, X, Y in three tables or in one."""
+    from nwgrad import nwgrad_ext
+    nwgrad_ext._inter_one_table(request.param)
+    yield request.param
+    nwgrad_ext._inter_one_table(-1)
+
+
+
 @pytest.mark.parametrize("prec", ["double", "float32"])
 @pytest.mark.parametrize("mode", ["global", "local", "glocal"])
 @pytest.mark.parametrize("traceback", ["scores", "pointers"])
-def test_one_worker_alternates_shared_and_own_table_fills(prec, mode, traceback):
+def test_one_worker_alternates_shared_and_own_table_fills(prec, mode, traceback, table_layout):
     """The shared affine fill keeps M, X and Y in one table, which the buffer's X and Y
     tables alias while a group is walked.  A pair's own fill on the same worker's buffer
     right after a group (the striped Scores tables, a banded step's row-major ones) must
@@ -585,7 +596,7 @@ def test_one_worker_alternates_shared_and_own_table_fills(prec, mode, traceback)
 @pytest.mark.parametrize("prec", ["double", "float32"])
 @pytest.mark.parametrize("mode", ["global", "local", "glocal"])
 @pytest.mark.parametrize("ragged", [False, True])
-def test_padded_row_strides(prec, mode, ragged):
+def test_padded_row_strides(prec, mode, ragged, table_layout):
     """The one table's rows are padded where a row would be a multiple of 4096 bytes or
     just past one (inter_table_stride); the lanes must adopt that stride.  B lengths that
     hit it at 48, 96 and 192 bytes a cell (and their neighbours), in groups of one B length

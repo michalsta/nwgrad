@@ -674,21 +674,35 @@ several threads.
   float32 score-only batches: the own fill beats the 4-lane float groups from L60 (0.28-0.39
   at L200-L300); (2) would answer it. (4) int64 with wide parameters gained 1.36-1.43 from the
   band's int32 lanes there; nothing else moved against main.
-- **After the one-table inter-pair affine fill** (AGENTS.md, "One table for the inter-pair
-  affine fill", 2026-12-28; it ended the two-state launches of the short affine path and
-  gradient cells on nighthaven):
-  - **Re-measure the shared-fill gates.** `inter_group_bytes`, `group_small_kb_1` and the
-    int16 budgets were set against the three-table fill; the shared affine fill is now
-    1.2-1.35x faster for Global and 1.02-1.13x for Local at L60-L300 (AVX2), so its
-    crossover against the own fills lies further out (Global L200 and up still run own fills
-    and did not move).  `tools/gate_sweep_paths.py`, nighthaven first.
+- **After the two-layout inter-pair affine fill** (AGENTS.md, "Two layouts for the
+  inter-pair affine fill", 2026-12-28; one table inside the cache, which ended the
+  two-state launches of the short affine path and gradient cells on nighthaven, three
+  staggered tables past it):
+  - **Re-measure the shared-fill gates inside the cache.** The budgets were set against the
+    three-table fill.  `tools/gate_sweep_paths.py` on the new build (nighthaven AVX2, affine
+    paths, default against the better of shared-with-no-budget and own):
+    - one thread, DNA Global: the shared fill is 1.27-1.30 of the own fill at L160-L200 and
+      1.04 at L250-L300 (0.94-0.95 at L400), while int16 groups stop at 2560 KiB
+      (`kSmallI16GroupKb`, the one-thread Global rule in `inter_pair_fits`) and floating
+      pairs leave at 150 / 200 rows because their own fill is Grid (`grid_float_min_rows`
+      through `hb_splits` in `inter_eligible_`): the default loses 1.07-1.29 there.  The
+      Grid floor also decides own Pointers against own Grid, so planning needs a floor of
+      its own.
+    - 6 threads, DNA Global L150-L170: the budget still shares part of the pairs where the
+      own fill wins (default 1.13-1.31 from the better arm; main the same); protein
+      Global L110-L120: shared wins 1.04-1.15 and the budget ends at ~L112.
+    - 12 threads (two a core), DNA L110-L130: the 9/16 budget shares 90 / 49 / 11 % of the
+      pairs where the own fill wins (default 1.06-1.49; main the same).
+  - **The layout rule on AVX-512 and NEON**: `NWGRAD_INTER_ONE_TABLE=0` / `2` against the
+    default on solace and spot, 1 thread and all, L60-L300 (AVX-512 takes AVX2's rule
+    unmeasured; AArch64 keeps three tables, now staggered: is one table a win on the M1,
+    and is the stagger neutral?).  `kOneTableTotalBytes` is two thirds of nighthaven's L3;
+    a host with another L3 a core wants its own.
   - The other three-table writers were checked and have no two states on Alder Lake (12
     launches each, nighthaven: the striped Scores kernel as int16 `auto`'s own fill, Global
     L100 3523-3602, Local L150 3339-3366, Global L250 5585-5736; `traceback="scores"`
     float32 Global L100 1336-1358, double Local L150 916-931).  Their rows are a pair's, a
     few hundred bytes to a few KB, not W pairs'.  The row-wise banded kernel: not measured.
-  - **AVX-512 and NEON**: time `-DNWGRAD_INTER_ONE_TABLE=0` against the default on solace
-    and spot (the layout is the same code at every level; only AVX2 and SSE were timed).
   - **Why the L1 prefetcher stops** on Alder Lake when three streams are written in
     lockstep at one page offset, for the life of a process or until some system call, is
     not known (its tables are indexed by instruction address and shared with the kernel;
@@ -699,8 +713,9 @@ several threads.
     1760, L256 1725, L260 2690; float32 the same).  A row of the striped H table is 4096 B
     there; `table_spread()` pads that stride on a narrow L1, so either the padding is not
     reaching this fill or the walk is the one that suffers.  Not looked into.
-  - Dropped on the way, kept as local branches: the tables at staggered page offsets
-    (`proto/inter-spread`), a software prefetch of the table rows (`perf/inter-prefetch`).
+  - Dropped on the way, kept as local branches: a software prefetch of the three tables'
+    rows (`perf/inter-prefetch`) and of the one table's store stream
+    (`proto/one-table-pf`).
 - **Huge pages for the inter-pair tables** (prototype, branch `proto/hugepage-small`,
   `NWGRAD_HUGEPAGE=1 NWGRAD_HUGEPAGE_MIN_KB=128`): the same cell's fast state 5000 -> 5340
   (+6.5 %; a heap on huge pages via glibc tunables: 5540).  Load STLB hits are 4e7 a run
