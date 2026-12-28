@@ -507,6 +507,13 @@ Open before it can go in:
   default since (`kBandModeDefault`).  Left: the 8-thread protein cells read 0.92-1.01
   with a game running beside them -- re-read on a quiet spot, and under Fedora (the
   wheel's gcc 14).
+- **The narrow-band rows (AGENTS, "The band kernel's narrow rows") are on for AVX2 only.**
+  To time when the laptops are back: AVX-512 (16 / 32 lanes: a probe row is one or two
+  vectors; the int16 window there is `vpermt2w`) and NEON (`ext`), each with
+  `NWGRAD_BAND_ROWS=1` against `2` in one build, close pairs L400-L5000 (score and path)
+  plus a wide band. Also open: why the grid rows lose at 128 bits on x86 (sse4 L5000
+  linear 1.25: nine vectors a row, and `palignr` is one instruction) and on AVX2 double
+  lanes; and the row's remaining bookkeeping (~25 scalar instructions a steady row).
 - **Batches route float32 score-only pairs to the inter-pair score kernel first** (no cap
   for float32 on AVX2), so Global L500-L1000 affine float32 pairs never reach the tier,
   where L3000 gained 4.6-18x.  The planner would have to hold band candidates out of the
