@@ -144,6 +144,111 @@ def test_path_and_gradient_match_pointers(dtype, gap, tb, style):
     same(got, ref)
 
 
+@pytest.mark.parametrize("dtype", list(CLASSES))
+@pytest.mark.parametrize("gap", ["affine", "linear"])
+@pytest.mark.parametrize("style", ["affine", "general", "frac"])
+def test_every_row_width(dtype, gap, style):
+    """Band rows of every width from one vector to several, either side of each vector
+    edge: near-identical pairs whose length difference steps one residue at a time (the
+    band's diagonals are [min(0, D) - w, max(0, D) + w]).  The kernel has a form of its own
+    for narrow rows (vectors on a fixed grid, the row's ends trimmed inside the first and
+    the last), so the ends must land on every lane."""
+    if style == "frac" and not dtype.startswith("float"):
+        pytest.skip("integral parameters only")
+    rng = np.random.default_rng(zlib.crc32(repr((dtype, gap, style)).encode()))
+    A, B = [], []
+    for d in range(0, 76):
+        for L in (37, 150):
+            a = "".join(rng.choice(list(DNA), L))
+            blk = "".join(rng.choice(list(DNA), d))
+            cut = int(rng.integers(0, L + 1))
+            b = list(a[:cut] + blk + a[cut:])
+            for k in rng.integers(0, len(b), 2):
+                b[k] = str(rng.choice(list(DNA)))
+            b = "".join(b)
+            if (d + L) % 2:
+                a, b = b, a         # D < 0 as well
+            A.append(a)
+            B.append(b)
+    if style == "frac":
+        m = np.where(np.eye(4, dtype=bool), 2.25, -3.5)
+        p = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet=DNA), 4.1, 0.7, 3.3, 0.9)
+    else:
+        p = dna_params(style)
+    for tb, keep, grad in ((None, False, "none"), ("pointers", True, "hard")):
+        _tuning.set_gate("band_global", 0)
+        ref = run(CLASSES[dtype], A, B, p, gap, tb=tb, keep=keep, grad=grad)
+        E._band_stats(True, True)
+        _tuning.set_gate("band_global", 2)
+        got = run(CLASSES[dtype], A, B, p, gap, tb=tb, keep=keep, grad=grad)
+        assert E._band_stats()[1] > len(A) // 2
+        same(got, ref)
+        assert ref[0].tobytes() == got[0].tobytes()
+
+
+_ROWS_CHECK = r"""
+import sys, zlib
+import numpy as np
+import nwgrad
+from nwgrad import _tuning
+from nwgrad import nwgrad_ext as E
+sys.path.insert(0, sys.argv[1])
+import test_adaptive_band as tb
+
+_tuning.reset_gates()
+_tuning.set_gate("inter_min_fill", None)
+_tuning.set_gate("band_global", 2)
+E._band_stats(True, True)
+levels = [l for l in ("sse2", "sse4", "avx2", "avx512", "neon") if l in nwgrad.available_isa_levels()]
+rng = np.random.default_rng(20261227)
+A, B = [], []
+for d in range(0, 70):          # every row width, both signs of D (test_every_row_width)
+    L = (41, 130)[d % 2]
+    a = "".join(rng.choice(list(tb.DNA), L))
+    cut = int(rng.integers(0, L + 1))
+    b = a[:cut] + "".join(rng.choice(list(tb.DNA), d)) + a[cut:]
+    if d % 3 == 0:
+        a, b = b, a
+    A.append(a); B.append(b)
+A2, B2 = tb.pairs(rng, tb.DNA, 24, 20, 320, "mixed")
+A += A2; B += B2
+frac = nwgrad.AlignParams(nwgrad.SubstMatrix(np.where(np.eye(4, dtype=bool), 2.25, -3.5), alphabet=tb.DNA), 4.1, 0.7, 3.3, 0.9)
+n = 0
+for level in levels:
+    for dtype, cls in tb.CLASSES.items():
+        for gap in ("affine", "linear"):
+            for style in ("affine", "general", "frac"):
+                if style == "frac" and not dtype.startswith("float"):
+                    continue
+                p = frac if style == "frac" else tb.dna_params(style)
+                for kw in (dict(grad_mode="none"), dict(grad_mode="hard", traceback="pointers")):
+                    b = getattr(nwgrad, cls)(A, B, p, n_threads=1, gap_model=gap, mode="global", kernel=level, **kw)
+                    b.fill = "striped"
+                    b.score_and_grad()
+                    n += 1
+st = E._band_stats()
+print("CHECKED", st[8], "PROVED", st[1], "RUNS", n, "LEVELS", len(levels))
+"""
+
+
+def test_grid_rows_equal_the_original_rows():
+    """The kernel's two forms of a row write the same cells, sentinels and codes: every fill
+    of the width sweep and of mixed pairs, at every level and lane type, run in both under
+    NWGRAD_BAND_ROWS=3 (which raises on the first row that differs).  Scores alone cannot
+    see a wrong lane at a band's edge, so this is the test of the grid rows."""
+    import os
+    import subprocess
+    import sys
+    here = os.path.dirname(os.path.abspath(__file__))
+    env = dict(os.environ, NWGRAD_BAND_ROWS="3", NWGRAD_FLOAT_INT="0")
+    r = subprocess.run([sys.executable, "-c", _ROWS_CHECK, here], env=env, capture_output=True, text=True, timeout=1800)
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-4000:]
+    line = [l for l in r.stdout.splitlines() if l.startswith("CHECKED")][-1].split()
+    checked, proved, runs = int(line[1]), int(line[3]), int(line[5])
+    assert proved > 0 and checked >= proved      # every proved problem had at least one fill compared
+    assert runs >= 40
+
+
 @pytest.mark.parametrize("cls", ["SeqPairBatch", "SeqPairBatchDouble"])
 @pytest.mark.parametrize("gap", ["affine", "linear"])
 def test_non_representable_parameters(cls, gap):

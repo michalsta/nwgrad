@@ -6541,6 +6541,75 @@ L1000 3086 -> 22086, L10000 3442 -> 49910.  AVX-512 and NEON: not yet timed.
 DNA L100); Local and the semi-global ends (Myers' search form covers free ends in B);
 weights other than the unit relation; the floors on levels other than AVX2.
 
+### The band kernel's narrow rows (branch `perf/band-regshift`, 2026-12-27)
+
+**What I found.** A probe of the adaptive band is sqrt(L) diagonals wide: two or three
+vectors per anti-diagonal. There the kernel cost four times as much per cell as on a wide
+band (nighthaven, AVX2, DNA L1200, int16 lanes, per band cell: 0.24 ns linear / 0.32 affine
+at 6 % of the table, 0.06 / 0.09 at 69 %). Two causes, and *neither is enough alone*:
+- **Every load of the previous anti-diagonal at the offset slot (e - 1 or e + 1) straddled
+  two of the stores made a dozen instructions earlier**, which no store can forward
+  (`ld_blocks.store_forward` 2.5e8 a run, 5 a row). In a wide row those stores have retired.
+- **The row's bookkeeping**: ~45 scalar instructions (three-way min / max of the band's
+  ends, the border cells' tests, four scalar sentinel stores) around three vector steps.
+Removing only the stalls (vectors on a grid, the offset view formed in registers) left the
+time 16 % WORSE: 46 % more instructions. Removing only the bookkeeping changed nothing
+(21.0 against 20.8 us a pair). Both together: 0.79-0.93.
+
+**What the kernel does now** (`band_antidiag`, three forms of a row, one template):
+- *Grid + register windows* (the steady rows of a narrow band): every load and store of a
+  row is on one grid (vector k at slots kW .. kW + W - 1 whatever the row's first slot), so
+  a load meets exactly one earlier store; the offset view is a window of two neighbouring
+  vectors (`band_down1` / `band_up1`: `__builtin_shufflevector`, AVX2 `vperm2i128` +
+  `vpalignr`), the same elements; lanes outside the row are blended to the sentinel before
+  the store (they were scalar stores after it). A STEADY row (the whole band, no border
+  cell: `tS <= t <= tE`) takes its extent from two constants by parity.
+- *Grid, loads at the offset*: that band's other rows (its corners).
+- *The original loop*: every row of a band that is not narrow, verbatim.
+Chosen once per problem (`reg`): 256-bit vectors of 16- / 32-bit lanes, at most 16 vectors
+a row for linear gaps and 10 for affine. Everything else keeps the original loop, because
+the grid rows measured SLOWER there: double lanes at AVX2 (nine vectors a row: linear 1.05,
+affine 1.13) and both SSE levels (128-bit: L1200 1.03-1.19 at sse4, 1.10-1.28 at sse2,
+L5000 1.25-1.30). AVX-512 and NEON were not timed (the laptops were away): the original
+loop. `NWGRAD_BAND_ROWS=1 / 2` forces either form at any level (the A/B switch in one
+binary), `-DNWGRAD_BAND_SHIFT_LOADS` the offset loads on the grid.
+
+**Bit-identical**: the same operations on the same elements; only where a value waits
+changes. **Scores cannot test this kernel's edges**: a planted bug that skipped the
+end-of-row trim on one row in sixteen passed the whole band test file and the fuzz,
+because an untrimmed lane computes a real cell just outside the band and the proof has
+slack. So `NWGRAD_BAND_ROWS=3` runs every fill in BOTH forms and compares a hash of each
+row as stored (every cell, the two sentinels either side, the codes), raising
+`std::logic_error` on a difference; `test_adaptive_band.py::test_grid_rows_equal_the_original_rows`
+runs the width sweep and mixed pairs under it in a subprocess, at every level the CPU has
+and every lane type (so the grid rows are exercised where the default never takes them:
+SSE, AVX-512, NEON, double), and `_band_stats()[8]` counts the fills compared. `tools/fuzz_band.py`: nighthaven (sse2 / sse4 / avx2) 3600 batches on the four
+builds of the branch, cudak (sse2 / sse4, the grid rows FORCED on at every level) 2400, 0
+differ. `test_adaptive_band.py::test_every_row_width` steps the band's width one residue
+at a time across every lane (D from -75 to 75, two lengths, every type, scores and paths).
+
+**Measured** (nighthaven, AVX2, 2 %-substituted DNA pairs, us a pair, best of 3 launches,
+the branch's base -> the branch):
+
+| | linear | affine |
+|---|---|---|
+| int32 score L400 / L1200 / L5000 | 6.5 -> 5.1, 20.9 -> 16.9, 113.9 -> 93.5 | 7.5 -> 7.0, 28.0 -> 26.1, 154.5 -> 136.1 |
+| int16 / int64 score L1200 | 20.3 -> 17.1 / 20.3 -> 16.9 | |
+| float32 score L1200 (rounding parameters) | 25.6 -> 22.8 | 37.0 -> 31.2 |
+| double score L1200 (original loop) | 34.7 -> 32.9 | 45.2 -> 44.2 |
+| int32 path + gradient L1200 / L5000 | 42.6 -> 33.6 / 227.1 -> 193.9 | 57.8 -> 53.3 |
+| float32 path L1200 | 57.5 -> 45.9 | |
+| int32 score L1200, 10 % substituted | 41.1 -> 34.7 | 64.3 -> 52.2 |
+
+Wide bands (28 % and 69 % of the table) per band cell: unchanged (0.087 / 0.059 linear,
+0.126 / 0.092 affine). SSE levels on the same host (original loop, with the steady rows'
+shortcut): 0.91-1.03 of the base, two cells above 1.02 (linear int32 L400 1.03 at both
+levels, int64 linear L1200 at sse2 1.04).
+
+**A wrong turn worth recording.** I first moved the rows away from the stack and the code
+bytes (two layouts, `perf/band-layout`): 4 KB aliases fell from 1.4e8 to 4.3e7 a run and
+the time did not move. The blocked forwards were the larger count all along.
+
 ### Python bindings (`py_exports.cpp`)
 
 nanobind module `nwgrad_ext`, re-exported from `src/nwgrad/__init__.py`. Exposes:
