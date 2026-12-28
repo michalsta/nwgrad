@@ -2152,9 +2152,10 @@ inline int inter_one_table_setting() noexcept {
 // Protein (alphabets over 8) on AVX2, Local, 6 threads, the same sweep: shared / own L110
 // 1.17-1.27, L120 1.09-1.21, L130 1.02-1.10, L140 0.93-1.02, L150 0.87-0.95 (Global: L110
 // 1.01-1.15, L120 0.94-1.06, L130 0.86-0.96), while the types' budgets ended at ~L112.  So
-// Local takes 1792 KiB (L133).  Two threads a core: shared loses from L100 (0.86-0.96) and
-// the budgets already end below it.
-inline constexpr size_t kProteinLocalGroupKbAvx2 = 1600;
+// Local takes 1472 KiB (~L121; at 1600-1792 the L140 batches, a tenth to a quarter of
+// their pairs shared at parity, read 0.94-0.97 of main).  Two threads a core: shared loses
+// from L100 (0.86-0.96) and the budgets already end below it.
+inline constexpr size_t kProteinLocalGroupKbAvx2 = 1472;
 inline bool level_is_avx2(int level) noexcept {   // no such name on AArch64
 #if !(defined(__aarch64__) || defined(_M_ARM64))
     return level == static_cast<int>(SimdLevel::Avx2);

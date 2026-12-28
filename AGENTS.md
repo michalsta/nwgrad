@@ -1174,7 +1174,34 @@ tables. Two things the first two-layout build got wrong, both measured:
 The layout is a run-time test in one kernel (`S = J.one ? 3 : 1` vectors a cell): against
 the compile-time one table it reads 0.98-1.00 on AVX2 (float32 Global L100 6540 / 6620).
 
-IL7_PLACEHOLDER
+**The whole of it against main** (nighthaven, `tools/gate_sweep_paths.py`, both builds
+swept in turn in one session; affine paths, DNA and protein, Global and Local, int16 /
+int32 / float32 / double, pairs within +-10 % of L; the compiled default of this branch
+over main's, Mcell/s ratio):
+
+| threads | lengths | geomean | range | cells under 0.96 |
+|---|---|---|---|---|
+| 1 | L60-L400 | 1.044 | 0.96-1.29 | none (48 cells) |
+| 3 | L60-L400 | 1.062 | 0.90-1.57 | 4 of 48, all at L300-L400, where both builds run own fills (those arms alone moved 0.91-1.06) |
+| 6 | L100-L160 | 1.041 | 0.90-1.56 | 4 of 112: DNA Local int16 L130 0.90 and L150 0.95, protein Local int32 L140 0.94 |
+| 12 | L100-L170 | 0.997 | 0.93-1.05 | 1 of 128 (DNA Local int16 L130 0.93) |
+
+Six threads by length, DNA Global: L100 1.25-1.56, L110 1.19-1.34, L120 1.15-1.16, L130
+0.96-1.04, L140 1.03-1.15, L150 1.05-1.13, L160 0.97-1.04; DNA Local 0.90-1.07 (L100-L120
+1.00-1.06); protein Global L100 1.13-1.20, L110 1.05-1.13, then 0.98-1.01; protein Local
+L110-L120 1.03-1.08, L140 0.94-0.97 (with the protein budget at 1600 KiB; it is 1472 now).
+The one-, three- and twelve-thread rows were swept with the limit at 11 MiB, which those
+thread counts do not reach at these lengths (twelve threads share cores: three tables).
+Piledriver (wloczykij, sse4, three staggered tables at every thread count), final build
+against main, Mcell/s: one thread, pairs within +-10 %: int16 Global L100 1000 -> 1337-1364,
+double Global L100 1005 -> 1351-1356, protein float32 Global L100 735 -> 878-880, float32
+Local L100 hard 958 -> 1064-1083, float32 Global L60 1045 -> 1082-1109, int16 Local L60
+883 -> 859-872; exact lengths, int16 Global: L60 1161 -> 1125, L84 1351 -> 1318, L90 1403
+-> 1355, L100 1393 -> 1399, L120 1540 -> 1524, L170 1526 -> 1654, L255 (a row exactly
+4096 B) 1144 -> 1021. 8-32 threads: 0.99-1.01 (int16 Global L100 8 threads 9400 -> 9410,
+32 threads 26340 -> 26310; float32 Local L100 hard 16 threads 14650 -> 14540), int16 Local
+L150 8 threads 7660 -> 8530.
+
 
 **Piledriver (wloczykij, sse4): three staggered tables.** There main's
 speed depended on where malloc put the three tables: each its own page-aligned mapping
@@ -1204,7 +1231,7 @@ Global gains more than Local from one table because Local's column loop carries 
 row-best bookkeeping beside the stores; the stores were never Local's whole cost.
 
 **The budgets.** One measured change: protein Local paths on AVX2 with one thread a core
-share to 1600 KiB (`kProteinLocalGroupKbAvx2`; the types' budgets ended at ~L112, the
+share to 1472 KiB (`kProteinLocalGroupKbAvx2`; the types' budgets ended at ~L112, the
 shared fill wins to ~L130: 6 threads L110 1.17-1.27, L120 1.09-1.21, L130 1.02-1.10 of the
 own fill). Everything else is main's.
 

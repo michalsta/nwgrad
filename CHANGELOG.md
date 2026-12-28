@@ -324,7 +324,7 @@ M1 (NEON). All builds use release-wheel compiler flags.
   while the workers' tables fit the cache (AVX2 and AVX-512; three tables, now staggered in
   their pages, otherwise). Short affine paths and gradients on an AVX2 host: Global
   1.2-1.35x faster, Local 1.02-1.13x (L60-L300 at one thread, every scalar type, DNA and
-  protein; six threads to ~L140). It also ends a state in which a fifth to a half of all
+  protein; six threads to ~L120). It also ends a state in which a fifth to a half of all
   processes on Alder Lake ran these fills 20-25 % slower from start to finish (the L1
   prefetcher issued nothing for the three store streams). On older x86 (the SSE levels) the
   staggered tables no longer depend on where the allocator put them: up to 1.3x for small

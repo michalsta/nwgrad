@@ -703,8 +703,9 @@ several threads.
   - **The layout rule on AVX-512 and NEON**: `NWGRAD_INTER_ONE_TABLE=0` / `2` against the
     default on solace and spot, 1 thread and all, L60-L300 (AVX-512 takes AVX2's rule
     unmeasured; AArch64 keeps three tables, now staggered: is one table a win on the M1,
-    and is the stagger neutral?).  `kOneTableTotalBytes` is two thirds of nighthaven's L3;
-    a host with another L3 a core wants its own.
+    and is the stagger neutral?).  `kOneTableTotalBytes` (9 MiB) is half of nighthaven's
+    L3; a host with another L3 a core wants its own, and a rule that knew the batch's
+    largest group could come closer to the cliff than a fixed margin does.
   - The other three-table writers were checked and have no two states on Alder Lake (12
     launches each, nighthaven: the striped Scores kernel as int16 `auto`'s own fill, Global
     L100 3523-3602, Local L150 3339-3366, Global L250 5585-5736; `traceback="scores"`
