@@ -1170,8 +1170,9 @@ ragged or not, at every level, banded steps included. MUTANTS_PLACEHOLDER
 **Not done.** (1) The shared-fill byte budgets and score caps (`inter_group_bytes`, ...)
 were measured against the three-table fill; the shared fill now wins further out, so the
 crossovers want re-measuring (TODO.md). (2) The other three-table writers are untouched:
-the striped Scores kernel (int16 `auto` short pairs' own fill) and the row-wise banded
-kernel. Whether they have a slow state on Alder Lake is unmeasured. (3) AVX-512 and NEON
+the striped Scores kernel (int16 `auto` short pairs' own fill, `traceback="scores"`) has no
+two states on Alder Lake (12 launches a cell, all within 3-6 %: its rows are one pair's);
+the row-wise banded kernel is unmeasured. (3) AVX-512 and NEON
 untimed (the laptops were away); the layout is the same code at every level. (4) On
 Piledriver the three tables staggered on purpose (`PlacedVec::place`) would be its best
 layout at L84-L170; a second layout per level was not worth the kernels' doubling.

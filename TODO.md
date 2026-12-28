@@ -682,11 +682,11 @@ several threads.
     1.2-1.35x faster for Global and 1.02-1.13x for Local at L60-L300 (AVX2), so its
     crossover against the own fills lies further out (Global L200 and up still run own fills
     and did not move).  `tools/gate_sweep_paths.py`, nighthaven first.
-  - **The other three-table writers**: the striped Scores kernel (`traceback="scores"`,
-    and int16 `auto`'s own fill for short affine pairs on AVX2 / SSE4) and the row-wise
-    kernel (banded own fills, `fill="rowwise"`) still write VM, VX and VY as three streams.
-    Whether they have a slow state on Alder Lake is unmeasured; the striped one would need
-    `cell_index`'s striped branch at three vectors a slot.
+  - The other three-table writers were checked and have no two states on Alder Lake (12
+    launches each, nighthaven: the striped Scores kernel as int16 `auto`'s own fill, Global
+    L100 3523-3602, Local L150 3339-3366, Global L250 5585-5736; `traceback="scores"`
+    float32 Global L100 1336-1358, double Local L150 916-931).  Their rows are a pair's, a
+    few hundred bytes to a few KB, not W pairs'.  The row-wise banded kernel: not measured.
   - **AVX-512 and NEON**: time `-DNWGRAD_INTER_ONE_TABLE=0` against the default on solace
     and spot (the layout is the same code at every level; only AVX2 and SSE were timed).
   - **Why the L1 prefetcher stops** on Alder Lake when three streams are written in
