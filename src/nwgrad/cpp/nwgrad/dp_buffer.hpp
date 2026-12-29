@@ -15,6 +15,7 @@
 #include <new>
 #include <vector>
 #include <mutex>
+#include <concepts>
 
 #include "scalar_traits.hpp"
 #if __has_include(<unistd.h>)
@@ -513,7 +514,14 @@ private:
 template <class S>
 struct NwScratchLease {
     S* p = nullptr;
-    ~NwScratchLease() { if (p) NwScratchPool<S>::get().put(p); }
+    // (a scratch with pool_keep() may decline: one grown past what is worth holding on to)
+    ~NwScratchLease() {
+        if (!p) return;
+        if constexpr (requires(const S& x) { { x.pool_keep() } -> std::convertible_to<bool>; }) {
+            if (!p->pool_keep()) { delete p; return; }
+        }
+        NwScratchPool<S>::get().put(p);
+    }
     S& get() { if (!p) p = NwScratchPool<S>::get().take(); return *p; }
 };
 template <class S>

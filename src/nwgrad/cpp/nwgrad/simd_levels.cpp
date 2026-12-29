@@ -681,7 +681,7 @@ struct FloatPathScratch {
     std::vector<N> top, left;
     typename DpBufferT<N>::GVec rows, cols, last;
 };
-template <class N> FloatPathScratch<N>& float_path_scratch() { static thread_local FloatPathScratch<N> s; return s; }
+template <class N> FloatPathScratch<N>& float_path_scratch() { return nw_pooled_scratch<FloatPathScratch<N>>(); }
 template <class N, class F>
 inline void fi_line_in(std::vector<N>& out, const F* p, std::size_t ss, std::size_t es, int states, std::size_t len, N ninf) {
     out.resize(static_cast<std::size_t>(states) * len);
@@ -1023,6 +1023,8 @@ struct BandScratch {
     std::vector<unsigned char> ar, b, codes;
     std::vector<T> rows;
     std::vector<double> g;
+    // kept between a batch's calls (nw_pooled_scratch) unless the code table grew large
+    bool pool_keep() const noexcept { return codes.capacity() <= (std::size_t(32) << 20); }
 };
 
 template <class T>
@@ -1130,7 +1132,7 @@ int band_run(BandReq& q, double& score) {
     }
 
 
-    static thread_local BandScratch<T> sc;
+    BandScratch<T>& sc = nw_pooled_scratch<BandScratch<T>>();
     const T* blk = static_cast<const T*>(q.blk);
     const std::size_t N = static_cast<std::size_t>(q.nalpha);
     // Letter counts; the codes, A reversed, both padded by a vector (64 lanes at most).
