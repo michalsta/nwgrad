@@ -1233,6 +1233,16 @@ template <class T> constexpr int kUnitMinLen(bool path, int level) {
     }
 #endif
     (void)level;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    // NEON, measured 2026-12-29 (spot, M1, macOS; DNA 0 / -1 / 1, 10 % substituted + 6 % indel,
+    // one thread; tier / the shared fill, int16 / int32 / float32 / double alike): paths L60
+    // 0.72, L100 1.06, L130 1.33, L160 1.58, L200 1.94; scores L60 0.88, L100 1.55, L130
+    // 2.4-2.6, L160 2.3-3.0.  int64 (no int16 groups for it): scores L60 1.84, paths 1.24.
+    // AVX2's row (180 / 140) left L100-L160 integer pairs on the shared fill at 0.39-0.75 of
+    // the tier.
+    if (std::is_same_v<T, std::int64_t>) return 60;
+    return path ? 95 : 75;
+#else
     // float32 / double take int16's row (2026-12-29): a unit-cost problem has integral
     // parameters, so since the float route its shared fill is the int16 one.  Their own rows
     // (80 / 60 and 45 / 40) dated from float lanes; with them the plan kept L45-L180 pairs
@@ -1241,6 +1251,7 @@ template <class T> constexpr int kUnitMinLen(bool path, int level) {
     // (score-only L130: 8020 Mcell/s against the shared fill's 18170).
     if (std::is_same_v<T, std::int64_t>) return path ? 130 : 120;
     return path ? 180 : 140;
+#endif
 }
 // The floor for a pair that runs its OWN fill anyway (Aligner::band_call_: a standalone
 // pair, fill "striped", a pair no shared group took).  There the alternative is the
@@ -1248,14 +1259,18 @@ template <class T> constexpr int kUnitMinLen(bool path, int level) {
 // 0 / -1 / 1, 10 % substituted + 6 % indel, tier / own fill, every type alike: score-only
 // L12 1.33-1.35, L20 1.45, L30 1.43, L45 1.62, L64 1.77, L100 2.0; paths L12 1.14-1.20 (int16
 // 0.67), L20 1.62-1.66 (int16 0.98), L30 2.3 (int16 1.37), L45 3.4 (2.05), L64 1.6-1.7,
-// L100 1.7-2.0.  The SSE levels keep the plan's row (unmeasured apart from it).
+// L100 1.7-2.0.  NEON (spot, the same sweep): scores L12 1.26-1.87, L20 1.41-1.80, L30
+// 1.57-1.93, L45 1.66-2.32, L64 2.07-2.80, L100 2.7-3.7; paths L12 1.07 (int16) and 1.33-1.47,
+// L20 1.43-1.78, L30 2.25-2.54, L45 3.5-3.7, L64 2.1-2.3, L100 2.5-2.7: 12 for both.
+// The SSE levels keep the plan's row (unmeasured apart from it).
 template <class T> constexpr int kUnitOwnMinLen(bool path, int level) {
 #if !(defined(__aarch64__) || defined(_M_ARM64))
     if (level == static_cast<int>(SimdLevel::Baseline) || level == static_cast<int>(SimdLevel::Sse4))
         return kUnitMinLen<T>(path, level);
     return path ? 24 : 12;
 #else
-    return kUnitMinLen<T>(path, level);
+    (void)path; (void)level;
+    return 12;
 #endif
 }
 template <class T> inline int unit_min_len(bool path, int level) noexcept {

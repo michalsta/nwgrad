@@ -447,13 +447,13 @@ def test_unit_cost_policy_and_threads():
     E._band_stats(True, True)
     got = run("SeqPairBatchInt32", A, B, p, "linear", threads=4)
     # the tier's floor for a pair on its own fill (run() sets fill "striped";
-    # kUnitOwnMinLen: score-only 12 at AVX2 / AVX-512, the plan's floor elsewhere: int32
-    # 125 at the SSE levels, 140 on AArch64), below band_min_len's 300
+    # kUnitOwnMinLen: score-only 12 at AVX2 / AVX-512 / NEON, the plan's floor at the SSE
+    # levels: int32 125), below band_min_len's 300
     # (by the level the batch runs at: the suite's forced backend, else the CPU's best)
     import conftest
     level = conftest._current_backend
     if level in (None, "auto"): level = nwgrad.simd_isa()
-    floor = 125 if level in ("sse2", "sse4") else 12 if level in ("avx2", "avx512") else 140
+    floor = 125 if level in ("sse2", "sse4") else 12
     n_long = sum(min(len(x), len(y)) >= floor for x, y in zip(A, B))
     assert 0 < n_long < len(A)
     assert E._band_stats()[7] == n_long and E._band_stats()[2] == 0
