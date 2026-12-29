@@ -1042,7 +1042,10 @@ struct Aligner {
     }
     // Whether the last Viterbi run took the Grid traceback (tests: Grid falls back to
     // Pointers silently where it does not apply, with the same result).
-    bool ran_grid() const noexcept { return grid_; }
+    // (a narrowed run's walked tables are held in Grid's form, grid_ set, but are no Grid
+    // run: narrow_viterbi_ marks them in grid_end_i_, which only the Grid fills read)
+    static constexpr int kWalkedNotGrid = -2;
+    bool ran_grid() const noexcept { return grid_ && grid_end_i_ != kWalkedNotGrid; }
     // Tests: Grid's base-block size (cells; blocks above it are gridded again) and its fill
     // (min_seg: the striped block from that many segments, 1 = always, -1 = the scalar block).
     void set_grid_base(long long cells, int min_seg) noexcept { grid_base_cells_ = cells; grid_base_min_seg_ = min_seg; }
@@ -1882,7 +1885,7 @@ struct Aligner {
                 na.hard_path_and_guide(sc.buf, hops_, i0, j0, nullptr);
                 pointers_ = false; dense_ = false; tables_striped_ = false;
                 hirschberg_ = true; grid_ = true;
-                grid_end_ = best_j_; grid_end_i_ = -1; grid_empty_ = false;
+                grid_end_ = best_j_; grid_end_i_ = kWalkedNotGrid; grid_empty_ = false;
                 hb_start_i_ = i0; hb_start_j_ = j0;
                 ++nw_narrow_path_runs;
                 if (NarrowScoresStats& st = narrow_scores_stats(); st.on.load(std::memory_order_relaxed))
