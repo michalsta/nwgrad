@@ -1722,7 +1722,7 @@ struct Aligner {
             const int backend = (backend_ == kBackendAuto) ? global_default_backend() : backend_;
             if (backend == kBackendScalar) return false;
             struct Scratch { Aligner<GM, AM, AlignBand::Full, N> al; DpBufferT<N> buf; std::vector<N> blk, gaps; };
-            static thread_local Scratch sc;
+            Scratch& sc = nw_pooled_scratch<Scratch>();   // (kept across a batch's calls)
             NwIntBound<N> nb;
             const N* nblk = nullptr;
             if constexpr (kFloatN) {

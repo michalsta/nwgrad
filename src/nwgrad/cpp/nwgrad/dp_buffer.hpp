@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <new>
 #include <vector>
+#include <mutex>
 
 #include "scalar_traits.hpp"
 #if __has_include(<unistd.h>)
@@ -482,3 +483,41 @@ inline TableLines table_lines(std::size_t R) {
 // The default (and, for the soft path, only) buffer type.  Aliasing rather than
 // renaming keeps every existing `DpBuffer` reference and the double build untouched.
 using DpBuffer = DpBufferT<double>;
+
+// Per-thread scratch that outlives its thread.  A batch call's workers are fresh threads,
+// so a plain `static thread_local` scratch is built, page-faulted and freed again on every
+// call: nighthaven, protein L400 affine Global paths, 6 threads, int32 narrowed onto the
+// int16 Scores fill (three int16 tables a pair in the scratch) ran 8300 Mcell/s against the
+// int16 class's 20700, whose tables live in the batch's pooled Work.  Here a thread leases
+// its scratch from a process-wide pool and hands it back when it exits; the next call's
+// workers find it warm.  The pool is never destroyed (threads may outlive static
+// destruction) and holds at most as many objects as threads ever ran at once.
+template <class S>
+struct NwScratchPool {
+    static NwScratchPool& get() { static NwScratchPool* p = new NwScratchPool; return *p; }
+    S* take() {
+        {
+            std::lock_guard<std::mutex> g(m_);
+            if (!free_.empty()) { S* s = free_.back(); free_.pop_back(); return s; }
+        }
+        return new S;
+    }
+    void put(S* s) noexcept {
+        try { std::lock_guard<std::mutex> g(m_); free_.push_back(s); }
+        catch (...) { delete s; }
+    }
+private:
+    std::mutex m_;
+    std::vector<S*> free_;
+};
+template <class S>
+struct NwScratchLease {
+    S* p = nullptr;
+    ~NwScratchLease() { if (p) NwScratchPool<S>::get().put(p); }
+    S& get() { if (!p) p = NwScratchPool<S>::get().take(); return *p; }
+};
+template <class S>
+inline S& nw_pooled_scratch() {
+    static thread_local NwScratchLease<S> l;
+    return l.get();
+}
