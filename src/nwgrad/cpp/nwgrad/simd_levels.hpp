@@ -1249,7 +1249,7 @@ template <class T> constexpr int kUnitMinLen(bool path, int level) {
     // 2.4-2.6, L160 2.3-3.0.  int64 (no int16 groups for it): scores L60 1.84, paths 1.24.
     // AVX2's row (180 / 140) left L100-L160 integer pairs on the shared fill at 0.39-0.75 of
     // the tier.
-    if (std::is_same_v<T, std::int64_t>) return 60;
+    if (std::is_same_v<T, std::int64_t>) return path ? 50 : 30;   // tier / shared: scores L40 1.20, L60 1.84; paths L40 0.90, L60 1.23
     return path ? 95 : 75;
 #else
     // float32 / double take int16's row (2026-12-29): a unit-cost problem has integral
