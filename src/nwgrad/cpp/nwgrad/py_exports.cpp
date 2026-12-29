@@ -1815,6 +1815,13 @@ NB_MODULE(nwgrad_ext, m) {
               else set_gate_override(g, v);
           }, nb::arg("name"), nb::arg("value"));
     m.def("_gate_off_value", []() { return kGateOff; });
+    // The inter-pair affine table fill's layout (tests, A/B): 0 three tables, 1 the rule,
+    // 2 one table, -1 back to NWGRAD_INTER_ONE_TABLE's; returns the setting in force before.
+    m.def("_inter_one_table", [](int mode) {
+        const int before = inter_one_table_setting();
+        if (mode >= -1 && mode <= 2) inter_one_table_mode().store(mode);
+        return before;
+    }, nb::arg("mode") = -2);
     // The adaptive band's counters (tests, sweeps): (tried, proved, declined, band fills,
     // band cells, the table cells of the problems tried, the last proved half-width, the
     // problems the unit-cost tier scored).

@@ -533,3 +533,97 @@ def test_protein_interpair(prec, gm, mode, grad, level):
     if len(out[0]) > 4:
         assert np.array_equal(out[0][4], out[1][4])
         assert out[0][5] == out[1][5]
+
+
+@pytest.fixture(params=[0, 2, -1], ids=["three_tables", "one_table", "rule"])
+def table_layout(request):
+    """The inter-pair affine table fill's layout, forced for a test (0 / 2) or left to the
+    rule (-1): M, X, Y in three tables or in one."""
+    from nwgrad import nwgrad_ext
+    nwgrad_ext._inter_one_table(request.param)
+    yield request.param
+    nwgrad_ext._inter_one_table(-1)
+
+
+
+@pytest.mark.parametrize("prec", ["double", "float32"])
+@pytest.mark.parametrize("mode", ["global", "local", "glocal"])
+@pytest.mark.parametrize("traceback", ["scores", "pointers"])
+def test_one_worker_alternates_shared_and_own_table_fills(prec, mode, traceback, table_layout):
+    """The shared affine fill keeps M, X and Y in one table, which the buffer's X and Y
+    tables alias while a group is walked.  A pair's own fill on the same worker's buffer
+    right after a group (the striped Scores tables, a banded step's row-major ones) must
+    get its own three tables back, and the next group must take the one table again."""
+    from nwgrad import _tuning
+    rng = np.random.default_rng(91)
+    A, B = [], []
+    for k in range(120):
+        lo, hi = ((12, 34) if k % 3 else (150, 190))      # two short pairs, then a long one
+        A.append("".join(rng.choice(list(DNA), int(rng.integers(lo, hi)))))
+        B.append("".join(rng.choice(list(DNA), int(rng.integers(lo, hi)))))
+    p = _params("ties")
+    bcls = _CLS[prec][0]
+    out = []
+    try:
+        _tuning.set_gate("inter_group_bytes", 256 * 1024)   # the long pairs run their own fills
+        for fill in ("striped", "interpair"):
+            b = bcls(A, B, p, n_threads=1, traceback=traceback, gap_model="affine", mode=mode,
+                     grad_mode="hard")
+            b.fill = fill
+            if fill == "interpair":
+                shared, own = b._inter_plan()[:2]
+                assert shared > 0 and own > 0, (shared, own)
+            res = []
+            for _ in range(2):                              # the second call reuses the buffers
+                b.score_and_grad(keep_paths=True)
+                res.append((np.array(b.scores()), *b.grads(), b.cigars(),
+                            [list(b[i].guide_j) for i in range(len(b))]))
+            b.banded_grad(3)
+            res.append((np.array(b.scores()), *b.grads()))
+            b.score_and_grad()
+            res.append((np.array(b.scores()), *b.grads()))
+            out.append(res)
+    finally:
+        _tuning.set_gate("inter_group_bytes", "default")
+    for x, y in zip(out[0], out[1]):
+        for u, v in zip(x, y):
+            if isinstance(u, list):
+                assert u == v
+            else:
+                assert np.array_equal(u, v)
+
+
+@pytest.mark.parametrize("prec", ["double", "float32"])
+@pytest.mark.parametrize("mode", ["global", "local", "glocal"])
+@pytest.mark.parametrize("ragged", [False, True])
+def test_rows_at_page_multiples(prec, mode, ragged, table_layout):
+    """B lengths that put a group's rows at or just past a multiple of 4096 bytes, at 48, 96
+    and 192 bytes a cell and at a third of those (and their neighbours): where the tables'
+    stagger is chosen by the row's bytes, and where the row above sits at the same offset in
+    its page.  Groups of one B length and ragged ones, every level, each table layout: the
+    same as the own fills, banded steps included."""
+    rng = np.random.default_rng(92)
+    hits = [20, 21, 22, 41, 42, 43, 44, 63, 64, 84, 85, 86, 90, 106, 127, 128, 170, 171]
+    A, B = [], []
+    for n in hits:
+        for _ in range(17):
+            nb = n - int(rng.integers(0, 3)) if ragged else n
+            A.append("".join(rng.choice(list(DNA), int(rng.integers(8, 40)))))
+            B.append("".join(rng.choice(list(DNA), nb)))
+    p = _params("ties")
+    for level in [l for l in nwgrad.available_isa_levels() if l != "scalar_fallback"]:
+        out = []
+        for fill in ("striped", "interpair"):
+            b = _CLS[prec][0](A, B, p, n_threads=2, traceback="pointers", gap_model="affine",
+                              mode=mode, grad_mode="hard", kernel=level)
+            b.fill = fill
+            b.score_and_grad(keep_paths=True)
+            res = [np.array(b.scores()), *b.grads(), b.cigars()]
+            b.banded_grad(4)
+            res += [np.array(b.scores()), *b.grads()]
+            out.append(res)
+        for u, v in zip(*out):
+            if isinstance(u, list):
+                assert u == v, level
+            else:
+                assert np.array_equal(u, v), level

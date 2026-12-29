@@ -1351,7 +1351,7 @@ private:
                         }
                         job.tr = tj.data();
                     }
-                    wire_inter_tables_(job, buf, static_cast<size_t>(n + 1) * W);
+                    wire_inter_rows_(job, buf, static_cast<size_t>(n + 1) * W);
                     job.best = best.data();
                     run_inter_score_(K, job);
                     for (size_t l = 0; l < real; ++l) scores[elig[s + l]] = static_cast<double>(best[l]);
@@ -1386,7 +1386,7 @@ private:
                 job.tr = tj.data();
             }
             set_inter_params_(job, params, blkT);
-            wire_inter_tables_(job, buf, static_cast<size_t>(M + 1) * (n + 1) * W);
+            wire_inter_tables_(job, buf, M, n, static_cast<size_t>(W), one_table_max_(K));
             job.best = best.data(); job.best_i = bi.data(); job.best_j = bj.data();
             if constexpr (AB == AlignBand::GuideBanded) {
                 job.blo = blo.data(); job.bhi = bhi.data();
@@ -2708,7 +2708,7 @@ private:
     // kernels' inputs must be exactly what each pair's own fill would use.
     //   cast_block_:        the substitution block in T, as the own fill rounds it (blkT_)
     //   set_inter_params_:  block, alphabet size, the four penalties in T, gap model
-    //   wire_inter_tables_: size the shared tables (H for linear, VM/VX/VY for affine) to
+    //   wire_inter_tables_ / wire_inter_rows_: size the shared tables or rows (H for linear, VM/VX/VY for affine) to
     //                       `sz` cells per table and point the job at them
     //   run_inter_fill_:    the kernel of this precision
     // (The whole matrix stack: a tracked lane reads its stacked row.)
@@ -2827,9 +2827,53 @@ private:
         set_inter_params_(job, params_->p, blkT);
         if (pp) job.blk = pp;
     }
-    static void wire_inter_tables_(InterJobT<T>& job, DpBuffer& buf, size_t sz) {
+    // A table fill's tables for a group of W lanes, M + 1 rows of n + 1 cells.  Affine has
+    // two layouts, both in buf.VM's allocation with buf.VX / buf.VY aliasing it
+    // (PlacedVec::alias): ONE table of three vectors a cell (VX, VY one and two vectors on;
+    // adopt_interleaved then indexes cells at 3 W) where the table is within one_max bytes
+    // (inter_one_table_max_bytes, simd_levels.hpp), else three tables one after another.
+    // Not for a score kernel's rows: wire_inter_rows_.
+    template <class TT>
+    static void wire_inter_tables_(InterJobT<TT>& job, DpBufferT<TT>& buf, int M, int n, size_t W, size_t one_max) {
+        const size_t sz = static_cast<size_t>(M + 1) * (static_cast<size_t>(n) + 1) * W;
         if constexpr (GM == GapModel::Linear) {
             // Linear's one table rides in the H slot (adopt_interleaved reads buf.H).
+            (void)one_max;
+            if (buf.H.size() < sz) buf.H.resize(sz);
+            job.VM = buf.H.data();
+        } else {
+            const bool one = 3 * sz * sizeof(TT) <= one_max;
+            buf.inter_one = one; job.one = one;
+            if (one) {
+                if (buf.VM.size() < 3 * sz) buf.VM.resize(3 * sz, false);
+                buf.VX.alias(buf.VM.data() + W); buf.VY.alias(buf.VM.data() + 2 * W);
+            } else {
+                // Three tables, in the SAME allocation as the one table: a worker whose
+                // groups take both layouts in turn then warms one block of memory, not two
+                // -- with separate VX / VY buffers the shared fill of groups around the
+                // layout's limit ran at 15000 Mcell/s where either layout alone ran 21000-
+                // 26000 (nighthaven, 6 threads, L130-L150).  The tables sit staggered in
+                // their pages (inter_table_stagger): three store streams at ONE page offset
+                // is the placement that was slow on Alder Lake and on Piledriver (three
+                // page-aligned mappings: 1000 Mcell/s against 1360 for the same tables
+                // staggered on the heap).
+                const size_t r = (sz * sizeof(TT)) % 4096;
+                const size_t d = inter_table_stagger((static_cast<size_t>(n) + 1) * W * sizeof(TT));
+                const size_t g = ((d + 4096 - r) % 4096) / sizeof(TT);   // elements; whole vectors
+                const size_t ox = sz + g, oy = 2 * (sz + g);
+                if (buf.VM.size() < oy + sz) buf.VM.resize(oy + sz, false);
+                buf.VX.alias(buf.VM.data() + ox); buf.VY.alias(buf.VM.data() + oy);
+            }
+            job.VM = buf.VM.data(); job.VX = buf.VX.data(); job.VY = buf.VY.data();
+        }
+    }
+    // The largest group table the one-table layout takes in this batch's calls.
+    size_t one_table_max_(const LevelKernels& K) const noexcept {
+        return inter_one_table_max_bytes(s_.n_threads, threads_share_cores(s_.n_threads), K.level);
+    }
+    // The inter-pair score kernels' rows (one row a table: three separate rows for affine).
+    static void wire_inter_rows_(InterJobT<T>& job, DpBuffer& buf, size_t sz) {
+        if constexpr (GM == GapModel::Linear) {
             if (buf.H.size() < sz) buf.H.resize(sz);
             job.VM = buf.H.data();
         } else {
@@ -3533,7 +3577,7 @@ private:
                 }
                 if (!skip_fill) {
                     block_for_(job, blkT);
-                    wire_inter_tables_(job, buf, static_cast<size_t>(M + 1) * (n + 1) * W);
+                    wire_inter_tables_(job, buf, M, n, static_cast<size_t>(W), one_table_max_(K));
                     job.best = best.data(); job.best_i = bi.data(); job.best_j = bj.data();
                     run_inter_fill_(K, job);
                 }
@@ -3751,7 +3795,7 @@ private:
                 job.align_mode = (AM == AlignMode::Local) ? 1 : (AM == AlignMode::Glocal ? 2 : 0);
                 if (tracked_) job.tr = w.tjobs.data();
                 block_for_(job, blkT);   // affine: this path runs for affine only
-                wire_inter_tables_(job, w.buf, static_cast<size_t>(M + 1) * (n + 1) * W);
+                wire_inter_tables_(job, w.buf, M, n, static_cast<size_t>(W), one_table_max_(K));
                 job.best = best.data(); job.best_i = bi.data(); job.best_j = bj.data();
                 job.blo = blo.data(); job.bhi = bhi.data();
                 job.ulo = ulo.data(); job.uhi = uhi.data();
@@ -3823,14 +3867,7 @@ private:
             NarrowLanes& L = w.nw.nl;
             InterJobT<NI> job;
             narrow_job_(PL, s, e, W, L, job);
-            const size_t sz = static_cast<size_t>(L.M + 1) * (L.n + 1) * W;
-            if constexpr (GM == GapModel::Linear) {
-                if (w.nw.nbuf.H.size() < sz) w.nw.nbuf.H.resize(sz);
-                job.VM = w.nw.nbuf.H.data();
-            } else {
-                for (auto* v : {&w.nw.nbuf.VM, &w.nw.nbuf.VX, &w.nw.nbuf.VY}) if (v->size() < sz) v->resize(sz);
-                job.VM = w.nw.nbuf.VM.data(); job.VX = w.nw.nbuf.VX.data(); job.VY = w.nw.nbuf.VY.data();
-            }
+            wire_inter_tables_(job, w.nw.nbuf, L.M, L.n, static_cast<size_t>(W), one_table_max_(K));
             job.best = L.best.data(); job.best_i = L.bi.data(); job.best_j = L.bj.data();
             K.template of<NI>().inter_fill(job);
             if constexpr (kFloatNarrow)
@@ -4008,7 +4045,7 @@ private:
                     job.tr = w.tjobs.data();
                 }
                 block_for_(job, blkT);
-                wire_inter_tables_(job, w.buf, static_cast<size_t>(n + 1) * W);
+                wire_inter_rows_(job, w.buf, static_cast<size_t>(n + 1) * W);
                 job.best = best.data();
                 run_inter_score_(K, job);
                 for (size_t l = 0; l < real; ++l) {

@@ -681,22 +681,49 @@ several threads.
   float32 score-only batches: the own fill beats the 4-lane float groups from L60 (0.28-0.39
   at L200-L300); (2) would answer it. (4) int64 with wide parameters gained 1.36-1.43 from the
   band's int32 lanes there; nothing else moved against main.
-- **The two-state launches of short inter-pair fills on nighthaven** (2026-12-27; the "bimodal
-  L100 cells" of the fleet maps).  DNA L60-L120 int16 Global affine paths, one thread: a
-  process runs at 5000 or at 3900-4000 Mcell/s (L60: 4320 / 3680, about half of the launches
-  each), and keeps its state for its lifetime, whatever batches it builds.  Every build
-  since at least 2026-12-20 does it.  NOT the cause, each tested: OpenBLAS threads (pinned to
-  1); address randomization and the hash seed (`setarch -R`, PYTHONHASHSEED=0, the same heap
-  padding: still either state from one launch to the next, so no virtual address decides
-  it); the core (pinned to each: both states on one core); a busy sibling (the host was
-  idle); the tables' size against the L2 (the same at L60, 360 KB); 4 KB pages (tables in
-  huge pages: 5340 / 4140).  Signature of the slow state (perf, the whole process):
-  instructions equal, cycles +17 %, backend-bound; `exe_activity.bound_on_stores` 2x,
-  `l2_rqsts.demand_data_rd_hit` +30 %, load STLB hits +20 %; no more 4 KB aliases, machine
-  clears, L2 misses or page walks.  The extra samples sit on the three table stores of
-  `inter_fill_affine`'s column loop.  What is left is physical placement or a per-process
-  kernel state; unexplained.  It makes one launch in four read 0.78 on these cells: judge
-  them on several launches, never one.
+- **After the two-layout inter-pair affine fill** (AGENTS.md, "Two layouts for the
+  inter-pair affine fill", 2026-12-28; one table inside the cache, which ended the
+  two-state launches of the short affine path and gradient cells on nighthaven, three
+  staggered tables past it):
+  - **Re-measure the shared-fill gates inside the cache.** The budgets were set against the
+    three-table fill.  `tools/gate_sweep_paths.py` on the new build (nighthaven AVX2, affine
+    paths, default against the better of shared-with-no-budget and own):
+    - one thread, DNA Global: the shared fill is 1.27-1.30 of the own fill at L160-L200 and
+      1.04 at L250-L300 (0.94-0.95 at L400), while int16 groups stop at 2560 KiB
+      (`kSmallI16GroupKb`, the one-thread Global rule in `inter_pair_fits`) and floating
+      pairs leave at 150 / 200 rows because their own fill is Grid (`grid_float_min_rows`
+      through `hb_splits` in `inter_eligible_`): the default loses 1.07-1.29 there.  The
+      Grid floor also decides own Pointers against own Grid, so planning needs a floor of
+      its own.
+    - 6 threads, DNA Global L150-L170: the budget still shares part of the pairs where the
+      own fill wins (default 1.13-1.31 from the better arm; main the same); protein
+      Global L110-L120: shared wins 1.04-1.15 and the budget ends at ~L112.
+    - 12 threads (two a core), DNA L110-L130: the 9/16 budget shares 90 / 49 / 11 % of the
+      pairs where the own fill wins (default 1.06-1.49; main the same).
+  - **The layout rule on AVX-512 and NEON**: `NWGRAD_INTER_ONE_TABLE=0` / `2` against the
+    default on solace and spot, 1 thread and all, L60-L300 (AVX-512 takes AVX2's rule
+    unmeasured; AArch64 keeps three tables, now staggered: is one table a win on the M1,
+    and is the stagger neutral?).  `kOneTableTotalBytes` (9 MiB) is half of nighthaven's
+    L3; a host with another L3 a core wants its own, and a rule that knew the batch's
+    largest group could come closer to the cliff than a fixed margin does.
+  - The other three-table writers were checked and have no two states on Alder Lake (12
+    launches each, nighthaven: the striped Scores kernel as int16 `auto`'s own fill, Global
+    L100 3523-3602, Local L150 3339-3366, Global L250 5585-5736; `traceback="scores"`
+    float32 Global L100 1336-1358, double Local L150 916-931).  Their rows are a pair's, a
+    few hundred bytes to a few KB, not W pairs'.  The row-wise banded kernel: not measured.
+  - **Why the L1 prefetcher stops** on Alder Lake when three streams are written in
+    lockstep at one page offset, for the life of a process or until some system call, is
+    not known (its tables are indexed by instruction address and shared with the kernel;
+    reading MSR 0x1A4 in both states needs root).  The one remaining sign of it: at L300,
+    where a group's table is past the L2, one launch in eight still reads 10 % low.
+  - **Piledriver: the own linear fill halves at L255-L256** (found beside this work,
+    wloczykij, sse4, exact lengths, Global paths, Mcell/s: int16 L250 3175, L254 2945, L255
+    1760, L256 1725, L260 2690; float32 the same).  A row of the striped H table is 4096 B
+    there; `table_spread()` pads that stride on a narrow L1, so either the padding is not
+    reaching this fill or the walk is the one that suffers.  Not looked into.
+  - Dropped on the way, kept as local branches: a software prefetch of the three tables'
+    rows (`perf/inter-prefetch`) and of the one table's store stream
+    (`proto/one-table-pf`).
 - **Huge pages for the inter-pair tables** (prototype, branch `proto/hugepage-small`,
   `NWGRAD_HUGEPAGE=1 NWGRAD_HUGEPAGE_MIN_KB=128`): the same cell's fast state 5000 -> 5340
   (+6.5 %; a heap on huge pages via glibc tunables: 5540).  Load STLB hits are 4e7 a run

@@ -88,9 +88,19 @@ void batch_case(const std::string& alpha, GapModel gm, AlignMode am, GradMode gd
         }
 }
 
+// The affine table fill's layout forced for a scope: 0 three tables, 2 one table, -1 the
+// rule (inter_one_table_max_bytes).
+struct TableLayout {
+    explicit TableLayout(int m) { inter_one_table_mode().store(m); }
+    ~TableLayout() { inter_one_table_mode().store(-1); }
+};
+
 }  // namespace
 
 TEST_CASE("interpair: SeqPairBatch matches each pair's own fill", "[interpair]") {
+  for (int layout : {0, 2, -1}) {
+    const TableLayout forced(layout);
+    CAPTURE(layout);
     const std::string DNA = "ACGT", AA = "ACDEFGHIKLMNPQRSTVWY";
     uint64_t seed = 101;
     for (const std::string* alpha : {&DNA, &AA})
@@ -106,9 +116,13 @@ TEST_CASE("interpair: SeqPairBatch matches each pair's own fill", "[interpair]")
                         batch_case<float>(*alpha, gm, am, gd, ++seed, 3);
                     }
                 }
+  }
 }
 
 TEST_CASE("interpair: SeqPairBatch::align matches its own path", "[interpair]") {
+  for (int layout : {0, 2, -1}) {
+    const TableLayout forced(layout);
+    CAPTURE(layout);
     const std::string DNA = "ACGT", AA = "ACDEFGHIKLMNPQRSTVWY";
     uint64_t seed = 301;
     for (const std::string* alpha : {&DNA, &AA})
@@ -129,4 +143,5 @@ TEST_CASE("interpair: SeqPairBatch::align matches its own path", "[interpair]") 
                         else REQUIRE(r0.scores[i] == Approx(r1.scores[i]).epsilon(1e-11).margin(1e-11));
                     }
                 }
+  }
 }

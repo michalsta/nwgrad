@@ -113,14 +113,60 @@ using BVec = std::vector<unsigned char, AlignedAllocator<unsigned char>>;
 // meant a memmove of the largest size the buffer ever had (after one inter-pair group, W
 // pairs' tables) before every fill.  wloczykij, int16 DNA L185 Scores own fills with 4 % of
 // the batch in shared groups: 1.5-1.7x the time of the same fills with none.
+// The inter-pair affine fill stores row i of its tables while it loads row i - 1, and the
+// loads of the iterations ahead issue before the stores they follow have their addresses:
+// where a store sits a multiple of 4096 B, or up to ~1 KB more, past a load, the load waits
+// on it.  Measured on a Piledriver with M, X and Y in one table (a row three times the
+// bytes; int16 at sse4, 48 B a cell): exact L84-L90 and L170, rows 4080-4368 and 8208 B,
+// 1075-1205 Mcell/s against 1280-1360 with the row padded 1024 B past the multiple.  The
+// rows are not padded (it is up to a quarter more memory on a three-table row, where
+// memory is what limits the fill: nighthaven, 12 threads, DNA L100-L130, 0.74-0.94); the
+// three tables' stagger is chosen by these distances.
+inline constexpr std::size_t kInterStrideLo = 128, kInterStrideHi = 1024;
+// The three-table layout of the same fill: the bytes d between the tables' offsets in their
+// pages (X at d, Y at 2 d past M's; BatchEngine::wire_inter_tables_).  The fill stores row
+// i of the three while it loads row i - 1 of the three, so a store in table b sits
+// row_bytes + (b - a) d past a load in table a: d is the multiple of 64 (every vector
+// width stays aligned) nearest a third of a page that keeps all of row_bytes +- d and
+// row_bytes +- 2 d at least 256 B clear of those distances (the clearest, where none
+// does), with the tables at least 256 B apart in the page.  A fixed 1344 B cost a Piledriver 11 % where a row was 1360 B (int16 at sse4,
+// exact L84: 1181 Mcell/s against 1331).
+inline constexpr std::size_t inter_table_stagger(std::size_t row_bytes) noexcept {
+    const auto room = [](std::size_t x) noexcept -> std::size_t {
+        x %= 4096;
+        if (x < kInterStrideHi || x >= 4096 - kInterStrideLo) return 0;
+        return std::min(x - kInterStrideHi, 4096 - kInterStrideLo - x) + 1;
+    };
+    std::size_t best = 21 * 64, best_room = 0;
+    for (std::size_t d = 256; d <= 4096 - 256; d += 64) {
+        const std::size_t d2 = (2 * d) % 4096;
+        if (d2 < 256 || d2 > 4096 - 256) continue;
+        const std::size_t m = std::min(std::min(room(row_bytes + d), room(row_bytes + 4096 - d)),
+                                       std::min(room(row_bytes + d2), room(row_bytes + 4096 - d2)));
+        // (256 B of room is enough: among such, the d nearest a third of a page)
+        const std::size_t q = std::min<std::size_t>(m, 256);
+        const std::size_t off = d > 1344 ? d - 1344 : 1344 - d, boff = best > 1344 ? best - 1344 : 1344 - best;
+        if (q > best_room || (q == best_room && q > 0 && off < boff)) { best_room = q; best = d; }
+    }
+    return best;
+}
+
 template <class T>
 class PlacedVec {
 public:
     using value_type = T;
+    PlacedVec() = default;
+    PlacedVec(const PlacedVec& o) : v_(o.v_), off_(o.off_), n_(o.alias_ ? 0 : o.n_), line_(o.line_) { p_ = v_.data() + off_; }
+    PlacedVec& operator=(const PlacedVec& o) {
+        if (this != &o) { v_ = o.v_; off_ = o.off_; n_ = o.alias_ ? 0 : o.n_; line_ = o.line_; alias_ = false; p_ = v_.data() + off_; }
+        return *this;
+    }
+    PlacedVec(PlacedVec&&) noexcept = default;
+    PlacedVec& operator=(PlacedVec&&) noexcept = default;
     void place(int line) noexcept { line_ = line; }
     void resize(std::size_t n, bool keep = true) {
         const std::size_t slack = line_ < 0 ? 0 : 4096 / sizeof(T);
-        const std::size_t old_off = off_, old_n = n_;
+        const std::size_t old_off = off_, old_n = alias_ ? 0 : n_;
         if (v_.size() < n + slack) v_.resize(n + slack);
         std::size_t off = 0;
         if (line_ >= 0) {
@@ -129,24 +175,30 @@ public:
         }
         if (keep && off != old_off && old_n)
             std::memmove(v_.data() + off, v_.data() + old_off, old_n * sizeof(T));
-        off_ = off; n_ = n;
+        off_ = off; n_ = n; alias_ = false; p_ = v_.data() + off_;
     }
+    // Read and write through another table's memory (the one-table inter-pair fill).  It
+    // owns nothing there: size() is 0 while aliased, so the next user's "resize if too
+    // small" gives it back its own storage, and a copy does not carry the alias.
+    void alias(T* p) noexcept { p_ = p; n_ = 0; alias_ = true; }
     std::size_t size() const noexcept { return n_; }
     bool empty() const noexcept { return n_ == 0; }
-    T* data() noexcept { return v_.data() + off_; }
-    const T* data() const noexcept { return v_.data() + off_; }
-    T& operator[](std::size_t k) noexcept { return v_[off_ + k]; }
-    const T& operator[](std::size_t k) const noexcept { return v_[off_ + k]; }
+    T* data() noexcept { return p_; }
+    const T* data() const noexcept { return p_; }
+    T& operator[](std::size_t k) noexcept { return p_[k]; }
+    const T& operator[](std::size_t k) const noexcept { return p_[k]; }
     T* begin() noexcept { return data(); }
     T* end() noexcept { return data() + n_; }
     const T* begin() const noexcept { return data(); }
     const T* end() const noexcept { return data() + n_; }
-    void clear() noexcept { v_.clear(); off_ = 0; n_ = 0; }
-    void shrink_to_fit() { v_.shrink_to_fit(); }
+    void clear() noexcept { v_.clear(); off_ = 0; n_ = 0; alias_ = false; p_ = nullptr; }
+    void shrink_to_fit() { v_.shrink_to_fit(); if (!alias_) p_ = v_.data() + off_; }
 private:
     std::vector<T, AlignedAllocator<T>> v_;
+    T* p_ = nullptr;
     std::size_t off_ = 0, n_ = 0;
     int line_ = -1;
+    bool alias_ = false;
 };
 
 
@@ -170,6 +222,11 @@ struct DpBufferT {
 
     TVec H;                        // linear viterbi
     PlacedVec<T> VM, VX, VY;       // affine viterbi (placed by the striped Scores kernel)
+    // The inter-pair affine fill's last wiring kept M, X and Y in ONE table: three vectors a
+    // cell in VM, with VX / VY reading the same memory one and two vectors on
+    // (PlacedVec::alias), so every reader still indexes three tables (Aligner::cell_index
+    // at 3 W elements a cell).  inter_one_table_max_bytes (simd_levels.hpp) decides.
+    bool inter_one = false;
     DVec F, B;                     // linear forward-backward   (always double)
     DVec FM, FX, FY, BM, BX, BY;  // affine forward-backward   (always double)
 

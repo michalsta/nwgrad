@@ -591,7 +591,8 @@ struct InterJobT {
     T go_a, ge_a, go_b, ge_b;
     int align_mode;                  // 0 = Global, 1 = Local, 2 = Glocal (row 0 a free start)
     int linear;                      // 1 = linear gaps: H in VM only (go_*, VX, VY unused)
-    T* VM; T* VX; T* VY;             // (M+1)*(n+1)*W each
+    T* VM; T* VX; T* VY;             // (M+1)*(n+1)*W each (affine table fill: one table, VX = VM + W, VY = VM + 2W)
+    int one = 0;      // affine table fill: 1 = M, X, Y in ONE table, three vectors a cell (VX = VM + 1 vector, VY = VM + 2)
     T* best; int* best_i; int* best_j;   // W each, Local only
     // GuideBanded (nullptr = Full): each lane around its own guide, its tables bit-
     // identical to that pair's own banded fill (Aligner::banded_lane_rows fills these).
@@ -2103,6 +2104,77 @@ inline bool level_is_sse(int level) noexcept {   // SimdLevel has no SSE levels 
     return false;
 #endif
 }
+// The inter-pair affine table fill has two layouts (inter_fill_affine, InterJobT::one):
+// M, X and Y in three tables, or in ONE, three vectors a cell.  One table is one store
+// stream.  Inside the cache that is the faster layout on Intel cores, by 20-35 % for Global
+// and 2-13 % for Local, and it ends a slow state the three in-step streams fell into on
+// Alder Lake (the L1 prefetcher silent; a fifth to a half of all launches, 20-25 % slower).
+// Where the workers' tables together press on the last-level cache it is the slower one:
+// one stream at three times the bytes outruns the hardware streamer, three streams each
+// stay covered.  nighthaven (AVX2, 6 cores / 12 threads, 18 MB L3), 2026-12-28, affine DNA
+// paths of +-10 % lengths, every pair shared, Mcell/s three tables -> one:
+//   1 thread    L100 5010 -> 6700 (Global), L300 Local 4690 -> 5300, L400 Local 3680-4300 -> 4810
+//   3 threads   Local L100 11950 -> 14500, L200 10800 -> 14000
+//   6 threads   L120 Global 25600 -> 29500; L140 24400 -> 27200 (Local 22350 -> 23050);
+//               L160 (2.5-3 MB a worker) 16950 -> 12900; L170 20000 -> 14950
+//   12 threads  L60 25000 -> 25500, L80 27650 -> 27500, L90 27300 -> 26250,
+//               L120 20350 -> 8470
+// (A software prefetch of the one stream won back a third of that collapse and cost 16 %
+// inside the cache; huge pages a quarter.)  So: one table for one thread; with several, one
+// thread a core, while workers x table bytes stay within kOneTableTotalBytes (9 MiB:
+// 1.5 MiB a worker at six, ~L122.  The margin under the cliff is for a batch's spread: at
+// +-10 % lengths the tables differ by +-21 %, and a group just under an 11 MiB limit, its
+// neighbours already past it, ran one table into a pressed cache -- 6 threads, DNA L140-
+// L150, 0.86-0.95 of main); three tables with two threads a core.
+// The SSE levels keep three tables, staggered in their pages (BatchEngine::
+// wire_inter_tables_), at every thread count, and their kernels have no other layout: on a
+// Piledriver one table ran 1203-1290 Mcell/s (int16 Global L100, one thread) where main's
+// three ran 1010 as page-aligned mappings and 1336-1360 staggered on the heap, and the
+// three staggered on purpose 1300-1344.  NEON keeps three tables too: unmeasured.  AVX-512
+// takes AVX2's rule, unmeasured (Tiger Lake's L3 is the same 3 MB a core).
+// NWGRAD_INTER_ONE_TABLE = 0 never, 1 the rule (default), 2 always (not at the SSE levels);
+// inter_one_table_mode() is the tests' switch (-1 = the environment's).  Results are
+// bit-identical either way.
+inline constexpr size_t kOneTableTotalBytes = size_t(9) << 20;
+inline std::atomic<int>& inter_one_table_mode() noexcept {
+    static std::atomic<int> m{-1};
+    return m;
+}
+inline int inter_one_table_setting() noexcept {
+    const int m = inter_one_table_mode().load(std::memory_order_relaxed);
+    if (m >= 0) return m;
+    static const int env = [] {
+        const char* e = std::getenv("NWGRAD_INTER_ONE_TABLE");
+        return e ? std::atoi(e) : 1;
+    }();
+    return env;
+}
+// Protein (alphabets over 8) on AVX2, Local, 6 threads, the same sweep: shared / own L110
+// 1.17-1.27, L120 1.09-1.21, L130 1.02-1.10, L140 0.93-1.02, L150 0.87-0.95 (Global: L110
+// 1.01-1.15, L120 0.94-1.06, L130 0.86-0.96), while the types' budgets ended at ~L112.  So
+// Local takes 1472 KiB (~L121; at 1600-1792 the L140 batches, a tenth to a quarter of
+// their pairs shared at parity, read 0.94-0.97 of main).  Two threads a core: shared loses
+// from L100 (0.86-0.96) and the budgets already end below it.
+inline constexpr size_t kProteinLocalGroupKbAvx2 = 1472;
+inline bool level_is_avx2(int level) noexcept {   // no such name on AArch64
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    return level == static_cast<int>(SimdLevel::Avx2);
+#else
+    (void)level;
+    return false;
+#endif
+}
+// The largest group table (bytes: three vectors a cell) the one-table layout takes: 0 never.
+inline size_t inter_one_table_max_bytes(int n_threads, bool shared_core, int level) noexcept {
+    if (level_is_sse(level)) return 0;   // their kernels have the three-table layout only
+    const int set = inter_one_table_setting();
+    if (set != 1) return set == 2 ? SIZE_MAX : 0;
+    if (level_is_neon_build()) return 0;
+    if (n_threads <= 1) return SIZE_MAX;
+    if (shared_core) return 0;
+    return kOneTableTotalBytes / static_cast<size_t>(n_threads);
+}
+
 template <class T>
 inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W, int Ws,
                             bool single, int level, bool small_alpha = false,
@@ -2153,6 +2225,10 @@ inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W,
     if (single && grid_own && std::is_same_v<T, double>) kb = std::min<size_t>(kb, kGridOwnGroupKb1);
     if (single && std::is_floating_point_v<T> && level_is_sse(level))
         if (const size_t half = cache_half_kb()) kb = std::min<size_t>(kb, std::max<size_t>(half, 2048));
+    // Protein Local paths, AVX2, one thread a core: the one-table shared fill wins to ~L135
+    // (kProteinLocalGroupKbAvx2).
+    if (!small_alpha && affine && !soft && !single && !shared_core && !global_mode && level_is_avx2(level))
+        kb = std::max<size_t>(kb, kProteinLocalGroupKbAvx2);
     const size_t cap = gate_cap(Gate::InterGroupBytes, kb << 10);
     if (cells * static_cast<size_t>(W) * (affine ? 3 : 1) * sizeof(T) > cap) return false;
     if (!soft) return true;
