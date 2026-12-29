@@ -6858,6 +6858,56 @@ workers arrive when the work lasts; a worker's exception reaches the caller and 
 launcher works afterwards; nested calls and `nw_concurrent_workers`. Under TSan clean
 (skynet). Python suite: nighthaven 8461 passed (binary-tree form).
 
+### A worker count sized to the call (branch `perf/worker-count`, 2026-12-29)
+
+**Why.** The start tree left a mid-sized call at 64 threads 2-6x from its best thread count:
+the tree is fully up before such a call ends, and every started thread costs the call a
+fixed time (its creation, its wake-up, its `Work`'s lease) whether or not there was work
+for it. A call of W cells on t threads takes about c t + W / t, fastest at t =
+sqrt(W / c), and the measured best counts follow that on both hosts with the SAME c in
+cells: wloczykij starts threads about four times slower than nighthaven and fills cells
+about as much slower. Best fixed counts (score-only int16): 1 at 160k cells, 4 at 2.5 M,
+8-16 at 23 M (wloczykij); 1 at 160k, 3 at 640k, 6 at 2.5 M (nighthaven).
+
+**What.** `BatchEngine::call_threads_()`, read by `run_workers_`: min(n_threads,
+round(sqrt(units / 100k))), units = the batch's (m + 1)(n + 1) summed -- once for a
+score-only batch, twice for one that fills tables (grad_mode hard), ten times for soft.
+The sum stops once it passes n_threads^2 x 100k / unit (no clamp from there), so a large
+batch pays a few thousand additions a call and nothing is stored in the engine. A call on
+part of the batch sees the whole batch's cells and keeps more workers, as before. The
+plans' byte budgets keep reading `n_threads` as set, so no route moves; results cannot
+(the same workers drain the same queue; `test_call_threads.py` compares every output with
+the switch on and off, byte for byte). `NWGRAD_CALL_THREADS=0` (or
+`nw_call_threads_mode()`) gives every call n_threads. Not covered: `parallel_for_c_`
+(cigars, `grads_into`) and the streaming `align()`, which keep n_threads.
+
+**Measured** (the start-tree section's 22 hard cells, `p_thr.py`; sized / the start tree
+alone, time per call, geomean; best of 12 calls x 3 processes, alternated):
+
+| threads | wloczykij | nighthaven |
+|---|---|---|
+| 1 | 1.00 | 0.99 |
+| 4 (nighthaven 2, 3) | 0.89 | 0.96, 0.95 |
+| 8 (nighthaven 6) | 0.76 | 0.95 |
+| 16 (nighthaven 12) | 0.63 | 0.81 |
+| 32 | 0.50 | |
+| 64 | 0.45 | |
+
+Against main, with the tree: about 0.28 of the call time at 64 threads on wloczykij (0.63 x
+0.45), 0.40 at 32. Single cells there at 64 threads, tree -> sized, us: score L50 x 512
+pairs 1027 -> 210 (main 2430), L100 x 256 1216 -> 455 (2660), L300 x 64 1774 -> 455 (5837);
+paths L50 x 512 1876 -> 481 (5801), L300 x 64 1912 -> 702 (4782). A second sweep with float32
+hard, float32 and double soft and int16 score-only batches (`p_thr2.py`: 22 x 50 pairs x
+16-8192, L100 x 8-512, L300 x 8-64, L1000 x 8; the same build, the switch off / on): sized
+/ off 0.62 at 64 threads, 0.66 at 32, 0.75 at 16 on wloczykij, 0.99 at 6 and 0.88 at 12 on
+nighthaven; and the sized call at the host's full thread count against the BEST fixed
+count of the off arm: geomean 0.95 (wloczykij), 1.05 (nighthaven) -- the rule finds the
+optimum without being told the host. Cells that read worse are pairs the rule does not
+touch (8 pairs of L1000, a count the tasks already cap: 1.54 one way for double, 0.69 the
+other for float32, wloczykij's NUMA placement).
+
+**Checks.** nighthaven Python suite 8463 passed.
+
 ### Python bindings (`py_exports.cpp`)
 
 nanobind module `nwgrad_ext`, re-exported from `src/nwgrad/__init__.py`. Exposes:
