@@ -4581,7 +4581,9 @@ private:
             cells += static_cast<double>(len_a(i) + 1) * static_cast<double>(len_b(i) + 1);
             if (cells >= limit) return nt;
         }
-        const int t = static_cast<int>(std::ceil(std::sqrt(cells * unit / kThreadCells)));
+        // Rounded to nearest, not up: at 160k cells (sqrt 1.26) one thread beat two on both
+        // hosts (wloczykij score-only 42 us against 74; nighthaven 8 against 17).
+        const int t = static_cast<int>(std::sqrt(cells * unit / kThreadCells) + 0.5);
         return std::max(1, std::min(nt, t));
     }
 
