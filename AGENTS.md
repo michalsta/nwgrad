@@ -3737,6 +3737,91 @@ path, perf): `bound_on_stores` 2-5 % of cycles at 22 x 50, 11-17 % at L40, 22-36
 L60-L100, 35-48 % at L130-L300; `inter_fill_affine<float>` holds 78 % of the cycles, 99.5 %
 of the store-bound ones and 86 % of the RFO misses.
 
+### Narrowed runs: a scratch that outlives its thread, and the linear H walk (branch `perf/pooled-scratch`, 2026-12-29)
+
+**How it was found.** A sweep that should have been dull: every class on the same integral
+parameters (`p_fi.py` of that session: DNA 2 / -4 and a random integer protein matrix,
+affine and linear, three modes, score / path / hard, L80-L1000, 1 and 6 threads). A float
+or int32 batch with integral parameters runs int16 kernels since the narrowing, so the
+int16 class is the reference and any class more than 12 % behind it is routed worse. On
+main 25 of 180 cells were at one thread and 61 at six. Three causes, none of them a kernel.
+
+**1. The narrowed fill's scratch died with its thread.** `narrow_viterbi_` kept its narrow
+aligner and that aligner's `DpBuffer` in a `static thread_local`. A batch call's workers
+are fresh threads, so every call built the scratch, page-faulted its tables and freed them
+again -- the cost the pooled `Work` removed for the pair's own buffers on 2026-10-27, left
+standing one level down. It only shows with several workers and tables of some size: the
+int16 Scores fill a narrowed affine pair takes up to `hb_cutoff` rows (three int16 tables).
+nighthaven, protein L400 affine Global paths, 6 threads: int16 class 20400 Mcell/s, int32
+/ float32 / double 8100 / 8340 / 8340; one thread (the caller's thread, which lives) 4920
+against 4790. Now `nw_pooled_scratch<S>()` (dp_buffer.hpp): a thread leases its scratch
+from a process-wide pool and its `thread_local` lease hands it back at thread exit, so the
+next call's workers find it warm. The pool is never destroyed and holds at most as many
+objects as threads ever ran at once; a scratch with `pool_keep()` may decline to go back.
+Also leased: the band's scratch (`BandScratch`, kept unless its code table passed 32 MiB)
+and the float route's path scratch (`FloatPathScratch`). After: int32 / float32 / double
+20600 / 20200 / 20600 in that cell. The score-only narrowings keep their plain
+`thread_local` (rows only).
+
+**2. A narrowed linear pair was forced onto the code fill.** int16 linear `auto` keeps the H
+table up to 2 MiB (`linear_ptr_fill`), which is 1.2-1.35x the code fill per thread; the
+narrowed run of an int32 / int64 / floating pair set explicit Pointers, because the wide
+aligner could adopt codes but not an int16 table. Now it keeps H and walks it into a held
+path, exactly as the affine Scores route of 2026-12-24 does (`kScoresRoute` is true for
+every linear narrow type: an int32 run of an int64 or floating pair usually narrows again
+and returns int16's held path; where it cannot, its own H table is walked the same way).
+`narrow_scores` = 0 restores the code fill. The walk is the one every consumer takes, so
+path, ties, guide and gradient are the code fill's (`test_narrow_scores.py`
+`test_narrowed_linear_h_walk_*`: against `narrow_scores` = 0, explicit Pointers and the
+int16 batch, every level, mode and fill, four wide types; liveness by the route's counter,
+which reads 0 on main). `ran_grid()` (tests) no longer counts such a run: it is held in
+Grid's form (`grid_`) and marked `kWalkedNotGrid` in `grid_end_i_`.
+
+**3. int16 Local `auto` on AVX2 waited until 1000 rows for Grid.** Forced Pointers -> forced
+Grid, int16 affine Local paths, 1 / 6 threads: protein L650 3000 -> 3460 / 14170 -> 16020,
+L750 2930 -> 3720 / 14310 -> 16930, L850 3090 -> 4070 / 14580 -> 18620; DNA L650 3060 ->
+3760 / 14730 -> 17120, L850 3130 -> 4380 / 14790 -> 20230; L560 (half the batch under
+`hb_cutoff`) +2-7 % at one thread, -2 % to +3 % at six. `kLocalGridMinRowsI16Avx2` is 600
+(NEON's value). Grid's path is Pointers'.
+
+**Measured** (nighthaven AVX2, the sweep above on main `6c7c102` + #104 and on the branch,
+Mcell/s new / main over all 180 cells of a thread count):
+
+| threads | int32 | float32 | double | int16 |
+|---|---|---|---|---|
+| 1 | geomean 1.023, 0.95-1.74 | 1.024, 0.92-2.29 | 1.025, 0.95-2.31 | 1.009, 0.92-1.27 |
+| 6 | 1.098, 0.73-2.16 | 1.082, 0.45-1.53 | 1.096, 0.92-1.47 | 1.046, 0.83-1.41 |
+
+float32 paths and gradients by length, new / main: six threads affine DNA L200 1.09-1.18,
+L400 1.27-1.39, protein L200 1.06-1.16, L400 1.26-1.53; linear DNA L400 1.08-1.42, protein
+L130 1.05-1.15, L200 1.10-1.35, L400 1.28-1.39; one thread linear protein L130 1.01-1.13,
+L200 1.08-1.13, L400 1.24-2.29 (Local), everything else 0.96-1.05. L1000 0.98-1.11 (past
+`hb_cutoff`: Grid, whose buffers are in the same scratch). The cells under 0.93 were
+re-measured four launches a build and are noise (six threads, float32: DNA L130 linear
+Local score 22900-24300 against 21650-24630, DNA L200 linear Local path 18900-19700 against
+19900-20400, protein L200 linear Global score 26300-27200 against 28250-29370). Cells where
+a float class is still more than 12 % behind the better integer class: 9 at one thread (25
+on main), 16 at six (61).
+
+**NEON** (spot, M1 under macOS, Homebrew gcc 16; the same sweep at L130 / L200 / L400,
+main and branch alternated, new / main over 108 cells): one thread int16 1.002 (0.99-1.05),
+int32 1.015 (0.98-1.12), float32 1.015 (0.97-1.12), double 1.014 (0.97-1.12) -- the gain is
+the linear H walk, protein paths and gradients L130 1.04-1.07, L200 1.07-1.12, L400
+1.11-1.12, nothing under 0.97; four threads (the builds' load still decaying, untouched
+score cells reading 0.70-1.2) geomean 1.03-1.04 for every class, float32 linear protein
+1.10-1.21, affine L400 1.05-1.22.
+
+**Checks.** nighthaven (AVX2 and its forced lower levels): Python suite 8606 passed. cudak
+(sse4 / sse2), a clean build of the final tree: 7933 passed. spot (NEON, macOS, where
+`thread_local` is emulated TLS and has bitten before, inter_soft_impl.inl -- the lease's
+destructor is the new thing there): the narrowing / fill / band / grid files 1133 passed,
+the whole suite 7260 passed. ctest: the PR. Not run: AVX-512 (solace was away).
+(A day's confusion recorded so that it is not repeated: cudak first "showed" the linear
+walk dead on an SSE-only host. It was a stale install -- I had killed that chain's
+compilers with a `pkill -x cc1plus` meant for another job, and timed and tested whatever
+library the venv still held.  Check the installed library's identity before believing a
+host difference.)
+
 ### Global DNA float score-only and the adaptive band (branch `perf/float-score-gate`, 2026-12-24)
 
 **Found** by the fleet rebench of main `7e730dc` (nighthaven AVX2, dna_L1000, 1 thread):

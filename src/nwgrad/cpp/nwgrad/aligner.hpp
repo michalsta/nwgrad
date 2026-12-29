@@ -1042,7 +1042,10 @@ struct Aligner {
     }
     // Whether the last Viterbi run took the Grid traceback (tests: Grid falls back to
     // Pointers silently where it does not apply, with the same result).
-    bool ran_grid() const noexcept { return grid_; }
+    // (a narrowed run's walked tables are held in Grid's form, grid_ set, but are no Grid
+    // run: narrow_viterbi_ marks them in grid_end_i_, which only the Grid fills read)
+    static constexpr int kWalkedNotGrid = -2;
+    bool ran_grid() const noexcept { return grid_ && grid_end_i_ != kWalkedNotGrid; }
     // Tests: Grid's base-block size (cells; blocks above it are gridded again) and its fill
     // (min_seg: the striped block from that many segments, 1 = always, -1 = the scalar block).
     void set_grid_base(long long cells, int min_seg) noexcept { grid_base_cells_ = cells; grid_base_min_seg_ = min_seg; }
@@ -1722,7 +1725,7 @@ struct Aligner {
             const int backend = (backend_ == kBackendAuto) ? global_default_backend() : backend_;
             if (backend == kBackendScalar) return false;
             struct Scratch { Aligner<GM, AM, AlignBand::Full, N> al; DpBufferT<N> buf; std::vector<N> blk, gaps; };
-            static thread_local Scratch sc;
+            Scratch& sc = nw_pooled_scratch<Scratch>();   // (kept across a batch's calls)
             NwIntBound<N> nb;
             const N* nblk = nullptr;
             if constexpr (kFloatN) {
@@ -1805,8 +1808,15 @@ struct Aligner {
                 else          na.set_traceback(run_tb_());
                 if (na.path_class_() != cls) return false;
             }
+            // Linear: where the narrow type's `auto` keeps the H table (linear_ptr_fill: up to
+            // 2 MiB), the narrow run keeps it too and its table is walked into a held path
+            // below (kScoresRoute; the H fill is 1.2-1.35x the code fill per thread).  An int32
+            // run (of an int64 or floating pair) usually narrows again and comes back with
+            // int16's held path; where it does not, its own H table is walked the same way.
+            // narrow_scores = 0: the code fill, as before 2026-12-29.
             if constexpr (GM == GapModel::Linear)
-                if (cls == 0 && !na.linear_ptr_fill()) na.set_traceback(TracebackMode::Pointers);
+                if (cls == 0 && !na.linear_ptr_fill() && !narrow_scores_on())
+                    na.set_traceback(TracebackMode::Pointers);
             if constexpr (sizeof(N) == 2) {
                 const LevelKernels& K = level_kernels(backend);
                 const std::size_t cells = (static_cast<std::size_t>(m_) + 1) * (static_cast<std::size_t>(n_) + 1);
@@ -1846,12 +1856,16 @@ struct Aligner {
             // (affine int16 only: elsewhere no Scores route, and the code stays out of those
             // instantiations -- with it, linear int64 Local path L60-L200 ran 1.05-1.06x main
             // on cudak, with the gate off too; without it 1.00)
-            constexpr bool kScoresRoute = GM == GapModel::Affine && sizeof(N) == 2;
+            constexpr bool kScoresRoute = GM == GapModel::Linear || sizeof(N) == 2;
             const bool scores = kScoresRoute && !na.pointers_ && !na.hirschberg_;
-            if (scores && (!na.tables_striped_ || na.inter_w_ != 0)) return false;
+            if constexpr (GM == GapModel::Affine) {
+                if (scores && (!na.tables_striped_ || na.inter_w_ != 0)) return false;
+            } else {
+                if (scores && na.inter_w_ != 0) return false;   // (H: striped or row-major, the walk reads either)
+            }
             if constexpr (kFloatN) {
                 // codes or a held path, nothing else (the int32 run's own tables are not T's)
-                if (!na.pointers_ && !na.hirschberg_) return false;
+                if (!scores && !na.pointers_ && !na.hirschberg_) return false;
                 if (FloatNarrowStats& st = float_narrow_stats(); st.on.load(std::memory_order_relaxed))
                     st.runs.fetch_add(1, std::memory_order_relaxed);
             }
@@ -1871,7 +1885,7 @@ struct Aligner {
                 na.hard_path_and_guide(sc.buf, hops_, i0, j0, nullptr);
                 pointers_ = false; dense_ = false; tables_striped_ = false;
                 hirschberg_ = true; grid_ = true;
-                grid_end_ = best_j_; grid_end_i_ = -1; grid_empty_ = false;
+                grid_end_ = best_j_; grid_end_i_ = kWalkedNotGrid; grid_empty_ = false;
                 hb_start_i_ = i0; hb_start_j_ = j0;
                 ++nw_narrow_path_runs;
                 if (NarrowScoresStats& st = narrow_scores_stats(); st.on.load(std::memory_order_relaxed))
@@ -4061,7 +4075,14 @@ private:
     // L1000-L1500, 1 thread, where nighthaven (Alder Lake, the primary target) had Grid 3-9 %
     // faster at 1 and 6 threads; a level constant cannot tell them apart and a Tiger Lake runs
     // the AVX-512 level anyway, so AVX2 follows nighthaven.
-    static constexpr int kLocalGridMinRowsI16Avx2 = 1000, kLocalGridMinRowsI16Neon = 600,
+    // AVX2 again, 2026-12-29 (after Grid's striped base block, #45): 600.  nighthaven, int16
+    // Local affine paths, pairs within +-10 % of L, Mcell/s forced Pointers -> forced Grid,
+    // 1 / 6 threads: protein L560 2966 -> 3030 / 13900 -> 13650, L650 3000 -> 3460 / 14170 ->
+    // 16020, L750 2930 -> 3720 / 14310 -> 16930, L850 3090 -> 4070 / 14580 -> 18620; DNA L560
+    // 3040 -> 3240 / 14350 -> 14700, L650 3060 -> 3760 / 14730 -> 17120, L750 3070 -> 4040 /
+    // 14540 -> 18270, L850 3130 -> 4380 / 14790 -> 20230.  (Half of an L560 batch is under
+    // hb_cutoff and runs Pointers either way.)  The same path: Grid's is Pointers'.
+    static constexpr int kLocalGridMinRowsI16Avx2 = 600, kLocalGridMinRowsI16Neon = 600,
                          kLocalGridMinRowsI16Sse = 1000, kLocalGridOff = std::numeric_limits<int>::max();
     static int local_grid_min_rows(int backend) noexcept {
         int r = 0;

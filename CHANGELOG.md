@@ -340,6 +340,12 @@ M1 (NEON). All builds use release-wheel compiler flags.
   (integers 1.2-1.8x at 200-300 residues, up to 2.4x with more threads than cores), and
   double leaves the shared fill where its own Grid fill wins (local: 1.2-1.6x from 200
   residues).
+- Batches of the default (float32), double, int32 and int64 classes with integer-valued
+  parameters, several threads: repeated calls no longer rebuild the narrowed fill's scratch
+  tables in every worker (affine paths and gradients at 200-500 residues 1.1-1.5x, up to
+  2.5x at 400; six threads). Linear-gap paths and gradients of those classes keep the
+  score table where the int16 class does (1.1-1.35x at 130-400 residues). int16 Local
+  `auto` takes Grid from 600 rows on AVX2 (1.12-1.4x at 650-1000 rows; the same paths).
 
 ### Platforms and packaging
 
