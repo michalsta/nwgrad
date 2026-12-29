@@ -622,10 +622,9 @@ several threads.
   float kernel's lazy-F rounds, or the last pair's score density) could take the related
   cells back; so could a proving int16 kernel that pays on NEON, which today's does not.
 
-- **Float narrowing: what is left** (2026-12-26, AGENTS.md "Float narrowing"). (1) AArch64:
-  off by default, untimed (spot was unavailable for timing); correctness there is also not
-  yet run. Time `tools/bench_float_narrow.py` with `NWGRAD_FLOAT_NARROW=1` against 0 and
-  flip `kFloatNarrowDefault` if it pays. (2) Done (`float_score_narrow_`, 2026-12-27). (3) The
+- **Float narrowing: what is left** (2026-12-26, AGENTS.md "Float narrowing"). (1) AArch64: done
+  (table fills 2026-12-27, score-only 2026-12-29 once the narrowed linear score kernel
+  there was the one-row one). (2) Done (`float_score_narrow_`, 2026-12-27). (3) The
   streaming `align()` has no narrow groups (as for the integer classes). (4) The integer
   classes' linear `auto` past hb_cutoff loses 2-4 % to the float route's int16-lane Grid
   (L1000: 5128 against 5321): int32 linear `auto` could take that Grid too. (5) AVX-512,

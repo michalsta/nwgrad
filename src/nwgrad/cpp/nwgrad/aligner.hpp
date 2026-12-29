@@ -442,18 +442,12 @@ inline bool nw_float_narrow_on() noexcept {
     return on;
 }
 // The route for SCORE-ONLY calls (the narrowed own score and the rows plans' int16 groups).
-// x86: as the route.  AArch64: only with NWGRAD_FLOAT_NARROW=1 -- spot (M1, 2026-12-27),
-// score-only DNA batches with integral parameters, on / off: L60 2.0-2.9, but linear L150
-// 0.77-0.88 and L300 0.75-0.87 (Global double, Local both types), unexplained when the laptop
-// left (TODO.md); table fills (paths, hard gradients) had no such cell.
-inline bool nw_float_narrow_rows_on() noexcept {
-#if defined(__aarch64__) || defined(_M_ARM64)
-    static const bool on = env_nonneg_int("NWGRAD_FLOAT_NARROW") > 0;
-    return on && nw_float_narrow_on();
-#else
-    return nw_float_narrow_on();
-#endif
-}
+// As the route, on every architecture.  (AArch64 had it behind NWGRAD_FLOAT_NARROW=1 until
+// 2026-12-29: spot, M1, score-only batches with integral parameters, on / off: L40-L100
+// 1.3-5.5, but linear L150-L300 0.75-0.88.  That loss was the narrowed LINEAR score kernel,
+// not the route: narrow_score_as_ ran the zero-open affine kernel there on AArch64, which the
+// one-row kernel beats 1.2-1.5x from L150 -- int32 batches had been paying it too.)
+inline bool nw_float_narrow_rows_on() noexcept { return nw_float_narrow_on(); }
 // The int32 block and bound facts of set 0 of `p`, or false (a non-integral or out-of-range
 // parameter, a negative open, an extend <= 0, a -0.0).  The gaps first: a learned parameter
 // set leaves at the first test.
@@ -1469,13 +1463,12 @@ struct Aligner {
             // `lin && score_linear_env()`, which is false with the variable unset: every
             // narrowed linear score ran the zero-open affine kernel, 0.79-0.86 of the
             // one-row kernel's speed from ~L250 on AVX2.  The same score either way.)
-            // AArch64 keeps the old expression until it is timed there: its skip window
-            // above was measured against the affine route.
-#if defined(__aarch64__) || defined(_M_ARM64)
-            job.linear = lin && score_linear_env();
-#else
+            // AArch64 kept the old expression until 2026-12-29; spot (M1, one thread, int32
+            // linear score-only, one-row / affine route): L125 0.98-1.21, L150 1.19-1.29, L200
+            // 1.21-1.30, L300 1.22-1.34, L500 1.00-1.48, DNA and protein, every mode; L70-L100
+            // 0.99-1.14.  Its skip window above stays: inside it int16's own gate picks the
+            // affine route anyway.
             job.linear = lin && (Aligner<GM, AM, AB, N>::linear_score_one_row(backend, n_));
-#endif
             job.buf = &sc.buf;
             fn(job);
             out = static_cast<double>(job.score);

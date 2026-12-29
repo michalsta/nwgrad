@@ -1234,7 +1234,10 @@ template <class T> constexpr int kUnitMinLen(bool path, int level) {
         // L40 0.59-0.71, L60 0.84-0.87, L80 1.01-1.04, L100 1.14-1.26, L130 1.40-1.43.
         // Scores: L80 0.87-0.99, L100 0.94-1.22, L130 1.75-2.05.  8 threads on one node
         // agree (paths L60 0.86-0.94, L100 1.11-1.22; scores L100 1.01-1.06, L130 1.04-1.28).
+        // double score-only: 70 (tier / shared L60 0.89, L80 1.34, L100 1.57; with 110 the
+        // default read 0.75 / 0.68 of the tier at L80 / L100).
         if (std::is_same_v<T, std::int64_t>) return path ? 45 : 24;
+        if (std::is_same_v<T, double> && !path) return 70;
         return path ? 80 : 110;
     }
 #endif
@@ -1246,12 +1249,7 @@ template <class T> constexpr int kUnitMinLen(bool path, int level) {
     // 2.4-2.6, L160 2.3-3.0.  int64 (no int16 groups for it): scores L60 1.84, paths 1.24.
     // AVX2's row (180 / 140) left L100-L160 integer pairs on the shared fill at 0.39-0.75 of
     // the tier.
-    // float32 score-only: 20.  Its shared fill on AArch64 is the float one (the score-only
-    // float narrowing is off there, nw_float_narrow_rows_on), which the tier beats from L20:
-    // default / tier with the floor at 75, L40 0.69, L60 0.44 (one thread), 0.52 (four);
-    // tier on the own fill against the shared float fill L12 0.61, L20 1.19, L30 1.09, L64 2.4.
     if (std::is_same_v<T, std::int64_t>) return 60;
-    if (std::is_same_v<T, float> && !path) return 20;
     return path ? 95 : 75;
 #else
     // float32 / double take int16's row (2026-12-29): a unit-cost problem has integral

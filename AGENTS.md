@@ -5406,7 +5406,9 @@ unmeasured and unchanged.
     integral parameters) is ON on AArch64 for TABLE fills: paths and hard gradients, DNA
     L30-L800, on / off, results identical: float32 1.4-3.3, double 2.7-7.0 (L800 1.0-1.6), 4
     threads the same.  Score-only stays off there (`nw_float_narrow_rows_on`): L60 2.0-2.9
-    but linear L150-L300 0.75-0.88, unexplained when the laptop left.
+    but linear L150-L300 0.75-0.88, unexplained when the laptop left.  (Explained and
+    switched on 2026-12-29: the narrowed linear score kernel, "Two floors, and the float
+    rows".)
   - Band-first for linear TABLE fills on AArch64 (`band_share_paths_`): the M1's wide int16
     group budget (12 MiB at one thread) kept related Global linear pairs of L300-L850 in
     groups the band never reached.  After (rebuilt and re-timed on spot, new / before):
@@ -6728,17 +6730,37 @@ had been running AVX2's). Plan floor, tier / shared fill, int16 / int32 / float3
 alike: paths L60 0.72, L100 1.06, L130 1.33, L160 1.58, L200 1.95; scores L60 0.89, L100
 1.55, L130 2.4-2.6, L160 2.3-3.0 -- so 95 (paths) and 75 (scores), where AVX2's 180 / 140
 left L100-L160 pairs at 0.39-0.75 of the tier; int64 60 (scores 1.84, paths 1.24 there
-already). float32 score-only 20: its shared fill on AArch64 is the float one (the
-score-only float narrowing is off there), and the tier beats it from L20. Own floor 12
+already). Own floor 12
 for scores and paths (L12 scores 1.26-1.87, paths 1.07-1.47; L30 1.6-2.5; L100 2.5-3.7).
 With them, default / the better of tier forced on and off at L40-L200, one thread and
-four: 0.97-1.02 in every cell but float32 score L40-L60 before its own floor (0.44-0.69).
+four: 0.97-1.02 in every cell but float32 score L40-L60 (0.44-0.69), which was not a
+floor matter at all -- the next paragraph.
+
+**What float32 score L40-L60 was hiding: the narrowed linear score kernel on AArch64.**
+Float score-only batches were kept off the int16 route on AArch64 (`nw_float_narrow_rows_on`
+behind `NWGRAD_FLOAT_NARROW=1`) for a loss I had left unexplained on 2026-12-27: linear
+L150-L300 at 0.75-0.88. I went back down for it with spot in hand and found it was never
+the route. `narrow_score_as_` chose its linear kernel by `lin && score_linear_env()` on
+AArch64 -- false with the variable unset -- so every narrowed linear score there ran the
+zero-open affine kernel, the same slip x86 lost on 2026-12-26. int32 batches had been
+paying it *all along*. spot (M1, one thread, int32 linear score-only,
+`NWGRAD_SCORE_LINEAR=onerow` / default, best of 2): L125 0.98-1.21, L150 1.19-1.29, L200
+1.21-1.30, L300 1.22-1.34, L500 1.00-1.48 (DNA and protein, every mode), L70-L100
+0.99-1.14. Both are now as on x86: the narrowed run asks int16's own gate
+(`linear_score_one_row`), and float score-only batches take the route. spot, score-only,
+one thread, new / before, 96 cells (DNA and protein, affine and linear, three modes,
+L40-L1000), best of 2: int16 1.000 (untouched: the control), int32 geomean 1.095 (max
+1.55), float32 1.404 (max 3.63: DNA affine Global L40-L200 3.1-3.5), double 1.320 (max
+5.64); none below 0.99 but double DNA Global L1000, 0.85 / 0.91, cells that read 1.16 /
+1.10 the other way in the previous hour's A/B of the same switch (they are bimodal).
 **And so do the SSE levels** (wloczykij, Piledriver sse4, the same sweeps). There the
 float rows were the same trap as AVX2's, sprung harder: double score-only at L40-L100 ran
 at 0.37-0.49 of the better arm. Plan floor, tier / shared fill at one thread (8 threads on
 one node agree within 0.1): paths L60 0.84-0.87, L80 1.01-1.04, L100 1.14-1.26, L130
 1.40-1.43; scores L80 0.87-0.99, L100 0.94-1.22, L130 1.75-2.05 -- 80 and 110 for int16 /
-int32 / float32 / double (int64 keeps 45 / 24). Own floor 20 (tier / own fill: scores L20
+int32 / float32 / double (int64 keeps 45 / 24; double score-only 70: L60 0.89, L80 1.34,
+L100 1.57). Re-run with the floors in: default / the better arm 0.96-1.04 at L30-L160 but
+for single cells of that host's noise (0.83-0.93, no two adjacent). Own floor 20 (tier / own fill: scores L20
 1.12-1.30, L45 1.4-1.8, L100 2.2-2.8; paths L20 2.0-2.3, int16 1.25, L45 4.9-5.2, L100
 2.7-3.8), where an own-fill pair used to wait for 95 / 125. At 32 threads the tier's
 PATHS stop scaling there (L160: 0.51-0.57 of the shared fill, which the plan no longer
