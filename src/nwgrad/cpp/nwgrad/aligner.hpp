@@ -1805,8 +1805,13 @@ struct Aligner {
                 else          na.set_traceback(run_tb_());
                 if (na.path_class_() != cls) return false;
             }
+            // Linear: where the narrow type's `auto` keeps the H table (linear_ptr_fill: up to
+            // 2 MiB), an int16 run keeps it too and its table is walked into a held path below
+            // (kScoresRoute; the H fill is 1.2-1.35x the code fill per thread).  Wider narrow
+            // types, and narrow_scores = 0, take the code fill as before.
             if constexpr (GM == GapModel::Linear)
-                if (cls == 0 && !na.linear_ptr_fill()) na.set_traceback(TracebackMode::Pointers);
+                if (cls == 0 && !na.linear_ptr_fill() && !(sizeof(N) == 2 && narrow_scores_on()))
+                    na.set_traceback(TracebackMode::Pointers);
             if constexpr (sizeof(N) == 2) {
                 const LevelKernels& K = level_kernels(backend);
                 const std::size_t cells = (static_cast<std::size_t>(m_) + 1) * (static_cast<std::size_t>(n_) + 1);
@@ -1846,9 +1851,13 @@ struct Aligner {
             // (affine int16 only: elsewhere no Scores route, and the code stays out of those
             // instantiations -- with it, linear int64 Local path L60-L200 ran 1.05-1.06x main
             // on cudak, with the gate off too; without it 1.00)
-            constexpr bool kScoresRoute = GM == GapModel::Affine && sizeof(N) == 2;
+            constexpr bool kScoresRoute = sizeof(N) == 2;
             const bool scores = kScoresRoute && !na.pointers_ && !na.hirschberg_;
-            if (scores && (!na.tables_striped_ || na.inter_w_ != 0)) return false;
+            if constexpr (GM == GapModel::Affine) {
+                if (scores && (!na.tables_striped_ || na.inter_w_ != 0)) return false;
+            } else {
+                if (scores && na.inter_w_ != 0) return false;   // (H: striped or row-major, the walk reads either)
+            }
             if constexpr (kFloatN) {
                 // codes or a held path, nothing else (the int32 run's own tables are not T's)
                 if (!na.pointers_ && !na.hirschberg_) return false;
