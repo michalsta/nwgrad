@@ -733,3 +733,16 @@ several threads.
   +2-3 % over the share rule on AVX2 (remainder batches +7-18 %), but 0.90 on AVX-512 ragged
   float32 batches (worst 0.31): it assumes a group beats its pairs' own fills, and where a
   cap is wrong the share rule's cut was hiding that. Re-measure after the float caps.
+
+## After the start tree (2026-12-29)
+
+- **A worker count sized to the call.** With the tree, a mid-sized call at 64 threads on
+  wloczykij still costs 2-6x its best (score L100 x 256 pairs, 2.5 M cells: 392 us at 4
+  threads, 1278 at 64; main 2660). The optimum follows t ~ sqrt(cells / K): with K about
+  130-160k cells on both wloczykij and nighthaven (a slow core starts threads slowly too),
+  the measured best counts were 4 at 2.5 M cells, 8-16 at 23 M, 1 at 160k. Clamp
+  `run_workers_`' count by it (the engine knows its pairs' cells at construction), keeping
+  the plan's byte budgets on `n_threads` as set so that no route moves. Paths cost about
+  twice a score cell: K / 2 there.
+- **The `Work` lease of a fresh worker**: what a started thread does before its first cell
+  (lease, buffers) was not separated from the start cost here.

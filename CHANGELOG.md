@@ -227,6 +227,11 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - **Windows** (below), including building from source with MinGW-w64.
 
 ### Performance
+- Batch calls on many-core hosts: worker threads start each other in a tree instead of
+  one by one from the caller, and a small call stops starting threads once its work is
+  gone. On a 64-core Piledriver a default (64-thread) call is 1.6x faster in geomean
+  over small and mid-sized batches (up to 3.4x; 32 threads 1.27x); desktop hosts are
+  unchanged.
 
 Each figure below was measured against the code just before that change. Each ratio
 is new time / old time, so below 1 is faster. These are not a single 0.7.0-vs-0.8.0
