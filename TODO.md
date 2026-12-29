@@ -542,11 +542,11 @@ Open before it can go in:
 
 ## The unit-cost tier: what is left (branch `perf/bitpar-unit`, 2026-12-24; AGENTS.md "The unit-cost tier")
 
-- **The floors on the SSE levels and AArch64 after the float route** (2026-12-29). AVX2 got
-  an own-fill floor (12 / 24) and int16's plan row for float32 / double; the SSE row's float
-  floors (24-40) predate the float route too, and its own-fill crossover was never measured
-  apart from the plan's. Sweep on wloczykij (`p_uc2.py` / `p_uc3.py` of that session: tier
-  forced on / off under fill "interpair" and "striped", L12-L200, every type), then NEON.
+- **The floors on the SSE levels after the float route** (2026-12-29). AVX2 and AArch64
+  got an own-fill floor and plan rows of their own; the SSE row's float floors (24-40)
+  predate the float route too, and its own-fill crossover was never measured apart from
+  the plan's. Sweep on wloczykij (`p_uc2.py` / `p_uc3.py` of that session: tier forced on /
+  off under fill "interpair" and "striped", L12-L200, every type).
 
 - **AVX-512 (solace) and NEON (spot) are untimed**; the vector pass there is compiled and, for
   NEON, not yet run at all (no aarch64 host was up).  Run `ctest -R bitpar`-equivalent

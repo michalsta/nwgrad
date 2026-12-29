@@ -6723,8 +6723,18 @@ longer existed. Two things were wrong on AVX2, both routing:
   `unit_own_min_len` (score-only 12, paths 24; AVX2 and AVX-512) is what
   `Aligner::band_call_` asks now; the plan keeps `kUnitMinLen`. An explicit `band_min_len`
   replaces both.
-The SSE levels and AArch64 keep one floor (the plan's) and their old float rows: the same
-two questions are open there (TODO.md). Results are unchanged (the tier is exact);
+**AArch64 has rows of its own** (spot, M1 under macOS, the same sweeps, the same day; it
+had been running AVX2's). Plan floor, tier / shared fill, int16 / int32 / float32 / double
+alike: paths L60 0.72, L100 1.06, L130 1.33, L160 1.58, L200 1.95; scores L60 0.89, L100
+1.55, L130 2.4-2.6, L160 2.3-3.0 -- so 95 (paths) and 75 (scores), where AVX2's 180 / 140
+left L100-L160 pairs at 0.39-0.75 of the tier; int64 60 (scores 1.84, paths 1.24 there
+already). float32 score-only 20: its shared fill on AArch64 is the float one (the
+score-only float narrowing is off there), and the tier beats it from L20. Own floor 12
+for scores and paths (L12 scores 1.26-1.87, paths 1.07-1.47; L30 1.6-2.5; L100 2.5-3.7).
+With them, default / the better of tier forced on and off at L40-L200, one thread and
+four: 0.97-1.02 in every cell but float32 score L40-L60 before its own floor (0.44-0.69).
+The SSE levels keep one floor (the plan's) and their old float rows: the same two
+questions are open there (TODO.md). Results are unchanged (the tier is exact);
 `test_unit_cost_policy_and_threads` counts the tier's runs against the own floor of the
 level it runs at.
 
