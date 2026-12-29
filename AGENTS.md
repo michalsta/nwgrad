@@ -1092,6 +1092,14 @@ on AArch64. `NWGRAD_INTER_ONE_TABLE` = 0 never / 1 the rule / 2 always;
 `inter_one_table_mode()` (C++) and `nwgrad_ext._inter_one_table(mode)` (Python) are the
 tests' switches.
 
+**AArch64 and AVX-512, timed afterwards (2026-12-29).** spot (M1, macOS, int16 and float32,
+DNA L60-L300 and protein L100-L200 affine paths and gradients, one table forced / three,
+best of 2): one thread DNA Global 1.02-1.06 but protein L100 0.95, four threads mixed
+(0.93-1.05); three staggered tables there are main's speed (1.00). Not worth a rule of its
+own: AArch64 keeps three. solace (AVX-512, WSL, the same cells, 1 and 8 threads): the
+host's noise that day (single cells 0.47-1.55 between identical arms) was larger than any
+difference between the layouts; the rule stands there unconfirmed.
+
 **Why: the two-state launches.** On nighthaven (Alder Lake) every short inter-pair path
 or gradient cell ran in one of two states from process to process, the slow one 20-25 %
 slower, in a fifth to a half of all launches. What that was (2026-12-27, each item
@@ -6933,8 +6941,12 @@ Chosen once per problem (`reg`): 256-bit vectors of 16- / 32-bit lanes, at most 
 a row for linear gaps and 10 for affine. Everything else keeps the original loop, because
 the grid rows measured SLOWER there: double lanes at AVX2 (nine vectors a row: linear 1.05,
 affine 1.13) and both SSE levels (128-bit: L1200 1.03-1.19 at sse4, 1.10-1.28 at sse2,
-L5000 1.25-1.30). AVX-512 and NEON were not timed (the laptops were away): the original
-loop. `NWGRAD_BAND_ROWS=1 / 2` forces either form at any level (the A/B switch in one
+L5000 1.25-1.30). AVX-512 and NEON keep the original loop, timed 2026-12-29 (grid rows
+forced / original rows, speed; DNA L1000-L10000 Global, int32 and float32): spot (M1) 0.78-0.95
+at one thread and four; solace (AVX-512) 0.74-0.99 at one thread (int32 affine L1000 0.74,
+linear L3000-L10000 0.80-0.88), 0.79-1.05 at eight. The band itself against no band on the
+M1, the same cells: affine score L1000 1.85x, L3000 2.3x, linear L3000 4-5x, L10000
+5.7-7x. `NWGRAD_BAND_ROWS=1 / 2` forces either form at any level (the A/B switch in one
 binary), `-DNWGRAD_BAND_SHIFT_LOADS` the offset loads on the grid.
 
 **Bit-identical**: the same operations on the same elements; only where a value waits
