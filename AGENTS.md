@@ -3803,12 +3803,24 @@ Local score 22900-24300 against 21650-24630, DNA L200 linear Local path 18900-19
 a float class is still more than 12 % behind the better integer class: 9 at one thread (25
 on main), 16 at six (61).
 
+**NEON** (spot, M1 under macOS, Homebrew gcc 16; the same sweep at L130 / L200 / L400,
+main and branch alternated, new / main over 108 cells): one thread int16 1.002 (0.99-1.05),
+int32 1.015 (0.98-1.12), float32 1.015 (0.97-1.12), double 1.014 (0.97-1.12) -- the gain is
+the linear H walk, protein paths and gradients L130 1.04-1.07, L200 1.07-1.12, L400
+1.11-1.12, nothing under 0.97; four threads (the builds' load still decaying, untouched
+score cells reading 0.70-1.2) geomean 1.03-1.04 for every class, float32 linear protein
+1.10-1.21, affine L400 1.05-1.22.
+
 **Checks.** nighthaven (AVX2 and its forced lower levels): Python suite 8606 passed. cudak
-(sse4 / sse2): suite and ctest on the tree before the tests and the `ran_grid()` fix (7824
-passed; ctest's float-route case failed on exactly that accessor), the final tree: see the
-PR. Not run: AVX-512 and NEON (the laptops were away); macOS, where `thread_local` is
-emulated TLS and has bitten before (inter_soft_impl.inl) -- the lease's destructor is the
-new thing there, and CI's macOS wheel job is what covers it.
+(sse4 / sse2), a clean build of the final tree: 7933 passed. spot (NEON, macOS, where
+`thread_local` is emulated TLS and has bitten before, inter_soft_impl.inl -- the lease's
+destructor is the new thing there): the narrowing / fill / band / grid files 1133 passed,
+the whole suite 7260 passed. ctest: the PR. Not run: AVX-512 (solace was away).
+(A day's confusion recorded so that it is not repeated: cudak first "showed" the linear
+walk dead on an SSE-only host. It was a stale install -- I had killed that chain's
+compilers with a `pkill -x cc1plus` meant for another job, and timed and tested whatever
+library the venv still held.  Check the installed library's identity before believing a
+host difference.)
 
 ### Global DNA float score-only and the adaptive band (branch `perf/float-score-gate`, 2026-12-24)
 
