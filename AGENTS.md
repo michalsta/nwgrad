@@ -7056,7 +7056,8 @@ the same instructions and 34 % more cycles a call at 32 threads, with twice the 
 (fresh thread stacks) and thirty context switches a call. The sized worker count counted
 cells, and the bit-parallel tier does a cell in a quarter of a fill's time, so it started
 four times the threads the work paid for. A batch whose pairs the tier takes (the plan's
-own rule, `unit_plan_min_`, and a mean length at or past the floor) now counts 0.25 a cell.
+own rule, `unit_plan_min_`; at any length: under the tier's floor such pairs run the
+shared int8 / int16 kernels, as cheap a cell) now counts 0.25 a cell.
 Sized at the host's thread count against the BEST fixed count (wloczykij 4-64, nighthaven
 1-12; calls of 1, 4, 16, 64 M cells at L100 and L300, score and path; geomean, worst cell):
 
