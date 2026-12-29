@@ -139,6 +139,73 @@ def test_narrowed_scores_walk_edges(level):
                 assert outs[0] == outs[1]
 
 
+def _params_linear(kind):
+    if kind == "protein":
+        return nwgrad.AlignParams(BLOSUM62, 0.0, 4.0, 0.0, 4.0)
+    if kind == "dna":
+        m = np.where(np.eye(4, dtype=bool), 2.0, -4.0)      # many ties
+        return nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet="ACGT"), 0.0, 2.0, 0.0, 2.0)
+    m = np.where(np.eye(4, dtype=bool), 1.0, -1.0)          # "zero": free gaps in B, more ties
+    return nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet="ACGT"), 0.0, 1.0, 0.0, 0.0)
+
+
+LCLS = dict(CLS, float32=nwgrad.SeqPairBatch, double=nwgrad.SeqPairBatchDouble)
+
+
+@pytest.mark.parametrize("level", LEVELS)
+@pytest.mark.parametrize("mode", ["global", "local", "glocal"])
+@pytest.mark.parametrize("kind", ["protein", "dna", "zero"])
+@pytest.mark.parametrize("t", ["int32", "int64", "float32", "double"])
+def test_narrowed_linear_h_walk_matches_codes(t, kind, mode, level):
+    """Linear gaps (2026-12-29): the narrowed run keeps int16 `auto`'s H table and walks it
+    into a held path where it used to take the code fill.  The same results as the code
+    fill (narrow_scores = 0), as explicit Pointers and as the int16 batch, bit for bit."""
+    rng = np.random.default_rng(29)
+    A, B = _pairs(rng, kind if kind == "protein" else "dna", 64, 5, 300)
+    P = _params_linear(kind)
+    for gm in ("none", "hard"):
+        for fill in ("striped", "interpair"):
+            kw = dict(mode=mode, n_threads=2, kernel=level, gap_model="linear")
+            E._narrow_scores_stats(reset=True, count=True)
+            new = _run(LCLS[t], A, B, P, fill, gm, **kw)
+            runs = E._narrow_scores_stats(reset=True)
+            with _tuning.override(narrow_scores=0):
+                old = _run(LCLS[t], A, B, P, fill, gm, **kw)
+                assert E._narrow_scores_stats(reset=True) == 0
+            _same(new, old)
+            ptr = _run(LCLS[t], A, B, P, fill, gm, traceback="pointers", **kw)
+            _same(new, ptr)
+            i16 = _run(LCLS["int16"], A, B, P, fill, gm, **kw)
+            _same(new, i16)
+            # liveness: an int32 pair on its own fill is narrowed and keeps H (all under
+            # 2 MiB).  (A floating batch reaches the integer aligners by its own route.)
+            if fill == "striped" and level != "scalar_fallback" and t == "int32":
+                assert runs > 0
+
+
+def test_narrowed_linear_h_walk_edges():
+    """Empty Local alignments, one-residue sides, rows under and over the striped linear
+    kernel's length gate, repeated calls from fresh worker threads (the pooled scratch)."""
+    rng = np.random.default_rng(5)
+    al = list("ACGT")
+    A = ["A", "AC", "G" * 40, "".join(rng.choice(al, 23)), "".join(rng.choice(al, 400)), "T" * 9] * 3
+    B = ["C", "A", "T" * 30, "".join(rng.choice(al, 19)), "".join(rng.choice(al, 380)), "A" * 9] * 3
+    P = _params_linear("dna")
+    for t in ("int32", "int64", "float32", "double"):
+        for mode in ("global", "local", "glocal"):
+            outs = []
+            for ns in (1, 0, 1):
+                with _tuning.override(narrow_scores=ns):
+                    b = LCLS[t](A, B, P, grad_mode="hard", mode=mode, n_threads=3, gap_model="linear")
+                    b.fill = "striped"
+                    for _ in range(3):                     # each call: new threads, the same scratch
+                        b.score_and_grad(keep_paths=True)
+                    outs.append(([float(x) for x in b.scores()], [b[i].aligned() for i in range(len(A))],
+                                 [list(b[i].guide_j) for i in range(len(A))],
+                                 [np.asarray(x).tolist() for x in b.grads()]))
+            assert outs[0] == outs[1] == outs[2]
+
+
 def test_gate_and_env_default():
     assert _tuning.defaults()["narrow_scores"] == 1
     assert _tuning.get_gate("narrow_scores") == "default"

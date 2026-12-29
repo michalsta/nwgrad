@@ -1,5 +1,18 @@
 # TODO
 
+## After the pooled scratch and the linear H walk (branch `perf/pooled-scratch`, 2026-12-29)
+
+- **The other per-thread scratch of a batch worker.** `nw_pooled_scratch` took the narrowed
+  fill, the band and the float route's path scratch. Still plain `thread_local`, rebuilt by
+  every call's workers: the score-only narrowings (aligner.hpp `narrow_score_`, rows only),
+  the bit-parallel tier's (`BitparScratch`), `FloatIntScratch`, the inter-pair kernels'
+  small vectors, the streaming loop's. None showed in the sweep; measure before moving one.
+- **AVX-512 and NEON**: the linear H walk and the pool are level-blind but untimed there;
+  int16 Local Grid stays off on AVX-512 and at 600 on NEON.
+- **What the sweep still shows** (float class > 12 % behind the better integer class after
+  the branch: 9 cells at one thread, 16 at six): read `fi5_1.out` / `fi5_6.out` of that
+  session's kind again on a fresh build and chase the largest.
+
 ## A float32 soft path (requested 2026-10-27) — DONE 2026-11-01 (branch `perf/soft-f32`)
 
 The float32 classes run the scaled forward-backward in float32 (AGENTS.md "The float32
