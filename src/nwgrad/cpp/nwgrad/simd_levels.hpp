@@ -1259,6 +1259,13 @@ template <class T> constexpr int kUnitMinLen(bool path, int level) {
     // then ran the narrowed int16 aligner, whose floor was int16's: no tier at all
     // (score-only L130: 8020 Mcell/s against the shared fill's 18170).
     if (std::is_same_v<T, std::int64_t>) return path ? 130 : 120;
+    // AVX-512 (solace under WSL, 2026-12-29, the same sweep, one thread; tier / shared fill,
+    // int16 / int32 / float32 / double, main and this branch alike): its 32-lane int16 groups
+    // hold out longer.  Scores L130 0.66-0.89, L160 0.66-0.76, L200 0.91-0.96, L250 0.99-1.14
+    // (with AVX2's 140 the default sat at 0.67-0.81 of the shared fill at L160); paths L130
+    // 0.46-0.83, L160 0.77-0.95, L200 0.92-1.23, L250 1.01-1.41.  int64 as AVX2 (scores L130
+    // 1.21, paths 1.01-1.07).
+    if (level == static_cast<int>(SimdLevel::Avx512)) return path ? 200 : 230;
     return path ? 180 : 140;
 #endif
 }

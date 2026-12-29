@@ -6763,8 +6763,25 @@ L100 1.57). Re-run with the floors in: default / the better arm 0.96-1.04 at L30
 for single cells of that host's noise (0.83-0.93, no two adjacent). Own floor 20 (tier / own fill: scores L20
 1.12-1.30, L45 1.4-1.8, L100 2.2-2.8; paths L20 2.0-2.3, int16 1.25, L45 4.9-5.2, L100
 2.7-3.8), where an own-fill pair used to wait for 95 / 125. At 32 threads the tier's
-PATHS stop scaling there (L160: 0.51-0.57 of the shared fill, which the plan no longer
-uses at that length): not a floor matter, see TODO.md. Results are unchanged (the tier is exact);
+paths read 0.45-0.62 of the shared fill at L160-L200 there. That is neither the tier nor a
+floor: the sweep's batches are small (4 M cells a call), and such a call costs ~1 ms at 16
+threads and ~3 ms at 32 whatever fills it (every arm: 3700-4600 Mcell/s at 16 threads,
+1200-2200 at 32; the shared arm escapes only where it has fewer groups than threads, and
+so starts fewer). With eight times the pairs the same cells run 13500-21700 Mcell/s at 16
+threads and 10800-14800 at 32, tier / shared 1.03-1.26 at L160. So a call there pays
+60-80 us for each thread it starts; scratch kept across calls (#105) moved it by 1.2-1.4x
+and no further. See TODO.md.
+
+**AVX-512 has a plan row too** (solace under WSL, gcc 15.2, the same sweep, one thread; the
+host was noisy, default / best wandering 0.7-1.4 in single cells, so only what sixteen
+samples agree on is used -- four types, main and the branch). Its 32-lane int16 groups hold
+out longer than AVX2's: tier / shared fill, scores L130 0.66-0.89, L160 0.66-0.76, L200
+0.91-0.96, L250 0.99-1.14; paths L130 0.46-0.83, L160 0.77-0.95, L200 0.92-1.23, L250
+1.01-1.41. With AVX2's 140 a score-only L160 batch ran at 0.67-0.81 of the shared fill.
+So 200 (paths) and 230 (scores); int64 as AVX2 (scores L130 1.21, L160 1.4-1.55; paths
+L130 1.01-1.07). Own fill there, tier / own: scores L12 1.39-1.63, L30 1.5-1.6, L100
+2.2-2.3; paths L12 1.28-1.39 (int16 0.68), L20 1.8-2.05 (int16 1.10), L45 4.3-4.7 (2.5):
+the 12 / 24 it shares with AVX2 stand. Eight threads there: noise (0.5-1.4), not used. Results are unchanged (the tier is exact);
 `test_unit_cost_policy_and_threads` counts the tier's runs against the own floor of the
 level it runs at.
 

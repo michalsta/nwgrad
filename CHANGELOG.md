@@ -344,8 +344,9 @@ M1 (NEON). All builds use release-wheel compiler flags.
   fill take the bit-parallel tier from 12-24 residues instead of 95-180: 1.3-5x for
   standalone pairs and `fill="striped"` batches at L12-L180, every level. float32 /
   double batches no longer fall between the shared fill and the tier (AVX2 score-only
-  L130 2.3x, paths 1.1-1.8x; SSE double score-only L40-L100 2-2.7x). AArch64 and the
-  SSE levels have measured floors of their own (NEON L100-L160: 1.3-2.6x).
+  L130 2.3x, paths 1.1-1.8x; SSE double score-only L40-L100 2-2.7x). AArch64, AVX-512
+  and the SSE levels have measured floors of their own (NEON L100-L160: 1.3-2.6x;
+  AVX-512 score-only L140-L230: 1.2-1.5x).
 - AArch64: score-only float32 / double batches with integral parameters run the int16
   kernels, as on x86 (1.3-5.6x at L40-L100, geomean 1.3-1.4x over L40-L1000), and
   narrowed int32 linear scores take the one-row kernel (1.2-1.5x from L150).
