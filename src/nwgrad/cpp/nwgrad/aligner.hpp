@@ -1806,11 +1806,13 @@ struct Aligner {
                 if (na.path_class_() != cls) return false;
             }
             // Linear: where the narrow type's `auto` keeps the H table (linear_ptr_fill: up to
-            // 2 MiB), an int16 run keeps it too and its table is walked into a held path below
-            // (kScoresRoute; the H fill is 1.2-1.35x the code fill per thread).  Wider narrow
-            // types, and narrow_scores = 0, take the code fill as before.
+            // 2 MiB), the narrow run keeps it too and its table is walked into a held path
+            // below (kScoresRoute; the H fill is 1.2-1.35x the code fill per thread).  An int32
+            // run (of an int64 or floating pair) usually narrows again and comes back with
+            // int16's held path; where it does not, its own H table is walked the same way.
+            // narrow_scores = 0: the code fill, as before 2026-12-29.
             if constexpr (GM == GapModel::Linear)
-                if (cls == 0 && !na.linear_ptr_fill() && !(sizeof(N) == 2 && narrow_scores_on()))
+                if (cls == 0 && !na.linear_ptr_fill() && !narrow_scores_on())
                     na.set_traceback(TracebackMode::Pointers);
             if constexpr (sizeof(N) == 2) {
                 const LevelKernels& K = level_kernels(backend);
@@ -1851,7 +1853,7 @@ struct Aligner {
             // (affine int16 only: elsewhere no Scores route, and the code stays out of those
             // instantiations -- with it, linear int64 Local path L60-L200 ran 1.05-1.06x main
             // on cudak, with the gate off too; without it 1.00)
-            constexpr bool kScoresRoute = sizeof(N) == 2;
+            constexpr bool kScoresRoute = GM == GapModel::Linear || sizeof(N) == 2;
             const bool scores = kScoresRoute && !na.pointers_ && !na.hirschberg_;
             if constexpr (GM == GapModel::Affine) {
                 if (scores && (!na.tables_striped_ || na.inter_w_ != 0)) return false;
@@ -1860,7 +1862,7 @@ struct Aligner {
             }
             if constexpr (kFloatN) {
                 // codes or a held path, nothing else (the int32 run's own tables are not T's)
-                if (!na.pointers_ && !na.hirschberg_) return false;
+                if (!scores && !na.pointers_ && !na.hirschberg_) return false;
                 if (FloatNarrowStats& st = float_narrow_stats(); st.on.load(std::memory_order_relaxed))
                     st.runs.fetch_add(1, std::memory_order_relaxed);
             }
