@@ -749,13 +749,12 @@ several threads.
 
 ## After the start tree (2026-12-29)
 
-- **A worker count sized to the call.** With the tree, a mid-sized call at 64 threads on
-  wloczykij still costs 2-6x its best (score L100 x 256 pairs, 2.5 M cells: 392 us at 4
-  threads, 1278 at 64; main 2660). The optimum follows t ~ sqrt(cells / K): with K about
-  130-160k cells on both wloczykij and nighthaven (a slow core starts threads slowly too),
-  the measured best counts were 4 at 2.5 M cells, 8-16 at 23 M, 1 at 160k. Clamp
-  `run_workers_`' count by it (the engine knows its pairs' cells at construction), keeping
-  the plan's byte budgets on `n_threads` as set so that no route moves. Paths cost about
-  twice a score cell: K / 2 there.
+- **The sized worker count's blind spots** (2026-12-29): `parallel_for_c_` (cigars,
+  `grads_into`) and the streaming `align()` still start n_threads; a call on part of a
+  batch is sized by the whole batch; the cost units (1 / 2 / 10 for score / tables / soft)
+  are three numbers for what the fills really cost (a banded step, a tracked batch and
+  float32 against double soft all differ). The constant (50k cells a thread) is
+  nighthaven's; wloczykij's own is 100-150k (a per-host constant, e.g. from timing the
+  first call's thread starts, would give it another ~10 %); solace and spot are unmeasured.
 - **The `Work` lease of a fresh worker**: what a started thread does before its first cell
   (lease, buffers) was not separated from the start cost here.

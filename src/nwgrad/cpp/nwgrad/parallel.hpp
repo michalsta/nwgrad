@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdlib>
 #include <exception>
 #include <fstream>
 #include <mutex>
@@ -199,6 +200,17 @@ inline bool threads_share_cores(int n_threads) noexcept {
 // the duration of each worker; 1 outside any): how many DP fills run concurrently, for the
 // fills that size a memory budget by it (Aligner::narrow_viterbi_).
 inline thread_local int nw_concurrent_workers = 1;
+
+// BatchEngine::call_threads_ (a worker count sized to the call) is on unless
+// NWGRAD_CALL_THREADS=0; nw_call_threads_mode() overrides the environment (-1 = the
+// environment, 0 off, 1 on: the tests and A/B runs in one process).
+inline std::atomic<int>& nw_call_threads_mode() noexcept { static std::atomic<int> m{-1}; return m; }
+inline bool nw_call_threads_on() noexcept {
+    const int m = nw_call_threads_mode().load(std::memory_order_relaxed);
+    if (m >= 0) return m != 0;
+    static const bool on = [] { const char* e = std::getenv("NWGRAD_CALL_THREADS"); return !(e && e[0] == '0'); }();
+    return on;
+}
 
 template<typename Worker>
 inline void run_workers_guarded(int n_threads, Worker&& worker) {
