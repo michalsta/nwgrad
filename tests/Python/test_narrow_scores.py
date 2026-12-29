@@ -177,9 +177,10 @@ def test_narrowed_linear_h_walk_matches_codes(t, kind, mode, level):
             _same(new, ptr)
             i16 = _run(LCLS["int16"], A, B, P, fill, gm, **kw)
             _same(new, i16)
-            # liveness: an integer pair on its own fill is narrowed and keeps H (all under
-            # 2 MiB).  (A floating batch reaches the integer aligners by its own route.)
-            if fill == "striped" and level != "scalar_fallback" and t in ("int32", "int64"):
+            # liveness: an int32 pair on its own fill is narrowed and keeps H (all under
+            # 2 MiB).  (A floating batch reaches the integer aligners by its own route, and
+            # so does an int64 one where the CPU's best level is an SSE one: cudak.)
+            if fill == "striped" and level != "scalar_fallback" and t == "int32":
                 assert runs > 0
 
 
