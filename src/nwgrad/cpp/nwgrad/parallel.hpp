@@ -223,9 +223,13 @@ inline void run_workers_guarded(int n_threads, Worker&& worker) {
     // a thread start costs the starter ~10 us on a desktop core and ~65 us on wloczykij
     // (Piledriver, 64 cores), so a call paid n_threads of them before its first cell --
     // there 2 ms at 32 threads and 4.2 ms at 64 whatever the batch held (a 2.5 M-cell score
-    // call: 0.38 ms at 4 threads, 2.0 ms at 32).  Instead the caller starts ONE thread and
-    // goes to work; thread i (1-based, a binary heap) starts threads 2i and 2i + 1 and then
-    // works too, so n threads are up after ~log2(n) starts, not n.  And nobody starts a
+    // call: 0.38 ms at 4 threads, 2.0 ms at 32).  Instead the caller starts FOUR threads and
+    // goes to work; thread i (a 4-ary heap, the caller its root 0) starts threads 4i + 1 ..
+    // 4i + 4 and then works too, so 64 threads are up after three rounds of four starts, not
+    // after 63, and up to five threads start exactly as they always did.  Four, not two:
+    // a started thread also takes ~50 us to wake (wloczykij; in parallel with its siblings),
+    // which every level of the tree pays once more -- a binary tree read 3-7 % slower than
+    // the serial loop at 4-8 threads there.  And nobody starts a
     // thread once any worker has RETURNED: every worker drains a shared queue and returns
     // only when nothing is left to claim (the sorted scheduler's worker claims the chunks of
     // workers that never came), so a late thread would find nothing.  A small call thus
@@ -235,9 +239,9 @@ inline void run_workers_guarded(int n_threads, Worker&& worker) {
     // work is still all done.  (Unguarded, such an exception unwound through joinable
     // threads, whose destructor calls std::terminate: the interpreter died with no
     // traceback.)
-    // Joining: slot c is written by thread c / 2 (slot 1 by the caller) before that thread
-    // works, and is read here only after thread c / 2 has been joined -- index order -- or
-    // was never started, in which case c was not either.
+    // Joining: slot c is written by thread (c - 1) / 4 (the caller for slots 1..4) before
+    // that thread works, and is read here only after that thread has been joined -- index
+    // order -- or was never started, in which case c was not either.
     std::atomic<bool> done{false};
     std::vector<std::thread> threads;
     const int nt = n_threads - 1;                       // threads to start, slots 1..nt
@@ -256,14 +260,15 @@ inline void run_workers_guarded(int n_threads, Worker&& worker) {
                 th[static_cast<size_t>(c)] = std::thread([self = *this, c]() noexcept { self.body(c); });
             } catch (...) {}
         }
+        void fan(int i) const noexcept { for (int c = 4 * i + 1; c <= 4 * i + 4; ++c) start(c); }
         void body(int i) const noexcept {
-            start(2 * i); start(2 * i + 1);
+            fan(i);
             run();
             done.store(true, std::memory_order_relaxed);
         }
     };
     const Node node{threads, done, slots, guarded};
-    node.start(1);
+    node.fan(0);
     guarded();
     done.store(true, std::memory_order_relaxed);
     for (int c = 1; c <= slots; ++c)
