@@ -6699,6 +6699,35 @@ int64 paths (1.13x; L70 1.13-1.4), from L100 for int16 / int32 paths (1.06-1.23x
 L150 for their scores (2.0-2.5x; L100 0.92-1.04).  AVX-512 and NEON take AVX2's row,
 unmeasured.
 
+**Two floors, and the float rows (branch `perf/short-unitcost`, 2026-12-29).** I went back
+to the floors after the float route (#90, #94) and found them describing a library that no
+longer existed. Two things were wrong on AVX2, both routing:
+- *float32 / double plans.* A unit-cost problem has integral parameters, so a float batch's
+  shared fill is now the int16 one, yet the plan still kept float pairs off it from 60 / 80
+  (double 40 / 45) residues, and the pair then ran the NARROWED int16 aligner, whose
+  `band_call_` asked int16's floor (140 / 180): between the two floors a pair got neither
+  the shared fill nor the tier. nighthaven, DNA 0 / -1 / 1, 10 % substituted + 6 % indel,
+  +-0 lengths, default / the better of tier forced on and off, one thread: float32 score
+  L130 0.44 (8020 Mcell/s against 18170), paths L80 0.68, L100 0.66, L130 0.77, L160 0.88;
+  double paths L60 0.55, L80 0.59, L100 0.66. float32 / double now take int16's row in
+  `kUnitMinLen`: 1.00 +- 0.04 in every one of those cells, and at 6 threads (L60-L160
+  0.96-1.03, one float32 score cell 0.83 that its neighbours and a bimodal shared fill
+  explain).
+- *Pairs on their own fill.* The floor was measured against "the faster of the default
+  route and the own fill", i.e. against the shared fill; a pair that runs its own fill
+  anyway (a standalone `SeqPair`, `fill="striped"`, a pair no group took) was held to it
+  and ran the striped per-pair fill, which the tier beats nearly from the start. Tier /
+  own fill, every type alike: score-only L12 1.33-1.35, L20 1.45, L30 1.43, L45 1.62, L64
+  1.77, L100 2.0; paths L12 1.14-1.20 (int16 0.67), L20 1.62-1.66 (int16 0.98), L30 2.3
+  (int16 1.37), L45 3.4 (int16 2.05), L64 1.6-1.7, L100 1.7-2.0. `kUnitOwnMinLen` /
+  `unit_own_min_len` (score-only 12, paths 24; AVX2 and AVX-512) is what
+  `Aligner::band_call_` asks now; the plan keeps `kUnitMinLen`. An explicit `band_min_len`
+  replaces both.
+The SSE levels and AArch64 keep one floor (the plan's) and their old float rows: the same
+two questions are open there (TODO.md). Results are unchanged (the tier is exact);
+`test_unit_cost_policy_and_threads` counts the tier's runs against the own floor of the
+level it runs at.
+
 **Measured** (fleet harness, DNA Global linear cells, Mcell/s of the table, one thread
 unless noted; main 7e730dc -> branch, the best competitor arm of the same run beside it;
 release-wheel flags, quiet hosts; 2026-12-24):
