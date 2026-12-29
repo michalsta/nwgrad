@@ -758,3 +758,14 @@ several threads.
   first call's thread starts, would give it another ~10 %); solace and spot are unmeasured.
 - **The `Work` lease of a fresh worker**: what a started thread does before its first cell
   (lease, buffers) was not separated from the start cost here.
+
+## After the chunked claims (2026-12-30)
+
+- **False sharing elsewhere in the flat arrays.** The claims fix own-fill pairs in three
+  schedulers. Not looked at: the banded calls (`banded_grad_*`, one pair a claim still),
+  the streaming `align()`, group tasks (a group's W pairs are scattered over the arrays by
+  the plan's sort, so two workers' groups can still share lines of `flags_` / `scores_`),
+  and `weighted_grad`'s blocks. `perf c2c` on wloczykij would show which lines.
+- **wloczykij runs short-pair calls faster at 16 threads than at 32** (tier L100 score 38049
+  against 29998 Mcell/s; 64 M cells a call, 1-2 ms): the sized worker count's 50k constant
+  is nighthaven's. A per-host constant (time the first call's thread starts) is the fix.
