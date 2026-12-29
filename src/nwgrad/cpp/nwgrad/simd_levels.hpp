@@ -1233,14 +1233,38 @@ template <class T> constexpr int kUnitMinLen(bool path, int level) {
     }
 #endif
     (void)level;
-    if (std::is_same_v<T, double>) return path ? 45 : 40;
-    if (std::is_same_v<T, float>) return path ? 80 : 60;
+    // float32 / double take int16's row (2026-12-29): a unit-cost problem has integral
+    // parameters, so since the float route its shared fill is the int16 one.  Their own rows
+    // (80 / 60 and 45 / 40) dated from float lanes; with them the plan kept L45-L180 pairs
+    // off a shared fill that is 1.14-1.83x the tier there (paths, L60-L160), and the pairs
+    // then ran the narrowed int16 aligner, whose floor was int16's: no tier at all
+    // (score-only L130: 8020 Mcell/s against the shared fill's 18170).
     if (std::is_same_v<T, std::int64_t>) return path ? 130 : 120;
     return path ? 180 : 140;
+}
+// The floor for a pair that runs its OWN fill anyway (Aligner::band_call_: a standalone
+// pair, fill "striped", a pair no shared group took).  There the alternative is the
+// striped per-pair fill, and the tier wins nearly from the start: nighthaven AVX2, DNA
+// 0 / -1 / 1, 10 % substituted + 6 % indel, tier / own fill, every type alike: score-only
+// L12 1.33-1.35, L20 1.45, L30 1.43, L45 1.62, L64 1.77, L100 2.0; paths L12 1.14-1.20 (int16
+// 0.67), L20 1.62-1.66 (int16 0.98), L30 2.3 (int16 1.37), L45 3.4 (2.05), L64 1.6-1.7,
+// L100 1.7-2.0.  The SSE levels keep the plan's row (unmeasured apart from it).
+template <class T> constexpr int kUnitOwnMinLen(bool path, int level) {
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    if (level == static_cast<int>(SimdLevel::Baseline) || level == static_cast<int>(SimdLevel::Sse4))
+        return kUnitMinLen<T>(path, level);
+    return path ? 24 : 12;
+#else
+    return kUnitMinLen<T>(path, level);
+#endif
 }
 template <class T> inline int unit_min_len(bool path, int level) noexcept {
     const int64_t o = band_gates()[1].load(std::memory_order_relaxed);
     return o < 0 ? kUnitMinLen<T>(path, level) : (o > (1 << 30) ? (1 << 30) : static_cast<int>(o));
+}
+template <class T> inline int unit_own_min_len(bool path, int level) noexcept {
+    const int64_t o = band_gates()[1].load(std::memory_order_relaxed);
+    return o < 0 ? kUnitOwnMinLen<T>(path, level) : (o > (1 << 30) ? (1 << 30) : static_cast<int>(o));
 }
 // The narrowed Scores walk (Aligner::narrow_viterbi_): an int32 / int64 pair narrowed onto
 // int16 runs int16 `auto`'s Scores fill where int16's own `auto` would (auto_scores_) and
