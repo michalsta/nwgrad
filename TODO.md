@@ -740,7 +740,8 @@ several threads.
   `grads_into`) and the streaming `align()` still start n_threads; a call on part of a
   batch is sized by the whole batch; the cost units (1 / 2 / 10 for score / tables / soft)
   are three numbers for what the fills really cost (a banded step, a tracked batch and
-  float32 against double soft all differ). The constant (100k cells a thread) fitted
-  wloczykij and nighthaven alike; solace and spot are unmeasured.
+  float32 against double soft all differ). The constant (50k cells a thread) is
+  nighthaven's; wloczykij's own is 100-150k (a per-host constant, e.g. from timing the
+  first call's thread starts, would give it another ~10 %); solace and spot are unmeasured.
 - **The `Work` lease of a fresh worker**: what a started thread does before its first cell
   (lease, buffers) was not separated from the start cost here.
