@@ -340,11 +340,12 @@ M1 (NEON). All builds use release-wheel compiler flags.
   (integers 1.2-1.8x at 200-300 residues, up to 2.4x with more threads than cores), and
   double leaves the shared fill where its own Grid fill wins (local: 1.2-1.6x from 200
   residues).
-- Unit-cost Global linear problems (edit distance in disguise) on AVX2 / AVX-512: pairs that
-  run their own fill take the bit-parallel tier from 12 residues (score only) or 24
-  (paths) instead of 140 / 180: 1.3-3.4x for standalone pairs and `fill="striped"`
-  batches at L12-L180. float32 / double batches of L45-L180 no longer fall between the
-  shared fill and the tier (score-only L130 2.3x, paths 1.1-1.8x).
+- Unit-cost Global linear problems (edit distance in disguise): pairs that run their own
+  fill take the bit-parallel tier from 12-24 residues instead of 95-180: 1.3-5x for
+  standalone pairs and `fill="striped"` batches at L12-L180, every level. float32 /
+  double batches no longer fall between the shared fill and the tier (AVX2 score-only
+  L130 2.3x, paths 1.1-1.8x; SSE double score-only L40-L100 2-2.7x). AArch64 and the
+  SSE levels have measured floors of their own (NEON L100-L160: 1.3-2.6x).
 
 ### Platforms and packaging
 

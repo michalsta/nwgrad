@@ -6733,8 +6733,16 @@ score-only float narrowing is off there), and the tier beats it from L20. Own fl
 for scores and paths (L12 scores 1.26-1.87, paths 1.07-1.47; L30 1.6-2.5; L100 2.5-3.7).
 With them, default / the better of tier forced on and off at L40-L200, one thread and
 four: 0.97-1.02 in every cell but float32 score L40-L60 before its own floor (0.44-0.69).
-The SSE levels keep one floor (the plan's) and their old float rows: the same two
-questions are open there (TODO.md). Results are unchanged (the tier is exact);
+**And so do the SSE levels** (wloczykij, Piledriver sse4, the same sweeps). There the
+float rows were the same trap as AVX2's, sprung harder: double score-only at L40-L100 ran
+at 0.37-0.49 of the better arm. Plan floor, tier / shared fill at one thread (8 threads on
+one node agree within 0.1): paths L60 0.84-0.87, L80 1.01-1.04, L100 1.14-1.26, L130
+1.40-1.43; scores L80 0.87-0.99, L100 0.94-1.22, L130 1.75-2.05 -- 80 and 110 for int16 /
+int32 / float32 / double (int64 keeps 45 / 24). Own floor 20 (tier / own fill: scores L20
+1.12-1.30, L45 1.4-1.8, L100 2.2-2.8; paths L20 2.0-2.3, int16 1.25, L45 4.9-5.2, L100
+2.7-3.8), where an own-fill pair used to wait for 95 / 125. At 32 threads the tier's
+PATHS stop scaling there (L160: 0.51-0.57 of the shared fill, which the plan no longer
+uses at that length): not a floor matter, see TODO.md. Results are unchanged (the tier is exact);
 `test_unit_cost_policy_and_threads` counts the tier's runs against the own floor of the
 level it runs at.
 

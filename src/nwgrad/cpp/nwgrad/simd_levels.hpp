@@ -1226,10 +1226,16 @@ inline bool bitpar_unit_scores(const S* blk, std::size_t N, double gea, double g
 template <class T> constexpr int kUnitMinLen(bool path, int level) {
 #if !(defined(__aarch64__) || defined(_M_ARM64))
     if (level == static_cast<int>(SimdLevel::Baseline) || level == static_cast<int>(SimdLevel::Sse4)) {
-        if (std::is_same_v<T, double>) return 24;
-        if (std::is_same_v<T, float>) return path ? 28 : 40;
+        // Re-measured 2026-12-29 (wloczykij, the sweep of "Two floors" in AGENTS.md; tier /
+        // shared fill at one thread): float32 / double take the integer row here too (their
+        // own, 28 / 40 and 24, dated from float lanes: double score-only L40-L100 ran at
+        // 0.37-0.49 of the better arm, kept off the shared fill and then held to int16's
+        // floor by the narrowed aligner; float32 / double paths L40 0.67, L60 0.85).  Paths:
+        // L40 0.59-0.71, L60 0.84-0.87, L80 1.01-1.04, L100 1.14-1.26, L130 1.40-1.43.
+        // Scores: L80 0.87-0.99, L100 0.94-1.22, L130 1.75-2.05.  8 threads on one node
+        // agree (paths L60 0.86-0.94, L100 1.11-1.22; scores L100 1.01-1.06, L130 1.04-1.28).
         if (std::is_same_v<T, std::int64_t>) return path ? 45 : 24;
-        return path ? 95 : 125;
+        return path ? 80 : 110;
     }
 #endif
     (void)level;
@@ -1267,11 +1273,13 @@ template <class T> constexpr int kUnitMinLen(bool path, int level) {
 // L100 1.7-2.0.  NEON (spot, the same sweep): scores L12 1.26-1.87, L20 1.41-1.80, L30
 // 1.57-1.93, L45 1.66-2.32, L64 2.07-2.80, L100 2.7-3.7; paths L12 1.07 (int16) and 1.33-1.47,
 // L20 1.43-1.78, L30 2.25-2.54, L45 3.5-3.7, L64 2.1-2.3, L100 2.5-2.7: 12 for both.
-// The SSE levels keep the plan's row (unmeasured apart from it).
+// The SSE levels (wloczykij, Piledriver sse4): scores L12 0.95-1.02, L20 1.12-1.30, L30
+// 1.19-1.38, L45 1.4-1.8, L64 1.9-2.1, L100 2.2-2.8; paths L12 1.28-1.50 (int16 0.88), L20
+// 2.0-2.3 (int16 1.25), L30 3.1-3.5 (1.86), L45 4.9-5.2 (2.64), L100 2.7-3.8: 20 for both.
 template <class T> constexpr int kUnitOwnMinLen(bool path, int level) {
 #if !(defined(__aarch64__) || defined(_M_ARM64))
     if (level == static_cast<int>(SimdLevel::Baseline) || level == static_cast<int>(SimdLevel::Sse4))
-        return kUnitMinLen<T>(path, level);
+        return 20;
     return path ? 24 : 12;
 #else
     (void)path; (void)level;

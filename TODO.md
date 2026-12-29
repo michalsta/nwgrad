@@ -542,11 +542,12 @@ Open before it can go in:
 
 ## The unit-cost tier: what is left (branch `perf/bitpar-unit`, 2026-12-24; AGENTS.md "The unit-cost tier")
 
-- **The floors on the SSE levels after the float route** (2026-12-29). AVX2 and AArch64
-  got an own-fill floor and plan rows of their own; the SSE row's float floors (24-40)
-  predate the float route too, and its own-fill crossover was never measured apart from
-  the plan's. Sweep on wloczykij (`p_uc2.py` / `p_uc3.py` of that session: tier forced on /
-  off under fill "interpair" and "striped", L12-L200, every type).
+- **The tier's paths at 32 threads on wloczykij** (2026-12-29): unit-cost DNA paths at
+  L160, tier / shared fill 0.51-0.57 (one thread 1.5-1.7, 8 threads on one node 1.3-1.4),
+  and the fleet's DNA L100 Global linear path cell is 2.1-2.4x behind WFA2 at 32 threads
+  (1.02-1.04 at one). Suspect: the tier's per-thread scratch (`BitparScratch`, the stored
+  bit vectors of a path), built and page-faulted by every call's fresh workers, as the
+  narrowed fill's was (`nw_pooled_scratch`).
 
 - **AVX-512 (solace) and NEON (spot) are untimed**; the vector pass there is compiled and, for
   NEON, not yet run at all (no aarch64 host was up).  Run `ctest -R bitpar`-equivalent
