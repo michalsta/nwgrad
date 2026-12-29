@@ -4561,15 +4561,19 @@ private:
     // The worker count of a call: n_threads, or fewer when the batch is too small to pay for
     // them.  A started thread costs the call a fixed time (creation, wake-up, its Work's
     // lease), so a call of W cells on t threads takes about c t + W / t and is fastest at
-    // t = sqrt(W / c).  c is ~100k score-only cells' worth of time on both hosts it was
-    // measured on (kThreadCells; wloczykij starts threads four times slower than nighthaven
-    // and fills cells about as much slower).  A table fill counts double, a soft pass ten
+    // t = sqrt(W / c).  c is 50-150k score-only cells' worth of time on the hosts it was
+    // measured on (kThreadCells, below).  A table fill counts double, a soft pass ten
     // times.  The cells are the whole batch's (a call on part of it keeps more workers, as
     // before), summed only until they pass n_threads^2 * kThreadCells, so a large batch
     // pays a few thousand additions.  Gate `call_threads` / NWGRAD_CALL_THREADS=0: n_threads
     // always.  The plans' byte budgets keep reading n_threads as set: no route moves, and
     // results cannot (the same workers drain the same queue).
-    static constexpr double kThreadCells = 100000.0;
+    // 50k, not the 100-150k that fits wloczykij's best counts: nighthaven starts threads
+    // faster than it fills cells, and at 100k a 3 M-cell call ran on 5 of its 6 threads at
+    // 0.93-0.96 of the speed of 6 (score-only and path calls, DNA and protein L130-L200).
+    // Too many threads by a factor f costs (f + 1 / f) / 2, so 50k costs wloczykij ~6-15 %
+    // of what it could have at its own constant, against 2-5x gained.
+    static constexpr double kThreadCells = 50000.0;
     int call_threads_() const noexcept {
         const int nt = s_.n_threads;
         if (nt <= 1 || !nw_call_threads_on()) return nt;
