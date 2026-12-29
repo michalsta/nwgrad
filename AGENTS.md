@@ -189,7 +189,7 @@ ISA selection is a **function-pointer table**, one entry per level, resolved onc
 
 The fix alone made the sse2 hard step 0.65× (nighthaven 0.365 → 0.237 s) and 0.68× (skynet 1.118 → 0.760 s). What is left for sse4, ~10 % on Piledriver and ~20 % on Alder Lake, is the blends and the 64-bit compares, which need SSE4.1. Protein (`bench_simd`, striped `std::simd` kernels, untouched by the fix), throughput sse4 / sse2: global 200 aa 1.18–1.33×, local 200 aa 1.13–1.17×, global 1000 aa 0.97–1.14×, local 1000 aa 1.00–1.10× (nighthaven, skynet; 1 and 12/16 threads). Bit-exact like every level (ctest per level, the Python suite under `NWGRAD_FORCE_KERNEL=sse4` on skynet and wloczykij).
 
-**`parallel.hpp`** — `run_workers_guarded()`: runs a worker on N threads and **captures the first exception to an `exception_ptr`, rethrowing it on the caller's thread after join**. Without this, a throw escaping a `std::thread`'s callable calls `std::terminate` — the batch workers *can* throw (unmet preconditions, alphabet mismatches), so calling `compute_grad()` before `align_full()` used to abort the interpreter with no traceback. Any new throw site inside a worker is safe only because of this. `default_thread_count()` (what `n_threads=0` means) counts physical cores **among the CPUs in the affinity mask** (`allowed_cpus()`, Linux `sched_getaffinity`; scan fix O2, 2026-10-08), falling back to the allowed logical count: under `taskset -c 0` it is 1, where it used to be the host's 60. Not read: cgroup CPU quotas (`cpu.max`) — see `TODO.md`.
+**`parallel.hpp`** — `run_workers_guarded()`: runs a worker on N threads and **captures the first exception to an `exception_ptr`, rethrowing it on the caller's thread after join**. The threads start each other in a 4-ary tree and none starts once a worker has returned ("How a call's workers start"): a worker must drain a shared queue and must not count on its siblings arriving. Without this, a throw escaping a `std::thread`'s callable calls `std::terminate` — the batch workers *can* throw (unmet preconditions, alphabet mismatches), so calling `compute_grad()` before `align_full()` used to abort the interpreter with no traceback. Any new throw site inside a worker is safe only because of this. `default_thread_count()` (what `n_threads=0` means) counts physical cores **among the CPUs in the affinity mask** (`allowed_cpus()`, Linux `sched_getaffinity`; scan fix O2, 2026-10-08), falling back to the allowed logical count: under `taskset -c 0` it is 1, where it used to be the host's 60. Not read: cgroup CPU quotas (`cpu.max`) — see `TODO.md`.
 
 **`batch_engine.hpp`** — `BatchEngine<T, GapModel, AlignMode>`: the batch layer (0.6 restructure, branch `restructure`, 2026-10-07). A batch holds pairs of **one problem type**, and every pair's state lives in flat arrays the engine owns: codes (`ca_`/`cb_` + offsets), guides (`m+1` ints at `oa_[i] + i`), scores, a flags byte, and gradients (`n²+4` doubles, only when `grad_mode != None`). About 350 B per Manakov pair where a `SeqPair` object was 3,768 B inline (two whole `Aligner`s) and ~4.1 KB resident. The `Aligner`s exist once per **worker** (`Work`: one Full, one GuideBanded, one `DpBuffer`, gradient scratch), reused across pairs — `set_problem()` resets every per-problem field, and the old `BatchAligner` already ran one `Aligner` per thread this way. The pairs are given once, to the constructor (0.8: no appending, no segments), under ONE `AlignParams` and one Viterbi backend (`kernel_`); `set_params()` replaces the params. **The batch owns a COPY of its params** (`params_`, an `OwnedParams` that also holds a tracked batch's once-cast gaps and float32 matrix stack; scan fix B3, 2026-10-08): an in-place change to the caller's object (`__iadd__`, the gap or matrix setters) does not reach a batch or a `SeqPair` — `set_params()` does. (Borrowing had let cached results stay "valid" under params that had changed.) `params_` is shared with `gparams_`, the params pending guides belong to, so a superseded copy lives exactly as long as a guide needs it; the Python side pins nothing. Before 0.8 a batch held SEGMENTS (one per `add_many()` call, each with its own params and backend), with copies deduplicated by value so the inter-pair plan, which grouped by params address, still shared fills across them; 0.8 removed all of it. Every per-pair operation (`run_full_`, `run_banded_`, `run_interleaved_`, `run_soft_lane_`, `resolve_guide_`, ...) is a port of the `SeqPair` method it replaced, the same `Aligner` calls in the same order; the schedulers (dynamic, sorted with reserve, banded LPT) and both interpair paths (plan cached by default ISA / `hb_cutoff`, every group on the batch's one backend; band groups by guide midpoint) are `SeqPairBatch`'s, minus the per-pair gap-model/mode keys. `align_stream()` is the old `BatchAligner::align` (O(threads) memory, sequences encoded per worker, soft = forward-backward only, per-thread gradient merge), ported verbatim minus its 4-way `DISPATCH`.
 - **Stored paths** (`keep_paths`): run-length ops `(type << 30) | len` plus the end cell, per pair, kept only on request; `aligned()` / `coordinates()` / `cigar()` (and the batch `cigars()`) read them. They replace the per-pair DP tables the old `align_full()` retained. Every computation publishes its gradient at once (0.8 removed the 0.7 pair calls that held it back, and the batch `compute_grad()` bridge that released it).
@@ -6886,6 +6886,62 @@ levels, int64 linear L1200 at sse2 1.04).
 **A wrong turn worth recording.** I first moved the rows away from the stack and the code
 bytes (two layouts, `perf/band-layout`): 4 KB aliases fell from 1.4e8 to 4.3e7 a run and
 the time did not move. The blocked forwards were the larger count all along.
+
+### How a call's workers start (branch `perf/spawn-tree`, 2026-12-29)
+
+**Why.** I had gone to wloczykij after the tier's paths, which at 32 threads read half the
+shared fill's speed, and found the tier innocent and something older underneath it: on
+that host *every* batch call cost about 2 ms at 32 threads and 4-6 ms at 64, whatever it
+held. `run_workers_guarded` started its threads one after another from the calling
+thread, which did no work until the last was up. A micro-benchmark of bare `std::thread`s
+there (Piledriver, 64 cores, 8 nodes): 42 us in the creator per thread, serially (63
+threads: 2.7 ms), ~50 us for a started thread to wake (in parallel with its siblings),
+8 us per join. nighthaven: 17-25 us, ~50 us, ~7 us. `n_threads=0` means 32-64 threads
+on such a host, so a default call paid milliseconds before its first cell: a 2.5 M-cell
+score-only call took 0.39 ms at 4 threads and 2.6 ms at 32 or 64.
+
+**What.** The workers start each other (parallel.hpp): the caller starts four threads
+and goes to work; thread i of a 4-ary heap starts threads 4i + 1 .. 4i + 4, then works.
+64 threads are up after three rounds of four starts, and up to five threads start
+exactly as before. And nobody starts a thread once any worker has RETURNED (`done`):
+every worker drains a shared queue and returns only when nothing is left to claim (the
+sorted scheduler's worker claims the chunks of workers that never came), so a small
+call starts only the threads it has time for. That is the same property that already
+made a failed thread launch harmless, and it is now stated as the launcher's contract:
+**a worker must not return while work is unclaimed, and must not need a given number of
+workers to arrive.** Joining is in slot order: slot c is written by thread (c - 1) / 4
+before it works and read only after that thread was joined or found never started.
+A binary tree with one start by the caller was the first form; it read 1.03-1.07 at 4-8
+threads on wloczykij (each level of the tree pays the 50 us wake once more), so the tree
+is four wide.
+
+**Measured** (`p_thr.py` of the session: int16 affine Global DNA batches of 16-1024 pairs,
+L50-L1000, score-only and paths, 22 cells; time per call, best of 12 calls x 3 processes,
+alternated; new / main, geomean):
+
+| threads | wloczykij (Piledriver) | nighthaven (binary-tree form) |
+|---|---|---|
+| 1 | 1.00 | 1.01 |
+| 4 (nighthaven 2, 3) | 0.98 | 1.01, 0.99 |
+| 8 (nighthaven 6) | 0.97 | 1.00 |
+| 16 (nighthaven 12) | 0.93 | 0.99 |
+| 32 | 0.79 | |
+| 64 | 0.63 | |
+
+wloczykij at 64 threads, main -> new, us a call: score L50 x 512 pairs 2430 -> 1048, L100 x
+1024 6085 -> 2254, L300 x 64 5837 -> 1911, L300 x 256 5559 -> 2352; paths L50 x 512 5801 ->
+1687, L100 x 1024 5439 -> 2492, L300 x 64 4782 -> 2056. Results cannot change (the same
+workers, the same queue). What is left there: those calls still cost 2-6x what they do
+at their best thread count (score L100 x 256: 392 us at 4 threads, 1278 at 64) -- the tree
+is fully up before a mid-sized call ends, and 64 fresh workers each lease and warm a
+`Work`. A worker count sized to the call's cells would take that (TODO.md); so would the
+thread pool (#47).
+
+**Tests.** `tests/cpp/test_parallel.cpp` (`[parallel]`): every task of a shared queue done
+exactly once and at most n workers, for n from -3 to 64 and 0 to 20000 tasks; all n
+workers arrive when the work lasts; a worker's exception reaches the caller and the
+launcher works afterwards; nested calls and `nw_concurrent_workers`. Under TSan clean
+(skynet). Python suite: nighthaven 8461 passed (binary-tree form).
 
 ### Python bindings (`py_exports.cpp`)
 
