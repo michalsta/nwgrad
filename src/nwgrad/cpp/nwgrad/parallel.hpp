@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <exception>
 #include <fstream>
 #include <mutex>
@@ -218,26 +219,55 @@ inline void run_workers_guarded(int n_threads, Worker&& worker) {
         }
     };
 
-    // A launch can fail (std::system_error when the process or user is out of
-    // threads, bad_alloc).  Unguarded, that exception unwound through `threads`
-    // while earlier workers were still joinable, and a joinable std::thread's
-    // destructor calls std::terminate — the interpreter died with no traceback.
-    // Instead, stop launching and carry on with the workers that did start: every
-    // worker drains a shared queue (the sorted scheduler sweeps up chunks whose
-    // owner never started), so fewer threads still means all the work, done
-    // correctly.  The reserve() is inside the try for the same reason — it
-    // allocates, and before it no thread exists to orphan.
+    // HOW THE WORKERS START (2026-12-29).  Not one after another from the calling thread:
+    // a thread start costs the starter ~10 us on a desktop core and ~65 us on wloczykij
+    // (Piledriver, 64 cores), so a call paid n_threads of them before its first cell --
+    // there 2 ms at 32 threads and 4.2 ms at 64 whatever the batch held (a 2.5 M-cell score
+    // call: 0.38 ms at 4 threads, 2.0 ms at 32).  Instead the caller starts ONE thread and
+    // goes to work; thread i (1-based, a binary heap) starts threads 2i and 2i + 1 and then
+    // works too, so n threads are up after ~log2(n) starts, not n.  And nobody starts a
+    // thread once any worker has RETURNED: every worker drains a shared queue and returns
+    // only when nothing is left to claim (the sorted scheduler's worker claims the chunks of
+    // workers that never came), so a late thread would find nothing.  A small call thus
+    // starts the few threads it has time for.  The same property is what makes a failed
+    // launch harmless (std::system_error when the process or user is out of threads,
+    // bad_alloc): that thread and the ones it would have started are simply absent, and the
+    // work is still all done.  (Unguarded, such an exception unwound through joinable
+    // threads, whose destructor calls std::terminate: the interpreter died with no
+    // traceback.)
+    // Joining: slot c is written by thread c / 2 (slot 1 by the caller) before that thread
+    // works, and is read here only after thread c / 2 has been joined -- index order -- or
+    // was never started, in which case c was not either.
+    std::atomic<bool> done{false};
     std::vector<std::thread> threads;
+    const int nt = n_threads - 1;                       // threads to start, slots 1..nt
     try {
-        threads.reserve(static_cast<size_t>(n_threads - 1));
-        for (int t = 0; t < n_threads - 1; ++t)
-            threads.emplace_back(guarded);
+        threads.resize(static_cast<size_t>(nt) + 1);
     } catch (...) {
-        // Fall through with however many started — possibly none, in which case
-        // the calling thread below does all of it.
+        threads.clear();
     }
+    const int slots = static_cast<int>(threads.size()) - 1;
+    struct Node {
+        std::vector<std::thread>& th; std::atomic<bool>& done; const int slots;
+        decltype(guarded)& run;
+        void start(int c) const noexcept {
+            if (c > slots || done.load(std::memory_order_relaxed)) return;
+            try {
+                th[static_cast<size_t>(c)] = std::thread([self = *this, c]() noexcept { self.body(c); });
+            } catch (...) {}
+        }
+        void body(int i) const noexcept {
+            start(2 * i); start(2 * i + 1);
+            run();
+            done.store(true, std::memory_order_relaxed);
+        }
+    };
+    const Node node{threads, done, slots, guarded};
+    node.start(1);
     guarded();
-    for (auto& t : threads) t.join();
+    done.store(true, std::memory_order_relaxed);
+    for (int c = 1; c <= slots; ++c)
+        if (threads[static_cast<size_t>(c)].joinable()) threads[static_cast<size_t>(c)].join();
 
     if (first_err) std::rethrow_exception(first_err);
 }
