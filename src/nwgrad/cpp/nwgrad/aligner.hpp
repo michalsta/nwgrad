@@ -4072,7 +4072,14 @@ private:
     // L1000-L1500, 1 thread, where nighthaven (Alder Lake, the primary target) had Grid 3-9 %
     // faster at 1 and 6 threads; a level constant cannot tell them apart and a Tiger Lake runs
     // the AVX-512 level anyway, so AVX2 follows nighthaven.
-    static constexpr int kLocalGridMinRowsI16Avx2 = 1000, kLocalGridMinRowsI16Neon = 600,
+    // AVX2 again, 2026-12-29 (after Grid's striped base block, #45): 600.  nighthaven, int16
+    // Local affine paths, pairs within +-10 % of L, Mcell/s forced Pointers -> forced Grid,
+    // 1 / 6 threads: protein L560 2966 -> 3030 / 13900 -> 13650, L650 3000 -> 3460 / 14170 ->
+    // 16020, L750 2930 -> 3720 / 14310 -> 16930, L850 3090 -> 4070 / 14580 -> 18620; DNA L560
+    // 3040 -> 3240 / 14350 -> 14700, L650 3060 -> 3760 / 14730 -> 17120, L750 3070 -> 4040 /
+    // 14540 -> 18270, L850 3130 -> 4380 / 14790 -> 20230.  (Half of an L560 batch is under
+    // hb_cutoff and runs Pointers either way.)  The same path: Grid's is Pointers'.
+    static constexpr int kLocalGridMinRowsI16Avx2 = 600, kLocalGridMinRowsI16Neon = 600,
                          kLocalGridMinRowsI16Sse = 1000, kLocalGridOff = std::numeric_limits<int>::max();
     static int local_grid_min_rows(int backend) noexcept {
         int r = 0;
