@@ -7050,7 +7050,30 @@ there on wloczykij: the tier runs FASTER at 16 threads than at 32 from L100 up (
 against 29998) -- those calls last 1-2 ms, and the sized worker count's constant (50k) is
 nighthaven's, too eager for that host.
 
-**Checks.** nighthaven Python suite 8608 passed, cudak 7935.
+**The tier weighs a quarter in the worker count** (`kTierUnit`, `call_threads_`). The run
+of 32 threads losing to 16 above was not sharing but start-up once more: `perf stat` showed
+the same instructions and 34 % more cycles a call at 32 threads, with twice the page faults
+(fresh thread stacks) and thirty context switches a call. The sized worker count counted
+cells, and the bit-parallel tier does a cell in a quarter of a fill's time, so it started
+four times the threads the work paid for. A batch whose pairs the tier takes (the plan's
+own rule, `unit_plan_min_`, and a mean length at or past the floor) now counts 0.25 a cell.
+Sized at the host's thread count against the BEST fixed count (wloczykij 4-64, nighthaven
+1-12; calls of 1, 4, 16, 64 M cells at L100 and L300, score and path; geomean, worst cell):
+
+| weight | wloczykij | nighthaven |
+|---|---|---|
+| 1 (before) | 0.73, 0.49 | 0.93, 0.75 |
+| 0.5 | 0.90, 0.64 | 0.96, 0.85 |
+| **0.25** | **1.01, 0.82** | **0.98, 0.85** |
+| 0.125 | 1.02, 0.70 | 0.955, 0.77 |
+
+(wloczykij's ratios pass 1 because its best count for the smallest calls is below 4, the
+least I timed fixed; nighthaven's 0.85 cells are 64 M-cell calls where 12 hyperthreads beat
+its 6 cores, which no weight reaches.) wloczykij, 64 threads asked, 16 M cells at L300
+score-only: 19600 Mcell/s as it was, 33100 now (all 64 threads started: 9239).
+
+**Checks.** nighthaven Python suite 8608 passed, cudak 7935 and ctest 19/19 (before the
+weight; after it: see the PR).
 
 ### Python bindings (`py_exports.cpp`)
 

@@ -4614,10 +4614,19 @@ private:
     // Too many threads by a factor f costs (f + 1 / f) / 2, so 50k costs wloczykij ~6-15 %
     // of what it could have at its own constant, against 2-5x gained.
     static constexpr double kThreadCells = 50000.0;
+    static constexpr double kTierUnit = 0.25;
     int call_threads_() const noexcept {
         const int nt = s_.n_threads;
         if (nt <= 1 || !nw_call_threads_on()) return nt;
-        const double unit = grad_mode_ == GradMode::Soft ? 10.0 : grad_mode_ == GradMode::None ? 1.0 : 2.0;
+        double unit = grad_mode_ == GradMode::Soft ? 10.0 : grad_mode_ == GradMode::None ? 1.0 : 2.0;
+        // A batch the unit-cost tier takes (bit-parallel: several times fewer ns a cell) is
+        // a quarter of the work its cells say.  Unweighted, sized / best fixed thread count
+        // over 1-64 M-cell calls at L100 and L300 read 0.73 on wloczykij (0.49 at worst) and
+        // 0.93 on nighthaven; at 0.25, 1.01 and 0.98 (0.5: 0.90 / 0.96; 0.125: 1.02 / 0.955).
+        if (const int um = unit_plan_min_(grad_mode_ == GradMode::None); um > 0) {
+            const size_t n = size();
+            if (n && std::min(oa_.back(), ob_.back()) / n >= static_cast<size_t>(um)) unit *= kTierUnit;
+        }
         const double limit = static_cast<double>(nt) * nt * kThreadCells / unit;
         double cells = 0;
         const size_t n = size();

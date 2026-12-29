@@ -232,6 +232,9 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   different cores. 6 threads on a desktop: unit-cost pairs of 30-100 residues 1.1-1.6x;
   16-64 threads on a 64-core host: 1.5-3.3x at 50-100 residues, plain affine fills at 50
   residues 1.7-2.7x. `NWGRAD_CLAIM_CHUNK=0` restores one pair a claim.
+- The sized worker count weighs a unit-cost batch a quarter of its cells (the bit-parallel
+  tier is that much faster): small edit-distance calls no longer start four times the
+  threads they pay for (64-core host, calls of 4-64 M cells: 1.3-1.9x).
 - A batch call starts only as many workers as its size pays for (about the square root
   of its cells / 50k, at most `n_threads`): small and mid-sized batches on many-core
   hosts no longer pay for threads that find no work. With the start tree below, a

@@ -766,6 +766,9 @@ several threads.
   the streaming `align()`, group tasks (a group's W pairs are scattered over the arrays by
   the plan's sort, so two workers' groups can still share lines of `flags_` / `scores_`),
   and `weighted_grad`'s blocks. `perf c2c` on wloczykij would show which lines.
-- **wloczykij runs short-pair calls faster at 16 threads than at 32** (tier L100 score 38049
-  against 29998 Mcell/s; 64 M cells a call, 1-2 ms): the sized worker count's 50k constant
-  is nighthaven's. A per-host constant (time the first call's thread starts) is the fix.
+- **The worker count still counts cells, not time.** The unit-cost tier now weighs 0.25
+  (`kTierUnit`); the other fast paths do not weigh less than a fill: the int8 / int16
+  score tiers, the adaptive band (a few per cent of the table), inter-pair groups at 32
+  lanes. Each makes a call cheaper than its cells say and so over-threads small calls,
+  most on wloczykij, whose thread starts cost twice nighthaven's. A per-host constant
+  (time the first call's thread starts) and a per-route weight are the fix.
