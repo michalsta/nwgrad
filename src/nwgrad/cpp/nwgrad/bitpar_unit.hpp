@@ -177,24 +177,41 @@ inline long long bitpar_band_scalar(BitparScratch& s, int m, int n, int w, long 
 // (a gap in B), 2 a horizontal one (a gap in A) -- band_run's linear hops.  False if the
 // walk leaves the columns a block ran (never, on a band that holds every optimal path).
 inline bool bitpar_walk(const BitparScratch& s, int m, int n, std::vector<unsigned char>& hops) {
-    hops.clear();
-    hops.reserve(static_cast<std::size_t>(m) + static_cast<std::size_t>(n));
+    // The walk runs end to start and the path is wanted start to end: the moves are
+    // written from the back of an m + n buffer, and the unused front is dropped once.
+    // Everything about a cell's trace words but the column is fixed inside a block of 64
+    // rows, so it is worked out a block, not a move (it was: a 64-bit division by tr_B, a
+    // push_back and its capacity test for every move, and a reversal at the end; DNA L100
+    // unit-cost paths spent more on the walk than on the fill).
+    const std::size_t cap = static_cast<std::size_t>(m) + static_cast<std::size_t>(n);
+    hops.resize(cap);
+    unsigned char* const h = hops.data();
+    std::size_t pos = cap;
     const std::size_t TB = static_cast<std::size_t>(s.tr_B);
+    const std::ptrdiff_t stride = static_cast<std::ptrdiff_t>(2 * TB);
     const std::uint64_t* const tr = s.tr.data();
     int i = m, j = n;
     while (i > 0 && j > 0) {
         const long long r = (i - 1) >> 6;
-        if (j < 64 * r + 1 + s.tr_lo || j > 64 * r + 64 + s.tr_hi) return false;
         const std::size_t g = static_cast<std::size_t>(r) / TB, l = static_cast<std::size_t>(r) - g * TB;
-        const std::uint64_t* const p = tr + s.tr_base[g] + static_cast<std::size_t>(j + static_cast<long long>(l) - s.tr_t0[g]) * 2 * TB;
-        const int bit = (i - 1) & 63;
-        if ((p[l] >> bit) & 1) { hops.push_back(0); --i; --j; }
-        else if ((p[TB + l] >> bit) & 1) { hops.push_back(1); --i; }
-        else { hops.push_back(2); --j; }
+        const long long jlo = 64 * r + 1 + s.tr_lo, jhi = 64 * r + 64 + s.tr_hi;   // the columns block r ran
+        // column j's words: DG at tr[off0 + j * stride], UP TB words on (an offset, not a
+        // pointer: before j is added it may lie ahead of the array)
+        const std::ptrdiff_t off0 = static_cast<std::ptrdiff_t>(s.tr_base[g])
+            + (static_cast<std::ptrdiff_t>(l) - static_cast<std::ptrdiff_t>(s.tr_t0[g])) * stride + static_cast<std::ptrdiff_t>(l);
+        const int ilo = static_cast<int>(64 * r);       // the block's rows are ilo + 1 .. ilo + 64
+        while (i > ilo && j > 0) {
+            if (j < jlo || j > jhi) return false;
+            const std::uint64_t* const q = tr + (off0 + static_cast<std::ptrdiff_t>(j) * stride);
+            const int bit = (i - 1) & 63;
+            if ((q[0] >> bit) & 1) { h[--pos] = 0; --i; --j; }
+            else if ((q[TB] >> bit) & 1) { h[--pos] = 1; --i; }
+            else { h[--pos] = 2; --j; }
+        }
     }
-    if (i > 0) hops.insert(hops.end(), static_cast<std::size_t>(i), 1);
-    if (j > 0) hops.insert(hops.end(), static_cast<std::size_t>(j), 2);
-    std::reverse(hops.begin(), hops.end());
+    for (; i > 0; --i) h[--pos] = 1;
+    for (; j > 0; --j) h[--pos] = 2;
+    if (pos) hops.erase(hops.begin(), hops.begin() + static_cast<std::ptrdiff_t>(pos));
     return true;
 }
 
