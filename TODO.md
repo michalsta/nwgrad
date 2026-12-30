@@ -556,13 +556,12 @@ Open before it can go in:
 ## The unit-cost tier: what is left (branch `perf/bitpar-unit`, 2026-12-24; AGENTS.md "The unit-cost tier")
 
 - **Small calls at many threads: 60-80 us a started thread on wloczykij** (2026-12-29).
-  A 4 M-cell batch costs ~1 ms at 16 threads and ~3 ms at 32, whatever fills it; with 32 M
-  cells the same pairs scale (13500-21700 Mcell/s at 16 threads, 10800-14800 at 32). This is
-  what the Piledriver loss map's 32-thread cells are (DNA L100 Global linear paths 2.1-2.4x
-  behind WFA2 at 32 threads, 1.02-1.04 at one). Answers: the thread pool (PR #47, held
-  back), or a worker count scaled to the call's cells (`run_workers_guarded`'s callers clamp
-  to tasks only; ~250k cells a worker would have started 16 here). Not the tier, not
-  scratch (#105: 1.2-1.4x, the collapse stays).
+  A 4 M-cell batch cost ~1 ms at 16 threads and ~3 ms at 32, whatever filled it. Since
+  answered by the start tree (#106) and the sized worker count (#107). That was NOT the
+  whole of the loss map's 32-thread unit-cost cells, as this note first claimed: with both
+  in, DNA L100 Global linear paths at 32 threads were still 2.3x behind WFA2 on a 300 M-cell
+  batch. The rest was false sharing between workers that claimed one pair at a time, and
+  a worker count that took the tier's cells for a fill's (#108).
 
 - **AVX-512 (solace) and NEON (spot) are untimed**; the vector pass there is compiled and, for
   NEON, not yet run at all (no aarch64 host was up).  Run `ctest -R bitpar`-equivalent
