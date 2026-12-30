@@ -227,6 +227,10 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - **Windows** (below), including building from source with MinGW-w64.
 
 ### Performance
+- Protein Global alignments of related sequences run on the adaptive band far more often
+  on AVX2 and AVX-512: the band's score lookups are gathered there, and its budget was
+  re-set to match. 700-3000 residues at 2-7 % divergence: paths 1.5-5x, scores 1.3-2.9x
+  (linear gaps gain most). Results are bit for bit the same.
 - Protein score-only batches of 40-100 residues take the shared kernel again (BLOSUM-class
   parameters, any integer or float type): 1.2-1.5x at 60 residues on AVX2, up to 1.9x at
   40 residues on SSE4. Protein Local alignments with paths or gradients keep the shared
