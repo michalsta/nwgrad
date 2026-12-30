@@ -1168,7 +1168,7 @@ private:
                  s_.traceback == TracebackMode::Grid) &&
                 bitpar_unit_scores(params.matrix.data(), static_cast<std::size_t>(params.matrix.size()),
                                    params.gap_extend_a, params.gap_extend_b))
-                unit_min = bm == 2 ? 1 : static_cast<size_t>(std::max(1, unit_min_len<T>(!rows, backend)));
+                unit_min = bm == 2 ? 1 : static_cast<size_t>(std::max(1, unit_min_len<T>(!rows, backend, s_.n_threads != 1)));
         for (size_t i = 0; i < N; ++i) {
             const size_t la = problems[i].seq_a.size(), lb = problems[i].seq_b.size();
             if (unit_min && std::min(la, lb) >= unit_min) { other.push_back(i); continue; }
@@ -3272,7 +3272,7 @@ private:
             if (!bitpar_unit_scores(p.matrix.data(), static_cast<std::size_t>(alpha_->size()), p.gap_extend_a, p.gap_extend_b)) return 0;
             const int backend = (kernel_ == kBackendAuto) ? global_default_backend() : kernel_;
             if (backend < 0) return 0;   // the scalar backend: no tier
-            return mode == 2 ? 1 : std::max(1, unit_min_len<T>(!rows, backend));
+            return mode == 2 ? 1 : std::max(1, unit_min_len<T>(!rows, backend, s_.n_threads != 1));
         } else {
             (void)rows;
             return 0;

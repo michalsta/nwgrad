@@ -1266,9 +1266,16 @@ template <class T> constexpr int kUnitMinLen(bool path, int level) {
     // 0.46-0.83, L160 0.77-0.95, L200 0.92-1.23, L250 1.01-1.41.  int64 as AVX2 (scores L130
     // 1.21, paths 1.01-1.07).
     if (level == static_cast<int>(SimdLevel::Avx512)) return path ? 200 : 230;
-    return path ? 180 : 140;
+    // AVX2 paths re-measured 2026-12-31 after the tier's walk was rewritten (bitpar_walk;
+    // nighthaven, the same sweep, tier / shared fill, int16 / int32 / float32 alike).  One
+    // thread: L120 0.85-0.87, L140 0.90-0.93, L160 1.00-1.02, L180 1.19-1.22 -> 160 (180
+    // before).  Six threads: L100 0.85-0.86, L120 0.97-0.98, L140 1.11-1.15, L160 1.30-1.32
+    // (the shared fill stops scaling there: 47000 Mcell/s from L120 to L160) -> 140 with
+    // several threads (kUnitPathMinLenAvx2Mt, applied in unit_min_len).
+    return path ? 160 : 140;
 #endif
 }
+inline constexpr int kUnitPathMinLenAvx2Mt = 140;
 // The floor for a pair that runs its OWN fill anyway (Aligner::band_call_: a standalone
 // pair, fill "striped", a pair no shared group took).  There the alternative is the
 // striped per-pair fill, and the tier wins nearly from the start: nighthaven AVX2, DNA
@@ -1291,9 +1298,17 @@ template <class T> constexpr int kUnitOwnMinLen(bool path, int level) {
     return 12;
 #endif
 }
-template <class T> inline int unit_min_len(bool path, int level) noexcept {
+// `several`: the batch runs more than one thread.
+template <class T> inline int unit_min_len(bool path, int level, bool several = false) noexcept {
     const int64_t o = band_gates()[1].load(std::memory_order_relaxed);
-    return o < 0 ? kUnitMinLen<T>(path, level) : (o > (1 << 30) ? (1 << 30) : static_cast<int>(o));
+    if (o >= 0) return o > (1 << 30) ? (1 << 30) : static_cast<int>(o);
+    const int k = kUnitMinLen<T>(path, level);
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    if (path && several && level == static_cast<int>(SimdLevel::Avx2) && !std::is_same_v<T, std::int64_t>)
+        return k < kUnitPathMinLenAvx2Mt ? k : kUnitPathMinLenAvx2Mt;
+#endif
+    (void)several;
+    return k;
 }
 template <class T> inline int unit_own_min_len(bool path, int level) noexcept {
     const int64_t o = band_gates()[1].load(std::memory_order_relaxed);
