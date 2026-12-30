@@ -766,8 +766,10 @@ several threads.
   the streaming `align()`, group tasks (a group's W pairs are scattered over the arrays by
   the plan's sort, so two workers' groups can still share lines of `flags_` / `scores_`),
   and `weighted_grad`'s blocks. `perf c2c` on wloczykij would show which lines.
-- **The worker count still counts cells, not time.** The unit-cost tier now weighs 0.25
-  (`kTierUnit`); the other fast paths do not weigh less than a fill: the int8 / int16
+- **The worker count still counts cells, not time.** Unit-cost batches now have a cost
+  model of their own (`kTierUnit`, `kTierPow`: min(0.25 c, 8 c^(5/8)) a pair, fitted on
+  10 %-substituted pairs; pairs far apart cost the tier more, unmeasured);
+  the other fast paths do not weigh less than a fill: the int8 / int16
   score tiers, the adaptive band (a few per cent of the table), inter-pair groups at 32
   lanes. Each makes a call cheaper than its cells say and so over-threads small calls,
   most on wloczykij, whose thread starts cost twice nighthaven's. A per-host constant

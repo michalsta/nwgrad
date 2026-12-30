@@ -4615,7 +4615,7 @@ private:
     // of what it could have at its own constant, against 2-5x gained.
     static constexpr double kThreadCells = 50000.0;
     static constexpr double kTierUnit = 0.25;
-    static constexpr double kTierPow = 1.6;
+    static constexpr double kTierPow = 8.0;
     int call_threads_() const noexcept {
         const int nt = s_.n_threads;
         if (nt <= 1 || !nw_call_threads_on()) return nt;
@@ -4625,19 +4625,20 @@ private:
         const size_t n = size();
         if (unit_plan_min_(grad_mode_ == GradMode::None) > 0) {
             // A batch with unit-cost parameters is far less work than its cells say, and the
-            // longer the pair the less: the bit-parallel tier's time a pair grows about as
-            // cells^0.75 (nighthaven, score-only, one thread: 0.33 us at L100, 2.3 at L300,
-            // 9 at L1000, 34 at L3000), and under the tier's floor the shared int8 / int16
-            // kernels run at about a quarter of a fill's cost.  A pair counts the lesser:
-            // min(kTierUnit c, kTierPow c^0.75) cells.  At most 1024 pairs are looked at,
-            // evenly spaced (two square roots each).  Timings: AGENTS.md, "Short pairs are
-            // claimed in runs".
+            // longer the pair the less: the bit-parallel tier's time a pair grows more slowly
+            // than its cells (nighthaven, score-only, one thread: 0.33 us at L100, 2.3 at
+            // L300, 9 at L1000, 34 at L3000), and up to about L100 such pairs cost a quarter
+            // of a fill's cells, tier or shared int8 / int16 kernels alike.  A pair counts
+            // min(kTierUnit c, kTierPow c^(5/8)) cells: the two meet at L100, and the exponent
+            // is the one that put the sized count nearest the best fixed one at L300, L1000
+            // and L3000 on both hosts (AGENTS.md, "Short pairs are claimed in runs").  At
+            // most 1024 pairs are looked at, evenly spaced (three square roots each).
             const size_t step = n / 1024 + 1;
             size_t seen = 0;
             for (size_t i = 0; i < n; i += step, ++seen) {
                 const double c = static_cast<double>(len_a(i) + 1) * static_cast<double>(len_b(i) + 1);
-                const double r = std::sqrt(c);
-                cells += std::min(kTierUnit * c, kTierPow * r * std::sqrt(r));
+                const double r = std::sqrt(c);   // c^(5/8) = c^(1/2) c^(1/8)
+                cells += std::min(kTierUnit * c, kTierPow * r * std::sqrt(std::sqrt(r)));
             }
             if (seen) cells *= static_cast<double>(n) / static_cast<double>(seen);
             if (cells >= limit) return nt;

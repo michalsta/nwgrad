@@ -7073,8 +7073,29 @@ least I timed fixed; nighthaven's 0.85 cells are 64 M-cell calls where 12 hypert
 its 6 cores, which no weight reaches.) wloczykij, 64 threads asked, 16 M cells at L300
 score-only: 19600 Mcell/s as it was, 33100 now (all 64 threads started: 9239).
 
-**Checks.** nighthaven Python suite 8608 passed, cudak 7935 and ctest 19/19 (before the
-weight; after it: see the PR).
+**And less the longer the pair** (`kTierPow`). A flat quarter still over-threaded long
+pairs: on wloczykij's loss map DNA L1000 ran *slower* on 32 free threads (4125 us) than on
+8 pinned to one node (3214 us). Not NUMA (numactl bindings changed nothing, and 8 free
+threads beat 8 bound ones): the tier's time a pair grows far more slowly than its cells
+(nighthaven, score-only, one thread: 0.33 us at L100, 2.3 at L300, 9 at L1000, 34 at
+L3000), so 300 pairs of L1000 are 9 ms of work, which 8 threads split perfectly and 32
+cannot start in time. A pair now counts min(0.25 c, 8 c^(5/8)) cells (the two meet at
+L100); at most 1024 pairs are sampled. Sized / best fixed count, calls of 1-300 M cells at
+L100, L300, L1000, L3000, score and path (16 cells a host; geomean, worst):
+
+| model | wloczykij | nighthaven |
+|---|---|---|
+| flat 0.25 | 0.78, 0.52 | 1.007, 0.93 |
+| 3000 a pair + 0.06 a cell | 0.96, 0.77 | 1.005, 0.91 |
+| 1.6 c^0.75 | 0.97, 0.77 | 0.996, 0.93 |
+| **8 c^(5/8)** | **0.98, 0.86** | **0.997, 0.94** |
+
+(3000 + 0.03 c read 0.99 on wloczykij and 0.965, worst 0.73, on nighthaven.) wloczykij,
+64 threads asked: L1000 score 300 M cells 165 -> 279 Gcell/s, L3000 211 -> 365, L1000 path
+140 -> 193.
+
+**Checks.** nighthaven Python suite 8608 passed, cudak 7935 and ctest 19/19 (the claims);
+with the flat weight nighthaven 8609, cudak 7936 and 19/19; the final head: see the PR.
 
 ### Python bindings (`py_exports.cpp`)
 
