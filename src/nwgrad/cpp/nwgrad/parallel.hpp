@@ -288,7 +288,13 @@ struct Slot {
     std::mutex m;
     std::condition_variable cv;
     bool posted = false;   // a job waits for this worker
+    // The slot's thread exists.  Written and read only by the slot's waker (its heap
+    // parent: one fixed worker, or the caller under call_mu), inside a call.
+    bool started = false;
 };
+
+struct Pool;
+inline void worker_main(Pool* p, Slot* s, int idx) noexcept;
 
 struct Pool {
     std::mutex call_mu;                         // held (try_lock) for a whole call
@@ -303,12 +309,40 @@ struct Pool {
     std::atomic<int> remaining{0};              // woken workers not yet finished
     std::mutex done_m;
     std::condition_variable done_cv;
+    std::atomic<int> n_started{0};              // threads created so far
 
     // Wake slot c (1-based: heap index, the caller is 0).
+    //
+    // A slot's thread is created at its FIRST wake, by its waker, and goes straight to
+    // the job.  Created ahead of the call (all of them in a burst by the caller, each
+    // parking at once) they were placed badly: a parked thread leaves its CPU idle, so the
+    // kernel's fork placement chose the same few CPUs near the creator again and again,
+    // the first wake found the workers stacked there, and only the periodic load balancer
+    // spread them.  wloczykij (64 cores, 8 nodes), 3333 protein L300 path pairs, a fresh
+    // process: 8 threads 51 44 43 44 41 37 36 35 ms a call where threads started per call
+    // ran 41 37 36 36; the fleet harness (one warm-up, best of five) read 45.6 ms for 26.0.
+    // A thread that starts on work keeps its CPU busy, so the next one lands elsewhere:
+    // the placement the start tree (threads per call) always had.
     void wake(int c) noexcept {
         if (c > k || done.load(std::memory_order_relaxed)) return;
         remaining.fetch_add(1, std::memory_order_acq_rel);
         Slot& s = *slots[static_cast<size_t>(c - 1)];
+        if (!s.started) {
+            try {
+                s.posted = true;   // no thread reads it yet; the new one finds its job posted
+                std::thread(worker_main, this, &s, c).detach();
+                s.started = true;
+                n_started.fetch_add(1, std::memory_order_relaxed);
+            } catch (...) {
+                // Out of threads: this slot (and the slots only it would wake) sit the call
+                // out; every worker drains shared counters, so the rest do all the work.
+                // The waker is still counted (or is the caller, who checks after its own
+                // work), so this cannot be the decrement that reaches zero unseen.
+                s.posted = false;
+                remaining.fetch_sub(1, std::memory_order_acq_rel);
+            }
+            return;
+        }
         { std::lock_guard<std::mutex> g(s.m); s.posted = true; }
         s.cv.notify_one();
     }
@@ -396,17 +430,13 @@ inline bool run(int n_threads, void (*fn)(void*), void* ctx) {
 
     const size_t want = static_cast<size_t>(n_threads - 1);
     try {
-        // reserve first: once a thread runs on a slot, recording the slot must not throw
-        // (a throwing push_back would free the slot under the live worker).
+        // Slots only: each slot's thread is created at its first wake (Pool::wake).  No
+        // worker touches the vector outside a call, so growing it here is safe.
         p->slots.reserve(want);
-        while (p->slots.size() < want) {
-            auto s = std::make_unique<Slot>();
-            std::thread(worker_main, p, s.get(), static_cast<int>(p->slots.size()) + 1).detach();
-            p->slots.push_back(std::move(s));
-        }
+        while (p->slots.size() < want) p->slots.push_back(std::make_unique<Slot>());
     } catch (...) {
-        // Out of threads (or memory): run on the workers that exist.  Every worker drains
-        // shared counters, so fewer threads still do all the work.
+        // Out of memory: run on the slots that exist.  Every worker drains shared
+        // counters, so fewer threads still do all the work.
     }
     p->fn = fn;
     p->ctx = ctx;
@@ -439,8 +469,7 @@ inline bool thread_pool_enabled() noexcept { return thread_pool_detail::enabled(
 inline int thread_pool_size() noexcept {
     thread_pool_detail::Pool* p = thread_pool_detail::g_pool.load(std::memory_order_acquire);
     if (!p) return 0;
-    std::lock_guard<std::mutex> g(p->call_mu);
-    return static_cast<int>(p->slots.size());
+    return p->n_started.load(std::memory_order_relaxed);   // threads that exist (created at first wake)
 }
 
 template<typename Worker>

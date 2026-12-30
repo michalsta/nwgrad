@@ -806,3 +806,8 @@ several threads.
   the shared arm; (3) the soft caps on SSE were swept to L160 only, and AVX-512 / NEON not
   at all since the float32 pass; (4) the shared soft budget is one value for double and
   float32, whose crossovers differ (AVX2, 6 threads: L160 float32 0.92, double 1.2).
+- **The worker pool on machines with many cache domains** (AGENTS.md, "threads created at
+  their first wake"): (1) the occasional slow state at 8 threads on wloczykij (1.25x for
+  calls on end, pooled processes only) is unexplained; (2) the sized worker count should
+  know the number of tasks (L130, 4M cells, ~30 groups: 32 threads 1.67x slower than 8);
+  (3) nothing with several cache domains per socket (Zen) has been measured at all.

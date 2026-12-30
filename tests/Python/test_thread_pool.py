@@ -89,7 +89,7 @@ def test_pool_grows_to_the_largest_request():
         assert nwgrad.nwgrad_ext._thread_pool_size() >= 1
         before = nwgrad.nwgrad_ext._thread_pool_size()
         nwgrad.SeqPairBatchDouble(A, B, dna_params(), n_threads=3).score_and_grad()
-        assert nwgrad.nwgrad_ext._thread_pool_size() == before   # never shrinks
+        assert nwgrad.nwgrad_ext._thread_pool_size() >= before   # never shrinks
 
 
 def test_switch_round_trips():
