@@ -7642,6 +7642,24 @@ takes back the Work it used last; branch `perf/sticky-work`) moved that workload
 and DNA L100 Local paths 1.03-1.04x at 32 threads, the other five within 2 %, and the
 same pairs ran a steady 28-30k outside the harness. The harness's records show a load of
 6-10 before those cells: other users' jobs. Read 32-thread cells there against the load.
+On nighthaven the sticky lease read 1.00 at 1 and 6 threads (seven workloads) and
+0.91-1.00 at 12: dropped, the branch left unpushed.
+
+**The other tiers' scratch**, checked for the same coin: the int8 and int16 proving
+kernels align their rows to 64 bytes by hand (score8 / score16_kernel_impl.inl); the
+adaptive band kernel takes its rolling generations from a plain vector, but its
+anti-diagonal accesses are one element off each other by construction, and 16 launches
+each of five calls (affine / linear, score / path, L1000-L10000) agreed within 1 %.
+
+**The SSE path floor (80), swept at length** (40-200 M-cell calls, tier / shared fill,
+int16 / int32 / float32 alike). wloczykij (Piledriver): one thread L40 0.94-0.95, L50
+1.04-1.06, L60 1.17-1.18, L70 1.09-1.10, L80 1.18-1.20, L100 1.37; eight threads L40
+1.04-1.07, L50 1.17-1.19; 32 threads 1.13-1.81 from L40.  nighthaven with the level
+forced to sse4: one and six threads L50 0.85-0.93, L60 0.95-1.03, L70 0.89-0.93 (two
+blocks: two pairs a pass of four lanes), L80 1.00-1.03, L100 1.13-1.16; twelve threads
+L50 1.00-1.02, L60 1.13-1.14, L80 1.15-1.17.  Piledriver would take a floor of 50 (and
+the short-call sweep's "loses below L100 at 32 threads" was the start-up artifact);
+Intel wants 80.  The table follows Intel: unchanged.
 
 ### NEON: protein score caps re-measured (branch `perf/neon-score-caps`, 2026-12-31)
 
