@@ -7290,6 +7290,14 @@ calls `set_params` before every pass), three processes an arm, best pass in ms:
 | Local affine hard, 64 | 17.2 16.3 16.4 | 16.2 16.1 16.5 | 18.6 18.8 18.9 |
 | the four cells at 8 threads | equal within 2 % | equal, but one process of twelve at 25.7 for 20.7 | equal |
 
+**And in the map itself** (the whole loss map again, same host, lazy pool): those cells read
+24.4 ms (45.6 as merged, 26.0 before the pool) and 26.6 (64.0, 38.7); protein L300 affine
+path, 32 threads, 20.7 (32.1, 29.7) Global and 18.9 (26.8, 19.9) Local.  Over the map's 126
+multi-thread nwgrad cells, time against the build before the pool: as merged geomean 0.90,
+worst 1.76; lazy geomean 0.84, worst 1.08.  Cells lost to a competitor there: 8 -> 5, three
+of them at 1.00-1.05.  So where the threads are created matters in exactly what the map
+times, a fresh process and six calls, whatever the mechanism.
+
 **The change.** `Pool::wake`: a slot's thread is created at its FIRST wake, by its waker
 (its heap parent, already holding work), and goes straight to the job; `run()` only makes
 the slots. As merged, the caller created every thread in one burst and each parked at
