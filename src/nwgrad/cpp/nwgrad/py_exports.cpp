@@ -1848,6 +1848,15 @@ NB_MODULE(nwgrad_ext, m) {
           }, nb::arg("reset") = false, nb::arg("count").none() = nb::none());
     // The narrowed Scores walk's counter (tests): narrowed runs walked from int16 Scores
     // tables.  reset=True zeroes it; count=True/False switches counting (off by default).
+    m.def("_bitpar_multi", [](int mode) { bitpar_multi_gate().store(mode < 0 ? -1 : mode); },
+          "The unit-cost tier's multi-pair pass: 0 off, 1 on, -1 the default (NWGRAD_BITPAR_MULTI, else on).");
+    m.def("_bitpar_multi_stats", [](bool reset) {
+              BitparMultiStats& st = bitpar_multi_stats();
+              std::vector<long long> r{st.groups.load(), st.pairs.load(), st.proved.load(), st.hits.load()};
+              if (reset) { st.groups = 0; st.pairs = 0; st.proved = 0; st.hits = 0; }
+              return r;
+          }, nb::arg("reset") = false,
+          "[groups, pairs, proved, hits] of the unit-cost tier's multi-pair passes since the last reset.");
     m.def("_narrow_scores_stats", [](bool reset, nb::handle count) {
               NarrowScoresStats& st = narrow_scores_stats();
               const long long r = st.runs.load();

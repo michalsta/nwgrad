@@ -80,7 +80,9 @@ struct BitparScratch {
 
 using bitpar_pass_fn = long long (*)(BitparScratch&, int m, int n, int w, long long* blocks, int trace);
 
-inline void bitpar_prepare(BitparScratch& s, const unsigned char* a, int m, const unsigned char* b, int n) {
+// `extra`: more zero slots after column n (bitpar_multi: a lane reads its pair's column
+// stream for as many trips as the group's longest pair runs).
+inline void bitpar_prepare(BitparScratch& s, const unsigned char* a, int m, const unsigned char* b, int n, int extra = 0) {
     const int nb = (m + 63) / 64;
     s.nb = nb;
     int ns = 1;
@@ -95,7 +97,7 @@ inline void bitpar_prepare(BitparScratch& s, const unsigned char* a, int m, cons
             |= std::uint64_t(1) << (i & 63);
     s.pv.resize(rows);
     s.mv.resize(rows);
-    s.bs.assign(static_cast<std::size_t>(n) + 2 * kBitparPad + 2, 0);
+    s.bs.assign(static_cast<std::size_t>(n) + static_cast<std::size_t>(extra) + 2 * kBitparPad + 2, 0);
     for (int j = 0; j < n; ++j) s.bs[static_cast<std::size_t>(kBitparPad + 1 + j)] = static_cast<unsigned char>(s.slot[b[j]]);
 }
 
@@ -177,7 +179,19 @@ inline long long bitpar_band_scalar(BitparScratch& s, int m, int n, int w, long 
 // The path of the last traced pass, start to end: 0 a diagonal move, 1 a vertical one
 // (a gap in B), 2 a horizontal one (a gap in A) -- band_run's linear hops.  False if the
 // walk leaves the columns a block ran (never, on a band that holds every optimal path).
-inline bool bitpar_walk(const BitparScratch& s, const unsigned char* a, int m, const unsigned char* b, int n,
+// Where a traced pass left its words.  Blocks in groups of `div`; group g's trips from
+// t0[g], 2 B words a trip at base[g]; block r = g div + l runs column j on trip j + l, its
+// DG word at lane lane0 + l of the trip and its UP word B words on.  One problem's pass:
+// div == B, lane0 == 0.  A pair of a multi-pair pass (BitparMulti): one group, its blocks
+// in lanes lane0 .. of B.
+struct BitparTrace {
+    const std::uint64_t* tr;
+    const std::size_t* base;
+    const long long* t0;
+    std::size_t div, B, lane0;
+    long long lo, hi;                   // the traced pass's diagonals
+};
+inline bool bitpar_walk(const BitparTrace& s, const unsigned char* a, int m, const unsigned char* b, int n,
                         std::vector<unsigned char>& hops) {
     // The walk runs end to start and the path is wanted start to end: the moves are
     // written from the back of an m + n buffer, and the unused front is dropped once.
@@ -196,9 +210,9 @@ inline bool bitpar_walk(const BitparScratch& s, const unsigned char* a, int m, c
     hops.assign(cap, 0);
     unsigned char* const h = hops.data();
     std::size_t pos = cap;
-    const std::size_t TB = static_cast<std::size_t>(s.tr_B);
+    const std::size_t TB = s.B;
     const std::ptrdiff_t stride = static_cast<std::ptrdiff_t>(2 * TB);
-    const std::uint64_t* const tr = s.tr.data();
+    const std::uint64_t* const tr = s.tr;
     int i = m, j = n;
     long long rc = -1, jlo = 0, jhi = 0;   // the block the cached values belong to
     std::ptrdiff_t off0 = 0;
@@ -223,12 +237,13 @@ inline bool bitpar_walk(const BitparScratch& s, const unsigned char* a, int m, c
         const long long r = (i - 1) >> 6;
         if (r != rc) {
             rc = r;
-            const std::size_t g = static_cast<std::size_t>(r) / TB, l = static_cast<std::size_t>(r) - g * TB;
-            jlo = 64 * r + 1 + s.tr_lo; jhi = 64 * r + 64 + s.tr_hi;   // the columns block r ran
+            const std::size_t g = static_cast<std::size_t>(r) / s.div, l = static_cast<std::size_t>(r) - g * s.div;
+            jlo = 64 * r + 1 + s.lo; jhi = 64 * r + 64 + s.hi;   // the columns block r ran
             // column j's words: DG at tr[off0 + j * stride], UP TB words on (an offset, not a
             // pointer: before j is added it may lie ahead of the array)
-            off0 = static_cast<std::ptrdiff_t>(s.tr_base[g])
-                 + (static_cast<std::ptrdiff_t>(l) - static_cast<std::ptrdiff_t>(s.tr_t0[g])) * stride + static_cast<std::ptrdiff_t>(l);
+            off0 = static_cast<std::ptrdiff_t>(s.base[g])
+                 + (static_cast<std::ptrdiff_t>(l) - static_cast<std::ptrdiff_t>(s.t0[g])) * stride
+                 + static_cast<std::ptrdiff_t>(s.lane0 + l);
         }
         if (j < jlo || j > jhi) return false;
         const std::uint64_t* const q = tr + (off0 + static_cast<std::ptrdiff_t>(j) * stride);
@@ -241,6 +256,42 @@ inline bool bitpar_walk(const BitparScratch& s, const unsigned char* a, int m, c
     for (; j > 0; --j) h[--pos] = 2;
     if (pos) hops.erase(hops.begin(), hops.begin() + static_cast<std::ptrdiff_t>(pos));
     return true;
+}
+inline bool bitpar_walk(const BitparScratch& s, const unsigned char* a, int m, const unsigned char* b, int n,
+                        std::vector<unsigned char>& hops) {
+    const std::size_t B = static_cast<std::size_t>(s.tr_B);
+    return bitpar_walk(BitparTrace{s.tr.data(), s.tr_base.data(), s.tr_t0.data(), B, B, 0, s.tr_lo, s.tr_hi}, a, m, b, n, hops);
+}
+
+// SEVERAL PAIRS A PASS.  A short pair leaves most of a vector's lanes idle (L100: two
+// blocks, in the four or eight lanes of one or two AVX2 vectors), and each trip waits on
+// the step's own carry chain whatever the lanes hold.  So a pass can carry other pairs'
+// blocks in the lanes one pair does not use: pair p's blocks sit in lanes lane0[p] ..,
+// skewed among themselves as one problem's are; its first block takes +1 from above (the
+// border) instead of the lane before it; every lane reads its own pair's match masks and
+// column stream, and runs its own columns (its pair's band and length).  The words a pair's
+// lanes hold are bitpar_band_scalar's for that pair alone, bit for bit, so its value and
+// its trace are read as one problem's.  The level's kernel: bitpar_kernel_impl.inl
+// (bitpar_multi_level); the caller: bitpar_precompute (simd_levels.cpp).
+inline constexpr int kBitparMultiLanes = 16;    // two vectors of eight at most
+struct BitparMulti {
+    BitparScratch sc[kBitparMultiLanes];        // the pairs, prepared (bitpar_prepare with `extra`)
+    int np = 0;                                 // pairs in the group; their blocks fill lanes 0 ..
+    int m[kBitparMultiLanes], n[kBitparMultiLanes], w[kBitparMultiLanes], lane0[kBitparMultiLanes];
+    long long d[kBitparMultiLanes];             // out: each pair's value at its width
+    long long steps[kBitparMultiLanes];         // out: block steps
+    std::vector<std::uint64_t> tr;              // out, with `trace`: 2 B words a trip from trip t0
+    std::size_t tr_B = 1;
+    long long tr_t0 = 1;
+    std::vector<std::uint64_t> zrow;            // an idle lane's masks and stream: zeros
+    std::vector<unsigned char> zbs;
+};
+using bitpar_multi_fn = void (*)(BitparMulti&, int trace);
+// The trace of pair p of a traced multi-pair pass.
+inline BitparTrace bitpar_multi_trace(const BitparMulti& g, int p, const std::size_t* zero) {
+    const int D = g.n[p] - g.m[p];
+    return BitparTrace{g.tr.data(), zero, &g.tr_t0, ~std::size_t(0), g.tr_B, static_cast<std::size_t>(g.lane0[p]),
+                       static_cast<long long>(std::min(0, D)) - g.w[p], static_cast<long long>(std::max(0, D)) + g.w[p]};
 }
 
 // The Global edit distance of a (m >= 1) and b (n >= 1), proved (see the head of the file).

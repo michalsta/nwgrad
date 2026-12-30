@@ -215,6 +215,7 @@ struct NwgradLevelRegistrar {
                             nullptr);
 #  else
                             &NWGRAD_LVL_NAME::bitpar_band_level);
+        register_level_bitpar_multi(NWGRAD_LVL_ENUM, &NWGRAD_LVL_NAME::bitpar_multi_level, NWGRAD_LVL_NAME::kBitparMultiLevelLanes);
 #  endif
         register_level_score16r(NWGRAD_LVL_ENUM, &NWGRAD_LVL_NAME::score16_rebase_entry);
 #elif defined(NWGRAD_LEVEL_SOFT_TU)

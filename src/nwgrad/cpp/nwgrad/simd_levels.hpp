@@ -1412,6 +1412,33 @@ inline int band_rows_mode() noexcept {
     return v < 0 || v > 3 ? 0 : static_cast<int>(v);
 }
 inline BandStats& band_stats() noexcept { static BandStats s; return s; }
+// The unit-cost tier, several pairs a pass (bitpar_unit.hpp, "SEVERAL PAIRS A PASS").
+// bitpar_precompute() runs up to kBitparMultiLanes of the calling thread's next unit-cost
+// pairs in shared passes and keeps what they proved -- distance, width, block steps, the
+// path if asked -- in a per-thread cache keyed by the pairs' code pointers and lengths;
+// band_run takes a pair's entry instead of running its pass.  A pair the group's pass did
+// not prove (its predicted width was too narrow) is simply not cached and runs alone as
+// before.  Results never move: a proved distance is the distance, and any band that proves
+// holds every optimal path, so the walk is the same walk.  The caller MUST clear the cache
+// (bitpar_pre_clear) before its pairs' storage can change or go away: entries are matched
+// by address.  bitpar_multi / NWGRAD_BITPAR_MULTI: 0 off (the A/B switch), unset / 1 on.
+struct BitparMultiStats {
+    std::atomic<long long> groups{0}, pairs{0}, proved{0}, hits{0};
+};
+inline BitparMultiStats& bitpar_multi_stats() noexcept { static BitparMultiStats s; return s; }
+inline std::atomic<int64_t>& bitpar_multi_gate() noexcept {
+    static std::atomic<int64_t> v{-1};
+    return v;
+}
+inline bool bitpar_multi_on() noexcept {
+    const int64_t o = bitpar_multi_gate().load(std::memory_order_relaxed);
+    if (o >= 0) return o != 0;
+    static const int64_t v = env_nonneg_int("NWGRAD_BITPAR_MULTI");
+    return v != 0;   // unset (-1): on
+}
+void bitpar_precompute(int backend, int cnt, const unsigned char* const* a, const int* m,
+                       const unsigned char* const* b, const int* n, int path) noexcept;
+void bitpar_pre_clear() noexcept;
 // Clears the tier's predictor (simd_levels.cpp; the extension's _band_stats(reset) and the
 // band gates' setter call it, so a test or a sweep starts from a clean slate).
 void band_pred_reset() noexcept;
@@ -2554,6 +2581,8 @@ struct LevelKernels {
     band_fn_t<int64_t> band_i64 = nullptr;
     band_try_fn        band_try = nullptr;
     bitpar_pass_fn     bitpar = nullptr;    // the unit-cost tier's pass (bitpar_kernel_impl.inl); null: the scalar one
+    bitpar_multi_fn    bitpar_multi = nullptr;   // ... several pairs a pass; null: none
+    int                bitpar_multi_lanes = 0;   // the lanes (blocks) one such pass holds
     score16_fn         score_i16r = nullptr;   // the proving int16 scan, rebased (score16_rebase_impl.inl, the band unit)
     template <class T> band_fn_t<T> band_of() const noexcept {
         if constexpr (std::is_same_v<T, double>)        return band_d;
@@ -2634,6 +2663,8 @@ void register_level_profile(SimdLevel l, typename TypedKernels<T>::profile_fn pr
 NWGRAD_BASELINE_ONLY
 void register_level_band(SimdLevel l, band_fn_t<double> d, band_fn_t<float> f, band_fn_t<int16_t> i16,
                          band_fn_t<int32_t> i32, band_fn_t<int64_t> i64, bitpar_pass_fn bitpar);
+NWGRAD_BASELINE_ONLY
+void register_level_bitpar_multi(SimdLevel l, bitpar_multi_fn f, int lanes);
 void register_level_score16r(SimdLevel l, score16_fn f);
 NWGRAD_BASELINE_ONLY
 void register_level_common(SimdLevel l, int row_block, score8_fn score_i8);
