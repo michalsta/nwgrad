@@ -1027,6 +1027,40 @@ struct BandScratch {
     bool pool_keep() const noexcept { return codes.capacity() <= (std::size_t(32) << 20); }
 };
 
+// ── The unit-cost tier, several pairs a pass (simd_levels.hpp has the contract) ──
+namespace {
+struct BitparPreEntry {
+    const unsigned char* a = nullptr; const unsigned char* b = nullptr;
+    int m = 0, n = 0, w = 0, path = 0;
+    long long d = 0, blocks = 0;
+    std::vector<unsigned char> hops;
+};
+struct BitparPre {
+    BitparMulti g;
+    BitparPreEntry e[kBitparMultiLanes];
+    int ne = 0;
+    double rate = -1;       // the last group's largest (d - |D|) / min(m, n); < 0: none yet
+};
+BitparPre& bitpar_pre() { static thread_local BitparPre p; return p; }
+// The entry of this problem, if a pass proved it (and carries its path when one is asked).
+bool bitpar_pre_take(const unsigned char* a, int m, const unsigned char* b, int n, std::vector<unsigned char>* hops,
+                     long long& d, int& w, long long& blocks) {
+    BitparPre& P = bitpar_pre();
+    for (int k = 0; k < P.ne; ++k) {
+        BitparPreEntry& e = P.e[k];
+        if (e.a != a || e.b != b || e.m != m || e.n != n) continue;
+        if (hops && !e.path) return false;
+        d = e.d; w = e.w; blocks += e.blocks;
+        if (hops) hops->swap(e.hops);
+        e.a = nullptr;                      // taken
+        if (BitparMultiStats& st = bitpar_multi_stats(); st.on.load(std::memory_order_relaxed))
+            st.hits.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
+}
+}  // namespace
+
 template <class T>
 int band_run(BandReq& q, double& score) {
     const int m = q.m, n = q.n, mode = q.mode;
@@ -1057,7 +1091,9 @@ int band_run(BandReq& q, double& score) {
             const bitpar_pass_fn lv = level_kernels(q.backend).bitpar;
             int wp = 0; long long blocks = 0;
             bool walked = true;
-            const long long d = bitpar_distance(bp, q.a, m, q.b, n, lv ? lv : &bitpar_band_scalar, &wp, &blocks, q.hops, &walked);
+            long long d;
+            if (!bitpar_pre_take(q.a, m, q.b, n, q.hops, d, wp, blocks))
+                d = bitpar_distance(bp, q.a, m, q.b, n, lv ? lv : &bitpar_band_scalar, &wp, &blocks, q.hops, &walked);
             const double s = M * Lu / 2 - c * static_cast<double>(d);
             ok = walked;
             if constexpr (std::is_same_v<T, int16_t>) {
@@ -1426,6 +1462,73 @@ int band_try_impl(BandReq& q, double& score) {
 }
 }   // namespace
 
+// (outside the unnamed namespace: the engine units call these)
+void bitpar_pre_clear() noexcept {
+    BitparPre& P = bitpar_pre();
+    for (int k = 0; k < P.ne; ++k) P.e[k].a = nullptr;
+    P.ne = 0;
+}
+void bitpar_precompute(int backend, int cnt, const unsigned char* const* a, const int* m,
+                       const unsigned char* const* b, const int* n, int path) noexcept {
+    bitpar_pre_clear();
+    if (cnt < 2 || backend < 0 || !bitpar_multi_on()) return;
+    const LevelKernels& K = level_kernels(backend);
+    const bitpar_multi_fn f = K.bitpar_multi;
+    const int lanes = std::min(K.bitpar_multi_lanes, kBitparMultiLanes);
+    if (!f || lanes < 2) return;
+    BitparPre& P = bitpar_pre();
+    BitparMultiStats& st = bitpar_multi_stats();
+    const bool count = st.on.load(std::memory_order_relaxed);
+    static const std::size_t kZero = 0;
+    try {
+        int i = 0;
+        while (i < cnt && P.ne < kBitparMultiLanes) {
+            // a group: consecutive pairs while their blocks fit the lanes (a pair that would
+            // fill more than half of them gains nothing here and ends the group)
+            BitparMulti& g = P.g;
+            int id[kBitparMultiLanes];
+            g.np = 0;
+            int used = 0, nmax = 0;
+            while (i < cnt && P.ne + g.np < kBitparMultiLanes) {
+                const int nb = (m[i] + 63) / 64;
+                if (m[i] < 1 || n[i] < 1 || 2 * nb > lanes) { if (g.np == 0) ++i; break; }
+                if (used + nb > lanes) break;
+                g.lane0[g.np] = used; g.m[g.np] = m[i]; g.n[g.np] = n[i]; id[g.np] = i;
+                used += nb; nmax = std::max(nmax, n[i]);
+                ++g.np; ++i;
+            }
+            if (g.np < 2) continue;         // one pair alone: its own pass is the same work
+            double rmax = -1;
+            for (int p = 0; p < g.np; ++p) {
+                const int mm = g.m[p], nn = g.n[p], mn = std::min(mm, nn), wcap = std::max(mm, nn);
+                int w = std::max(32, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(mn)))));
+                if (P.rate >= 0) w = std::max(8, static_cast<int>(std::ceil(P.rate * mn * 0.5625)) + 2);
+                g.w[p] = std::min(w, wcap);
+                bitpar_prepare(g.sc[p], a[id[p]], mm, b[id[p]], nn, nmax - nn + lanes, false);
+            }
+            f(g, path ? 1 : 0);
+            if (count) {
+                st.groups.fetch_add(1, std::memory_order_relaxed);
+                st.pairs.fetch_add(g.np, std::memory_order_relaxed);
+            }
+            for (int p = 0; p < g.np; ++p) {
+                const int mm = g.m[p], nn = g.n[p];
+                const long long aD = std::abs(static_cast<long long>(nn) - mm);
+                rmax = std::max(rmax, static_cast<double>(g.d[p] - aD) / std::min(mm, nn));
+                if (!(g.d[p] <= aD + 2LL * g.w[p] || g.w[p] >= std::max(mm, nn))) continue;   // not proved: runs alone
+                BitparPreEntry& e = P.e[P.ne];
+                e.hops.clear();
+                if (path && !bitpar_walk(bitpar_multi_trace(g, p, &kZero), a[id[p]], mm, b[id[p]], nn, e.hops)) continue;
+                e.a = a[id[p]]; e.b = b[id[p]]; e.m = mm; e.n = nn; e.w = g.w[p]; e.path = path ? 1 : 0;
+                e.d = g.d[p]; e.blocks = g.steps[p];
+                ++P.ne;
+                if (count) st.proved.fetch_add(1, std::memory_order_relaxed);
+            }
+            P.rate = rmax;
+        }
+    } catch (...) { bitpar_pre_clear(); }
+}
+
 void band_pred_reset() noexcept {
     BandPred& p = band_pred();
     for (auto& x : p.fails) x.store(0, std::memory_order_relaxed);
@@ -1433,6 +1536,10 @@ void band_pred_reset() noexcept {
     for (auto& x : p.busy) x.store(0, std::memory_order_relaxed);
 }
 void register_level_score16r(SimdLevel l, score16_fn f) { level_table()[(int)l].score_i16r = f; }
+void register_level_bitpar_multi(SimdLevel l, bitpar_multi_fn f, int lanes) {
+    LevelKernels& k = level_table()[(int)l];
+    k.bitpar_multi = f; k.bitpar_multi_lanes = lanes;
+}
 void register_level_band(SimdLevel l, band_fn_t<double> d, band_fn_t<float> f, band_fn_t<int16_t> i16,
                          band_fn_t<int32_t> i32, band_fn_t<int64_t> i64, bitpar_pass_fn bitpar) {
     LevelKernels& k = level_table()[(int)l];

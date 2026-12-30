@@ -7482,6 +7482,113 @@ L140 and 0.75 at L160 with six threads, 0.71 at L120 and 0.85 at L140 with twelv
 Python suite on nighthaven: 8631 passed. wloczykij's SSE floor (80) was re-swept with the
 new walk at 1 / 8 / 32 threads and still sits at its crossover (L70 0.95-1.02, L80
 1.02-1.15 at one thread): unchanged. AVX-512 and NEON not re-measured.
+**Superseded the same day** ("The AVX2 path floor: 110, with a hole", below): the six-
+and twelve-thread rows above came from 4 M-cell calls, where worker start-up decides, and
+the constants `kUnitPathMinLenAvx2Mt` / `Smt` (130 / 110) they set are gone.
+
+### The unit-cost tier: several pairs a pass (branch `perf/unit-walk-match`, 2026-12-31)
+
+**Why.** perf on the tier's path route at L100 (nighthaven, AVX2, `bitpar_band_vec<1>`):
+the traced kernel 55 % of the time, `bitpar_distance` 25 %, the walk 15 %. A pair of up to
+128 rows is two blocks, so one 4-lane vector ran with two lanes idle, and the kernel is
+latency-bound (the add's carry chain), not throughput-bound. The idle lanes are free.
+
+**What.** Two changes, both bit-identical to the single-pair pass.
+- **`bitpar_precompute`** (simd_levels.cpp; kernel `bitpar_multi_vec<NV>`,
+  bitpar_kernel_impl.inl; `BitparMulti`, bitpar_unit.hpp). A worker about to run a
+  unit-cost pair's own fill hands the next pairs of its claim (up to 16, `unit_ahead_` in
+  batch_engine.hpp: the plan's own-fill pairs in `score_and_grad_inter_` and `score_only_`,
+  and the no-plan loops) to one pass: consecutive pairs are packed greedily while their
+  blocks fit the level's lanes (`bitpar_multi_lanes` = 2 W: 8 at AVX2, 4 at SSE / NEON, 16
+  at AVX-512), each lane with its own mask rows and its own column stream (idle lanes
+  point at a zero row). A pair's first block takes +1 from above instead of the carry of
+  the lane below it (`HEAD` mask on the two carries); otherwise a lane runs the single
+  kernel's operations, so its pv / mv and trace bits are the single pass's. The band is the
+  predictor's (`rate`), the proof `d <= |D| + 2 w` is checked per pair, and a proved pair
+  (with its walked path when one is wanted) goes into a per-thread cache keyed by the code
+  pointers and lengths; `band_run` asks the cache first (`bitpar_pre_take`) and runs
+  `bitpar_distance` as before on a miss. An unproved pair costs its share of one pass.
+  The cache is cleared when the worker's loop ends (`UnitAhead`'s destructor), so a later
+  call on the same addresses finds nothing. Switch: `NWGRAD_BITPAR_MULTI=0` /
+  `nwgrad_ext._bitpar_multi(mode)`; counters `_bitpar_multi_stats(reset, count)`.
+- **The walk reads runs of matches off the sequences** (`bitpar_walk`): eight residues a
+  step by XOR, the trace consulted only where they differ (DG is set at every match, so
+  the walk's choice there was already the diagonal). 1-5 % of a path call at AVX2, 3-11 %
+  at SSE4.
+
+**Two traps.**
+- The counters are written only while counting is on (`BitparMultiStats::on`, set by the
+  tests). Unconditional, every worker of a call wrote one cache line a pair: on
+  wloczykij's four sockets the pass ran 0.25-0.51 of the single-pair time at 32 threads
+  and 0.65-0.92 at 8; guarded, 1.03-1.34 and 1.11-1.27. nighthaven (one socket) never
+  showed it.
+- `bitpar_precompute` and `bitpar_pre_clear` must sit outside simd_levels.cpp's unnamed
+  namespace (the engine units call them): inside, every unit compiled and the extension
+  failed at import with an undefined symbol.
+
+**Measured** (tier forced at every length, `band_min_len` = 1, edit-distance DNA pairs,
+10 % substituted + 3 % indel, int32, Mcell/s, pass off -> on, best of 3):
+
+| | nighthaven AVX2, 1 thread | 6 threads | wloczykij SSE4, 1 thread | 8 threads | 32 threads |
+|---|---|---|---|---|---|
+| path L40 | 3185 -> 4641 (1.46) | 15943 -> 22956 (1.44) | 956 -> 1165 (1.22) | 1.17 | 1.14 |
+| path L64 | 5656 -> 8972 (1.59) | 27531 -> 43711 (1.59) | 1852 -> 2330 (1.26) | 1.27 | 1.34 |
+| path L100 | 9388 -> 13545 (1.44) | 46117 -> 64605 (1.40) | 3162 -> 3415 (1.08) | 1.11 | 1.03 |
+| path L130 | 12699 -> 14166 (1.12) | 1.08 | 1.00 | 1.04 | 1.01 |
+| path L200 | 19914 -> 22773 (1.14) | 1.10 | 1.00 | 0.99 | 0.99 |
+| path L300 / L1000 | 0.99 / 1.00 | 0.99 / 0.99 | | | |
+| score L64 / L100 | 0.99 / 1.00 | 1.00 / 0.99 | - / 0.99 | - / 1.01 | - / 1.06 |
+| score L200 | 26669 -> 34346 (1.29) | 1.25 | | | |
+| score L300 | 1.00 | 1.00 | | | |
+
+The gain is where a pair leaves lanes idle. AVX2 has 8 lanes a pass: pairs of up to 64
+rows go eight a pass, up to 128 rows four, 129-256 rows two (L130 / L200), and a pair of
+more than 4 blocks runs alone as before. SSE has four lanes, so only pairs of up to 128 rows share. The
+score rows at L64-L100 read 1.00 because the pass never runs there: a score-only call's
+pairs of up to 127 columns are taken by the int8 inter-pair groups (`ensure_plan8_`)
+before the tier sees them, with or without a forced floor (`_bitpar_multi_stats`: 16 of
+976 pairs reached a pass at L64, all 204 at L140). That routing is right: the tier with
+the pass (reached through fill "striped"), against the int8 groups, score-only, indel
+pairs, one thread: L32 6026 vs 19350 Mcell/s, L64 16978 vs 28210, L100 22334 vs 33567,
+L120 29086 vs 35361; six threads L64 70270 vs 102868, L120 106761 vs 117820. So for
+scores the pass serves pairs of 128-256 columns (and callers of the own fills).
+One cell read against the rest, wloczykij score L130 at 32 threads 0.77 (1.01 on the
+previous build of the same kernel): not reproduced in the neighbouring cells, not chased.
+
+**The AVX2 path floor: 110, with a hole** (`kUnitMinLen`, `unit_path_hole`,
+`unit_plan_takes`). The first sweep of this branch, and #114's before it, set
+several-thread floors (130 / 110, then 90 / 70) from calls of 4 M cells: 80-150 us at six
+threads, where worker start-up decides the arms, not the kernels. **A floor sweep needs
+calls long enough that the threads' start is noise** (here 40 M cells, the arms
+interleaved in one process: `p_reg2.py` in the session's scratchpad; the fleet harness's
+L100 cell, 30 M cells at six threads, had read 0.95 of main where the short sweep
+promised 1.13-1.24). Re-measured that way on nighthaven, tier / shared fill, paths, int16
+/ int32 / float32 alike:
+
+| L | 100 | 105 | 110 | 120 | 128 | 135 | 150 | 160 | 170 | 180 | 200 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| one thread | 0.96-0.97 | 1.00-1.01 | 1.03-1.05 | 1.09-1.11 | 1.15-1.17 | 0.93-0.94 | 1.00-1.02 | 1.06-1.07 | 1.09-1.10 | 1.14-1.16 | 1.25-1.26 |
+| six | 0.92-0.93 | 0.94-0.96 | 1.01-1.02 | 1.01-1.03 | 1.11-1.13 | 0.89-0.91 | 0.97-0.98 | 0.98-1.01 | 1.04-1.09 | 1.11-1.17 | 1.20-1.24 |
+| twelve (two a core) | 1.10-1.13 | 1.11-1.16 | 1.19-1.24 | 1.24-1.29 | 1.34-1.40 | 1.10-1.14 | 1.26-1.28 | 1.28-1.31 | 1.35-1.47 | 1.45-1.80 | 3.0 |
+
+(L90: 0.91-0.92, 0.88-0.89, 1.03-1.06; L80 twelve threads 0.97.) The dip past 128 ROWS is
+the three-block pair: a pass's eight lanes hold four pairs of two blocks but only two of
+three. So the plan sends a pair to the tier from min(len) 110 at any thread count, except
+a pair of more than 128 rows (len A; the blocks are rows), which needs 150 at one thread
+and 165 with several; with more threads than cores the floor is 90 and there is no hole
+(the shared fill has half a core's cache there). An explicit `band_min_len` replaces
+floor and hole. After (default / better arm, 66 cells: 11 lengths, int16 and int32, 1 / 6
+/ 12 threads): 0.98-1.05. int64, score-only, SSE, AVX-512 and NEON: unchanged, and SSE's
+several-thread reading (wloczykij, floor 80: the tier's paths win from L50-L60 at 1 and 8
+threads, lose below L100 at 32) came from the short-call sweep too: to be redone at
+length before it is acted on.
+
+**Tests.** `tests/Python/test_bitpar_multi.py`: pass off against on, every type, both
+fills, score / path / guide / hard gradient, 1 and several threads, lengths around every
+block edge with mixed block counts in a group, protein (20 mask rows), pairs no predicted
+band proves, repeated calls and `set_params` on one batch; the counters must show passes
+run and taken. Suites: nighthaven 8673 passed (the final tree), cudak (sse4) 8000 passed + ctest 19 / 19
+(before the floor rule, which SSE does not take).
 
 ### NEON: protein score caps re-measured (branch `perf/neon-score-caps`, 2026-12-31)
 

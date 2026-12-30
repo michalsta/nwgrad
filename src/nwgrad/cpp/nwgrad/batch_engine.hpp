@@ -1161,17 +1161,21 @@ private:
                 }
             }
         // the unit-cost tier's pairs run their own fill (unit_plan_min_, the batch plan's rule)
-        size_t unit_min = 0;
+        size_t unit_min = 0, unit_hole = 0;
         if constexpr (GM == GapModel::Linear && AM == AlignMode::Global && AB == AlignBand::Full)
             if (const int bm = band_mode(); bm != 0 && !soft && !st.any() && params.num_sets() == 1 &&
                 (rows || s_.traceback == TracebackMode::Default || s_.traceback == TracebackMode::Pointers ||
                  s_.traceback == TracebackMode::Grid) &&
                 bitpar_unit_scores(params.matrix.data(), static_cast<std::size_t>(params.matrix.size()),
                                    params.gap_extend_a, params.gap_extend_b))
-                unit_min = bm == 2 ? 1 : static_cast<size_t>(std::max(1, unit_min_len<T>(!rows, backend, s_.n_threads != 1, s_.n_threads != 1 && threads_share_cores(s_.n_threads))));
+            {
+                const bool sev = s_.n_threads != 1, shr = sev && threads_share_cores(s_.n_threads);
+                unit_min = bm == 2 ? 1 : static_cast<size_t>(std::max(1, unit_min_len<T>(!rows, backend, sev, shr)));
+                unit_hole = bm == 2 ? 0 : static_cast<size_t>(unit_path_hole<T>(!rows, backend, sev, shr));
+            }
         for (size_t i = 0; i < N; ++i) {
             const size_t la = problems[i].seq_a.size(), lb = problems[i].seq_b.size();
-            if (unit_min && std::min(la, lb) >= unit_min) { other.push_back(i); continue; }
+            if (unit_min && unit_plan_takes(la, lb, unit_min, unit_hole)) { other.push_back(i); continue; }
             if (la == 0 || lb == 0 || (hb_case && hb_splits(own_tb, s_.traceback == TracebackMode::Default ? FullAl::kAutoPointerCells : 0, s_.hb_cutoff, la, lb)) ||
                 (!rows &&   // the score kernel keeps rows, not tables
                  !inter_pair_fits<T>(la, lb, GM == GapModel::Affine, soft, inter_w_(K), K.d.inter_w, s_.n_threads == 1, backend,
@@ -3127,6 +3131,7 @@ private:
         unsigned gate_epoch = ~0u;                      // ... and under which gate overrides
         int threads = -1;                               // ... and n_threads (rows plans; else 0)
         int unit = -1;                                  // ... and unit_plan_min_ (the unit-cost tier's pairs)
+        int unit_hole = -1;                             // ... and unit_plan_hole_
         NwIntBound<T> ib;                               // ... and bound facts (integer T)
         // ... and, a floating T's narrow plan, the int16 facts it was cut under
         [[no_unique_address]] std::conditional_t<kFloatNarrow, NwIntBound<std::int16_t>, NoFloatPrep> fnib;
@@ -3262,6 +3267,13 @@ private:
     // The tier's own conditions, as far as a plan can see them: Global, linear, untracked,
     // hard or none, the band on, and for a call that keeps tables a traceback of the
     // Pointers class (Aligner::band_viterbi_).
+    // ... and the hole in it (unit_path_hole): pairs of more than kUnitHoleRows rows need this
+    // min(len) instead.  0: none.
+    int unit_plan_hole_(bool rows) const {
+        if (unit_plan_min_(rows) <= 0 || band_mode() == 2) return 0;
+        const int backend = (kernel_ == kBackendAuto) ? global_default_backend() : kernel_;
+        return unit_path_hole<T>(!rows, backend, s_.n_threads != 1, s_.n_threads != 1 && threads_share_cores(s_.n_threads));
+    }
     int unit_plan_min_(bool rows) const {
         if constexpr (GM == GapModel::Linear && AM == AlignMode::Global) {
             const int mode = band_mode();
@@ -3287,7 +3299,8 @@ private:
         const int threads = rows ? s_.n_threads : 0;   // inter_plan_cut's cut (rows plans only)
         const int band_key = rows ? band_plan_key_() : 0;
         const int unit = unit_plan_min_(rows);
-        if (dst.default_backend == def_backend && dst.hb_cutoff == s_.hb_cutoff && dst.unit == unit &&
+        const int unit_hole = unit_plan_hole_(rows);
+        if (dst.default_backend == def_backend && dst.hb_cutoff == s_.hb_cutoff && dst.unit == unit && dst.unit_hole == unit_hole &&
             dst.gate_epoch == epoch && dst.threads == threads && dst.band_key == band_key &&
             (!nw_is_int<T> || same_bound_(dst.ib, ib)) &&
             (!kFloatNarrow || !narrow || same_fnib_(dst.fnib, params_->nib))) return dst;
@@ -3295,10 +3308,10 @@ private:
         InterPlan P;
         P.default_backend = def_backend; P.hb_cutoff = s_.hb_cutoff; P.gate_epoch = epoch; P.threads = threads; P.ib = ib;
         P.band_key = band_key;
-        P.unit = unit;
+        P.unit = unit; P.unit_hole = unit_hole;
         if constexpr (kFloatNarrow) if (narrow) P.fnib = params_->nib;
         const auto unit_pair = [&](size_t i) {
-            return unit > 0 && std::min(len_a(i), len_b(i)) >= static_cast<size_t>(unit);
+            return unit > 0 && unit_plan_takes(len_a(i), len_b(i), static_cast<size_t>(unit), static_cast<size_t>(unit_hole));
         };
         P.backend = inter_backend_();
         P.nbackend = narrow ? narrow_inter_backend_() : -1;
@@ -3534,12 +3547,18 @@ private:
             std::vector<double> slogz, scnt, sgap;
             std::vector<int> cM_;   // tracked soft: each lane's chunk M (its row stride)
             Claims cl{idx, tasks, NG + G, own_chunk};
+            UnitAhead ua;
+            if (!soft) unit_ahead_init_(ua, false);
             for (size_t t; cl.next(t); ) {
                 if constexpr (kNarrowInter) {
                     if (t < NG) { run_narrow_group_(PL, PL.ngroups[t].first, PL.ngroups[t].second, w, keep); continue; }
                     t -= NG;
                 }
-                if (t >= G) { run_full_(other[t - G], w, keep); continue; }
+                if (t >= G) {
+                    if (ua.unit > 0) unit_ahead_(ua, other.data(), t - G, s_.n_threads == 1 ? other.size() : cl.end - (NG + G));
+                    run_full_(other[t - G], w, keep);
+                    continue;
+                }
                 // (not a structured binding: the soft pass's lambda captures s, and clang
                 // cannot capture a structured binding inside an OpenMP region)
                 const size_t s = groups[t].first, e = groups[t].second;
@@ -4072,8 +4091,14 @@ private:
                 for (size_t l = 0; l < real; ++l) own(vec[s0 + l]);
             };
             Claims cl{idx, tasks, inter ? NG + G8 + G : 0, own_chunk};
+            UnitAhead ua;
+            unit_ahead_init_(ua, true, !inter);
             for (size_t t; cl.next(t); ) {
-                if (!inter) { own(t); continue; }
+                if (!inter) {
+                    if (ua.unit > 0) unit_ahead_(ua, nullptr, t, s_.n_threads == 1 ? tasks : cl.end);
+                    own(t);
+                    continue;
+                }
                 // Groups are taken LONGEST FIRST (the plans hold them by rising length): the
                 // workers take tasks as they come, so with the longest group last one worker
                 // ran it alone after the others had finished (10 groups of 300-835 residues on
@@ -4114,7 +4139,12 @@ private:
                     }
                     continue;
                 }
-                if (t >= G8 + G) { own(other[t - G8 - G]); continue; }
+                if (t >= G8 + G) {
+                    if (ua.unit > 0)
+                        unit_ahead_(ua, other.data(), t - G8 - G, s_.n_threads == 1 ? other.size() : cl.end - (NG + G8 + G));
+                    own(other[t - G8 - G]);
+                    continue;
+                }
                 const auto [s, e] = groups[G - 1 - (t - G8)];
                 run16(elig, s, e - s);
             }
@@ -4405,8 +4435,12 @@ private:
             WorkLease lease(*this);
             Work& w = *lease;
             Claims cl{idx, N, 0, own_chunk};
-            for (size_t i; cl.next(i); )
+            UnitAhead ua;
+            if (grad_mode_ != GradMode::Soft) unit_ahead_init_(ua, false, true);
+            for (size_t i; cl.next(i); ) {
+                if (ua.unit > 0) unit_ahead_(ua, nullptr, i, s_.n_threads == 1 ? N : cl.end);
                 run_full_(i, w, keep);
+            }
         };
         run_workers_(N, worker);
     }
@@ -4573,6 +4607,42 @@ private:
     // eighth of a thread's share), and still one at a time below `own_from`, where the
     // tasks are groups.  A claim that straddles own_from (two workers racing past the last
     // group) just runs what it took: no result depends on who runs a task.
+    // The unit-cost tier, several pairs a pass (simd_levels.hpp, bitpar_precompute): hands
+    // the calling worker's next own-fill pairs ids[k .. kend) to one shared pass, whose
+    // results their own fills then take.  kend: the end of the worker's claimed run (the
+    // pairs past it may be another worker's), or of everything when it works alone.  Pairs
+    // under the plan's floor are left out (their own fill would not ask the tier).  One per
+    // worker; its destructor clears the cache, which matches entries by address.
+    struct UnitAhead {
+        size_t done = 0;
+        int unit = 0, backend = -1, path = 0;
+        ~UnitAhead() { if (unit > 0) bitpar_pre_clear(); }
+    };
+    // `own_floor`: every pair runs its own fill (no plan: fill "striped" and the like), where
+    // the tier's floor is the own fill's (unit_own_min_len), not the plan's.
+    void unit_ahead_init_(UnitAhead& ua, bool rows, bool own_floor = false) const {
+        ua.unit = bitpar_multi_on() ? unit_plan_min_(rows) : 0;
+        ua.backend = (kernel_ == kBackendAuto) ? global_default_backend() : kernel_;
+        ua.path = rows ? 0 : 1;
+        if (ua.backend < 0 || level_kernels(ua.backend).bitpar_multi == nullptr) ua.unit = 0;
+        if (ua.unit > 0 && own_floor && band_mode() != 2) ua.unit = std::max(1, unit_own_min_len<T>(!rows, ua.backend));
+    }
+    // ids: the pairs' indices, or null when position x is pair x.
+    void unit_ahead_(UnitAhead& ua, const size_t* ids, size_t k, size_t kend) const noexcept {
+        if (ua.unit <= 0 || k < ua.done) return;
+        const size_t e = std::min(kend, k + static_cast<size_t>(kBitparMultiLanes));
+        const unsigned char* a[kBitparMultiLanes]; const unsigned char* b[kBitparMultiLanes];
+        int m[kBitparMultiLanes], n[kBitparMultiLanes], c = 0;
+        for (size_t x = k; x < e; ++x) {
+            const size_t i = ids ? ids[x] : x;
+            const size_t la = len_a(i), lb = len_b(i);
+            if (std::min(la, lb) < static_cast<size_t>(ua.unit) || std::max(la, lb) > (size_t{1} << 20)) continue;
+            a[c] = codes_a(i).data(); b[c] = codes_b(i).data();
+            m[c] = static_cast<int>(la); n[c] = static_cast<int>(lb); ++c;
+        }
+        ua.done = e;
+        bitpar_precompute(ua.backend, c, a, m, b, n, ua.path);
+    }
     struct Claims {
         std::atomic<size_t>& idx;
         const size_t tasks, own_from, chunk;

@@ -1276,10 +1276,31 @@ template <class T> constexpr int kUnitMinLen(bool path, int level) {
     // with 140 the L140 batch stayed on the shared fill, at 0.91-0.94 of the tier).
     // Twelve threads on the six cores: L100 1.01-1.09, L120 1.38-1.40, L140 1.44-1.47, L200
     // 3.0 (two threads a core halve the shared fill's cache) -> 110 (kUnitPathMinLenAvx2Smt).
-    return path ? 160 : 140;
+    // Again 2026-12-31, with several pairs a pass (bitpar_precompute: the tier's short pairs
+    // share a pass's lanes), tier / shared fill, the same sweep: one thread L64 0.84-0.87,
+    // L80 0.85-0.87, L100 0.98-1.00, L120 1.21-1.23, L140 1.05-1.07 (three blocks: two pairs a
+    // pass), L160 1.16-1.18 -> 110; six threads L80 0.82-0.88, L100 1.13-1.24, L120 1.17-1.28
+    // -> 90; twelve L64 0.99-1.01, L80 1.13-1.15, L100 1.26-1.40 -> 70.
+    // THOSE SEVERAL-THREAD ROWS WERE WRONG, and so were #114's (130 / 110): the sweep's calls
+    // were 4 M cells, 80-150 us at six threads, and worker start-up decided them.  Again the
+    // same day with 40 M-cell calls, the arms interleaved (p_reg2.py; int16 / int32 / float32
+    // alike), tier / shared fill.  One thread: L100 0.96-0.97, L105 1.00-1.01, L110 1.03-1.05,
+    // L120 1.09-1.11, L128 1.15-1.16, L135 0.93-0.94, L150 1.00-1.02, L160 1.06-1.07, L170
+    // 1.09-1.10, L200 1.25.  Six threads: L100 0.92-0.93, L105 0.94-0.96, L110 1.01-1.02,
+    // L120 1.01-1.02, L128 1.11-1.13, L135 0.89-0.91, L150 0.97-0.98, L160 0.98-1.01, L170
+    // 1.04-1.08, L180 1.11-1.17, L200 1.20.  Twelve (two a core): L80 0.97, L90 1.05, L100
+    // 1.10-1.12, L128 1.34-1.36, L135 1.13-1.14, L160 1.28, L200 3.0.  The dip past 128 ROWS
+    // is the three-block pair: eight lanes hold four pairs of two blocks but two of three.
+    // So: 110 at any thread count, with a hole for pairs of more than 128 rows
+    // (unit_path_hole, below); 90 and no hole when threads share cores.
+    return path ? 110 : 140;
 #endif
 }
-inline constexpr int kUnitPathMinLenAvx2Mt = 130, kUnitPathMinLenAvx2Smt = 110;
+inline constexpr int kUnitPathMinLenAvx2Smt = 90;
+// The hole: a pair of more than kUnitHoleRows rows (len A: the bit-parallel blocks are rows)
+// takes the tier's path route only from this min(len A, len B).  0: no hole.
+inline constexpr int kUnitHoleRows = 128;
+inline constexpr int kUnitPathHoleAvx2 = 150, kUnitPathHoleAvx2Mt = 165;
 // The floor for a pair that runs its OWN fill anyway (Aligner::band_call_: a standalone
 // pair, fill "striped", a pair no shared group took).  There the alternative is the
 // striped per-pair fill, and the tier wins nearly from the start: nighthaven AVX2, DNA
@@ -1308,11 +1329,26 @@ template <class T> inline int unit_min_len(bool path, int level, bool several = 
     if (o >= 0) return o > (1 << 30) ? (1 << 30) : static_cast<int>(o);
     const int k = kUnitMinLen<T>(path, level);
 #if !(defined(__aarch64__) || defined(_M_ARM64))
-    if (path && several && level == static_cast<int>(SimdLevel::Avx2) && !std::is_same_v<T, std::int64_t>)
-        return std::min(k, shared_core ? kUnitPathMinLenAvx2Smt : kUnitPathMinLenAvx2Mt);
+    if (path && several && shared_core && level == static_cast<int>(SimdLevel::Avx2) && !std::is_same_v<T, std::int64_t>)
+        return std::min(k, kUnitPathMinLenAvx2Smt);
 #endif
     (void)several; (void)shared_core;
     return k;
+}
+template <class T> inline int unit_path_hole(bool path, int level, bool several = false, bool shared_core = false) noexcept {
+    if (band_gates()[1].load(std::memory_order_relaxed) >= 0) return 0;   // an explicit band_min_len: no hole
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    if (path && level == static_cast<int>(SimdLevel::Avx2) && !std::is_same_v<T, std::int64_t> && !(several && shared_core))
+        return several ? kUnitPathHoleAvx2Mt : kUnitPathHoleAvx2;
+#endif
+    (void)path; (void)level; (void)several; (void)shared_core;
+    return 0;
+}
+// Whether the plan sends a pair to the tier (its own fill): `floor` from unit_min_len (or 1
+// with the band forced), `hole` from unit_path_hole.
+inline bool unit_plan_takes(std::size_t la, std::size_t lb, std::size_t floor, std::size_t hole) noexcept {
+    const std::size_t mn = la < lb ? la : lb;
+    return mn >= floor && (hole == 0 || la <= static_cast<std::size_t>(kUnitHoleRows) || mn >= hole);
 }
 template <class T> inline int unit_own_min_len(bool path, int level) noexcept {
     const int64_t o = band_gates()[1].load(std::memory_order_relaxed);
@@ -1412,6 +1448,36 @@ inline int band_rows_mode() noexcept {
     return v < 0 || v > 3 ? 0 : static_cast<int>(v);
 }
 inline BandStats& band_stats() noexcept { static BandStats s; return s; }
+// The unit-cost tier, several pairs a pass (bitpar_unit.hpp, "SEVERAL PAIRS A PASS").
+// bitpar_precompute() runs up to kBitparMultiLanes of the calling thread's next unit-cost
+// pairs in shared passes and keeps what they proved -- distance, width, block steps, the
+// path if asked -- in a per-thread cache keyed by the pairs' code pointers and lengths;
+// band_run takes a pair's entry instead of running its pass.  A pair the group's pass did
+// not prove (its predicted width was too narrow) is simply not cached and runs alone as
+// before.  Results never move: a proved distance is the distance, and any band that proves
+// holds every optimal path, so the walk is the same walk.  The caller MUST clear the cache
+// (bitpar_pre_clear) before its pairs' storage can change or go away: entries are matched
+// by address.  bitpar_multi / NWGRAD_BITPAR_MULTI: 0 off (the A/B switch), unset / 1 on.
+// (counted only while `on`: the workers of a call would otherwise all write one cache line,
+// which on wloczykij's four sockets cost the pass 2-4x at 32 threads)
+struct BitparMultiStats {
+    std::atomic<bool> on{false};
+    std::atomic<long long> groups{0}, pairs{0}, proved{0}, hits{0};
+};
+inline BitparMultiStats& bitpar_multi_stats() noexcept { static BitparMultiStats s; return s; }
+inline std::atomic<int64_t>& bitpar_multi_gate() noexcept {
+    static std::atomic<int64_t> v{-1};
+    return v;
+}
+inline bool bitpar_multi_on() noexcept {
+    const int64_t o = bitpar_multi_gate().load(std::memory_order_relaxed);
+    if (o >= 0) return o != 0;
+    static const int64_t v = env_nonneg_int("NWGRAD_BITPAR_MULTI");
+    return v != 0;   // unset (-1): on
+}
+void bitpar_precompute(int backend, int cnt, const unsigned char* const* a, const int* m,
+                       const unsigned char* const* b, const int* n, int path) noexcept;
+void bitpar_pre_clear() noexcept;
 // Clears the tier's predictor (simd_levels.cpp; the extension's _band_stats(reset) and the
 // band gates' setter call it, so a test or a sweep starts from a clean slate).
 void band_pred_reset() noexcept;
@@ -2554,6 +2620,8 @@ struct LevelKernels {
     band_fn_t<int64_t> band_i64 = nullptr;
     band_try_fn        band_try = nullptr;
     bitpar_pass_fn     bitpar = nullptr;    // the unit-cost tier's pass (bitpar_kernel_impl.inl); null: the scalar one
+    bitpar_multi_fn    bitpar_multi = nullptr;   // ... several pairs a pass; null: none
+    int                bitpar_multi_lanes = 0;   // the lanes (blocks) one such pass holds
     score16_fn         score_i16r = nullptr;   // the proving int16 scan, rebased (score16_rebase_impl.inl, the band unit)
     template <class T> band_fn_t<T> band_of() const noexcept {
         if constexpr (std::is_same_v<T, double>)        return band_d;
@@ -2634,6 +2702,8 @@ void register_level_profile(SimdLevel l, typename TypedKernels<T>::profile_fn pr
 NWGRAD_BASELINE_ONLY
 void register_level_band(SimdLevel l, band_fn_t<double> d, band_fn_t<float> f, band_fn_t<int16_t> i16,
                          band_fn_t<int32_t> i32, band_fn_t<int64_t> i64, bitpar_pass_fn bitpar);
+NWGRAD_BASELINE_ONLY
+void register_level_bitpar_multi(SimdLevel l, bitpar_multi_fn f, int lanes);
 void register_level_score16r(SimdLevel l, score16_fn f);
 NWGRAD_BASELINE_ONLY
 void register_level_common(SimdLevel l, int row_block, score8_fn score_i8);
