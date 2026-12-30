@@ -798,3 +798,9 @@ several threads.
 - **Worker placement.** Parked workers wake where the scheduler puts them; nothing pins
   them or keeps a worker's `Work` buffers on its node. wloczykij showed no NUMA effect on
   the unit-cost calls (numactl bindings changed nothing), fills past L2 not measured.
+
+- **The worker pool on machines with many cache domains** (AGENTS.md, "threads created at
+  their first wake"): (1) the occasional slow state at 8 threads on wloczykij (1.25x for
+  calls on end, pooled processes only) is unexplained; (2) the sized worker count should
+  know the number of tasks (L130, 4M cells, ~30 groups: 32 threads 1.67x slower than 8);
+  (3) nothing with several cache domains per socket (Zen) has been measured at all.

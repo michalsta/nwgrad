@@ -7268,6 +7268,65 @@ with the pool on and off) and `[parallel]` under TSan (gcc, skynet): clean.
 Python threads; fork and multiprocessing; exit during a call; the environment switch).
 Python suite nighthaven 8631 passed, cudak 7958.
 
+### The worker pool: threads created at their first wake (branch `perf/pool-lazy-start`, 2026-12-31)
+
+**How it was found.** The first competitor loss map taken on the pool (wloczykij, 64 cores,
+8 nodes) had two cells no earlier map had: protein L300 linear path, int32, 32 threads,
+45.6 ms where the build before the pool read 26.0 (Local 64.0 for 38.7), the times
+falling pass by pass (61.8, 55.0, 52.6, 48.7, 45.6). Nothing I ran in isolation
+reproduces those numbers, the build before the pool included (it runs the cell in 13.9
+ms alone): the map times a fresh process, one warm-up and five passes, beside other
+tools' arms. What isolation does show, with the harness's own arm (`bench/arm.py`, which
+calls `set_params` before every pass), three processes an arm, best pass in ms:
+
+| wloczykij, protein L300, 3333 pairs | pool as merged (#109) | threads created at first wake | threads started per call |
+|---|---|---|---|
+| Global linear path, 32 threads | 17.4 14.2 15.3 | 13.7 13.3 13.5 | 14.8 14.2 14.8 |
+| Local linear path, 32 | 17.7 18.9 16.1 | 16.0 15.7 16.2 | 17.1 16.7 16.0 |
+| Global affine score, 32 | 7.3 8.3 7.3 | 7.3 6.8 6.8 | 8.2 8.5 9.3 |
+| Local affine hard, 32 | 24.7 22.7 22.9 | 21.3 21.0 21.2 | 21.7 22.5 21.7 |
+| Global linear path, 64 | 14.8 14.8 13.5 | 12.9 12.7 13.3 | 16.1 16.2 15.9 |
+| Global affine score, 64 | 5.7 6.5 5.8 | 5.6 6.3 5.6 | 7.6 7.6 7.6 |
+| Local affine hard, 64 | 17.2 16.3 16.4 | 16.2 16.1 16.5 | 18.6 18.8 18.9 |
+| the four cells at 8 threads | equal within 2 % | equal, but one process of twelve at 25.7 for 20.7 | equal |
+
+**The change.** `Pool::wake`: a slot's thread is created at its FIRST wake, by its waker
+(its heap parent, already holding work), and goes straight to the job; `run()` only makes
+the slots. As merged, the caller created every thread in one burst and each parked at
+once. The reasoning (a parked thread leaves its CPU idle, so the kernel's fork placement
+keeps choosing the same CPUs near the creator; a thread that starts on work does not) is
+the start tree's, and it is *not established* as the cause of anything: the table shows the
+effect at 32 and 64 threads, no more. `Slot::started` is written and read only by the
+slot's one waker inside a call; a failed creation gives the count back and the slot sits
+the call out. `thread_pool_size()` counts created threads.
+
+**What it does not fix.** A pooled process on this machine is occasionally slow for calls
+on end where threads started per call never are: 8 threads, calls 2 s apart, one process
+of two sat at 26 ms a call for 19 (score-only); the lazy pool once at 43 ms for 37, once at
+25.7 for 20.7. Rare, 8 threads only in what I saw, and unexplained: my two accounts of it
+(placement at creation; the scheduler's wake-affine placement packing workers into the
+waker's cache domain until it has seen the waker wake many threads) each predicted
+something the runs did not show. nighthaven (one cache domain) shows none of it: pool as
+merged, lazy and no pool agree within 3 % on every cell.
+
+**Tried and reverted: big calls on started threads** (from 4M weighted cells a thread,
+the pool for the rest; two commits and their reverts are in the branch's history). It
+reproduced the no-pool column above, which the lazy pool beats, and in back-to-back calls
+gave away what the pool had won: wloczykij, affine hard DNA L300, 150M cells, 32 threads,
+0.77-0.81 of the pool; L100 20M cells, 8 threads, 0.88-0.89; nighthaven L100 20M, 6
+threads, 0.95 (a thread start is not small against 0.6 ms). The pool's own ground was
+untouched either way (lazy / no pool, sized calls: wloczykij L50 1M cells 2.4-2.6x, L100
+4M 1.5x, L100 20M at 32 threads 2.0-2.2x; nighthaven 1.15-1.65x).
+
+**Noted, not done:** the sized worker count looks at cells, not at tasks. wloczykij,
+affine hard L130, 4M cells (about 30 shared groups): 3.5 Gcell/s on 32 threads, 5.9 on 8,
+pool or no pool: 32 workers woken for 30 tasks, and a call waits for its slowest wake.
+
+**Checks.** TSan (gcc, cudak): `[pool],[parallel]` three times with each switch setting,
+`[batch],[interpair]` once, clean. Python suite nighthaven 8631 passed.
+`test_pool_grows_to_the_largest_request` now asks only that the pool never shrinks (a
+later call may create a thread an earlier one never woke).
+
 ### Python bindings (`py_exports.cpp`)
 
 nanobind module `nwgrad_ext`, re-exported from `src/nwgrad/__init__.py`. Exposes:
