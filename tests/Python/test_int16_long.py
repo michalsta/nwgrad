@@ -135,7 +135,7 @@ def test_bound_is_the_value_range():
 
 
 def test_banded_global_within_its_floor():
-    """A guide-banded Global step keeps the move-count floor: fits at L800, refused at L1000."""
+    """A guide-banded Global step keeps the move-count floor: fits at L1000, refused at L1500."""
     rng = np.random.default_rng(11)
     p = blosum_params()
     alpha = matrices.BLOSUM62.alphabet
@@ -149,7 +149,17 @@ def test_banded_global_within_its_floor():
     assert bd.banded_grad(16) == bi.banded_grad(16)
     assert np.array_equal(bd.scores(), bi.scores())
     assert same_params(bd.compute_grad(), bi.compute_grad())
+    # L1000: past the plain bound (11 a residue on top of the floor), inside the per-residue
+    # one (test_int16_residue_bound.py)
     sa, sb = related_pairs(rng, alpha, 2, 1000)
+    bd = nwgrad.SeqPairBatchDouble(sa, sb, p, **kw)
+    bi = nwgrad.SeqPairBatchInt16(sa, sb, p, **kw)
+    bd.score_and_grad(); bi.score_and_grad()
+    bd.set_params(q); bi.set_params(q)
+    assert bd.banded_grad(16) == bi.banded_grad(16)
+    assert np.array_equal(bd.scores(), bi.scores())
+    assert same_params(bd.compute_grad(), bi.compute_grad())
+    sa, sb = related_pairs(rng, alpha, 2, 1500)      # the floor alone: (2 L + 66) * 12 > 32768
     bi = nwgrad.SeqPairBatchInt16(sa, sb, p, **kw)
     bi.score_and_grad()
     with pytest.raises(OverflowError, match="int16"):

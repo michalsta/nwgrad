@@ -27,7 +27,13 @@ def _pairs(seed, n, length):
 @pytest.mark.parametrize("cls", ["SeqPairBatchInt16", "SeqPairBatchInt32", "SeqPairBatchInt64"])
 def test_long_protein_equals_double(mode, gap_model, cls):
     sa, sb = _pairs(3, 2, 3000)
-    p = blosum_params() if gap_model == "affine" else blosum_params(0.0, 4.0)
+    # linear: a gap cost of 4 a residue puts the all-gap floor of an L3000 pair (24000 below
+    # zero) out of int16's range whatever the top is; 1 fits.  The wider types take 4 (their
+    # fills then stay in their own lanes) and 1 (int16 lanes).
+    if gap_model == "affine":
+        p = blosum_params()
+    else:
+        p = blosum_params(0.0, 1.0 if cls == "SeqPairBatchInt16" or mode == "local" else 4.0)
     kw = dict(gap_model=gap_model, mode=mode, n_threads=2)
     for grad_mode, keep in (("none", False), ("hard", True)):
         bd = nwgrad.SeqPairBatchDouble(sa, sb, p, grad_mode=grad_mode, traceback="pointers", **kw)
@@ -48,7 +54,8 @@ def test_long_protein_other_tracebacks(tb):
     sa, sb = _pairs(4, 1, 2800)
     p = blosum_params()
     for mode in ("global", "local"):
-        bi = nwgrad.SeqPairBatchInt16(sa, sb, p, mode=mode, grad_mode="hard", traceback=tb, hb_cutoff=64)
+        bi = nwgrad.SeqPairBatchInt16(sa, sb, p, mode=mode, grad_mode="hard", traceback=tb)
+        bi.hb_cutoff = 64
         bi.score_and_grad()
         d = nwgrad.SeqPairBatchDouble(sa, sb, p, mode=mode, grad_mode="none"); d.score_and_grad()
         assert np.array_equal(d.scores(), bi.scores()), mode
