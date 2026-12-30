@@ -116,7 +116,11 @@ def test_bound_is_the_value_range():
     # under the sentinel's depth of 32768: ~L2300 for BLOSUM62 11/1
     sa, sb = related_pairs(rng, alpha, 1, 2000)
     assert nwgrad.nw_score_affine_int16(sa[0], sb[0], p) == nwgrad.nw_score_affine_double(sa[0], sb[0], p)
-    sa, sb = related_pairs(rng, alpha, 1, 2600)      # 14 * 2600 > 32768: refused
+    # past it the bound takes each residue's own best score (tryptophan 11, most others
+    # 4-6: test_int16_residue_bound.py), so random protein fits further ...
+    sa, sb = related_pairs(rng, alpha, 1, 2600)
+    assert nwgrad.nw_score_affine_int16(sa[0], sb[0], p) == nwgrad.nw_score_affine_double(sa[0], sb[0], p)
+    sa, sb = related_pairs(rng, alpha, 1, 6000)      # ... but not this far: refused
     with pytest.raises(OverflowError, match="int16"):
         nwgrad.nw_score_affine_int16(sa[0], sb[0], p)
     # the same pair in int32 is fine
