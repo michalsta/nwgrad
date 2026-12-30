@@ -147,6 +147,37 @@ def test_threads_one_never_creates_the_pool():
     assert proc.returncode == 0 and "OK" in proc.stdout, describe(proc)
 
 
+def test_big_calls_start_their_own_threads():
+    """A call with milliseconds of work a thread starts its threads (BatchEngine::
+    kFreshUnits: 4M weighted cells a thread) and leaves the pool alone; a small one after
+    it runs on the pool.  Results are the single-thread ones either way."""
+    proc = run_isolated("""
+        import numpy as np, nwgrad as n
+        rng = np.random.default_rng(3)
+        def pairs(k, L):
+            A = ["".join(rng.choice(list("ACGT"), L)) for _ in range(k)]
+            return A, [a[5:] + a[:5] for a in A]
+        p = n.AlignParams(2 * np.eye(4) - np.ones((4, 4)), alphabet="ACGT",
+                          gap_open_a=2.0, gap_extend_a=1.0, gap_open_b=2.0, gap_extend_b=1.0)
+        def run(A, B, t):
+            b = n.SeqPairBatchDouble(A, B, p, n_threads=t, grad_mode="hard")
+            b.score_and_grad()
+            return np.asarray(b.scores()), np.stack([np.asarray(x) for x in b.grads()])
+        A, B = pairs(50, 300)                # 4.5M cells, hard: 9M weighted, 2 threads
+        s2, g2 = run(A, B, 2)
+        assert n.nwgrad_ext._thread_pool_size() == 0, n.nwgrad_ext._thread_pool_size()
+        s1, g1 = run(A, B, 1)
+        assert np.array_equal(s1, s2) and np.array_equal(g1, g2)
+        a, b = pairs(200, 120)               # 2.9M cells: below the threshold, on the pool
+        t2, h2 = run(a, b, 2)
+        assert n.nwgrad_ext._thread_pool_size() == 1, n.nwgrad_ext._thread_pool_size()
+        t1, h1 = run(a, b, 1)
+        assert np.array_equal(t1, t2) and np.array_equal(h1, h2)
+        print("OK")
+    """)
+    assert proc.returncode == 0 and "OK" in proc.stdout, describe(proc)
+
+
 def test_env_switch_disables_the_pool():
     proc = run_isolated("""
         import os
