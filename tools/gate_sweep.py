@@ -186,7 +186,10 @@ def run(args):
                                         if r == 0:
                                             sc = np.asarray(batch.scores())
                                             if ref is None: ref = sc
-                                            elif not (np.allclose(sc, ref, rtol=1e-9, atol=1e-9)
+                                            # soft: the shared and per-pair passes agree to rounding
+                                            # only, and a float32 batch runs them in float32
+                                            elif not (np.allclose(sc, ref, **(dict(rtol=2e-4, atol=2e-4) if t == "float32"
+                                                                                else dict(rtol=1e-9, atol=1e-9)))
                                                       if output == "soft" else np.array_equal(sc, ref)):
                                                 raise SystemExit(f"{sec} {level} {t} {mode} {la}x{lb}: "
                                                                  f"arm {a} scores differ")
