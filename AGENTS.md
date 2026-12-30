@@ -7214,6 +7214,35 @@ slower and the default takes the own fill; it reads 1.09-1.17 of the own arm's t
 there, two arms running the same code: that sweep's ~1 ms calls at 6 threads, not a
 route. wloczykij's three one-thread hard cells are Global L250 (1.14-1.16, as before).
 
+**The shared soft pass on AVX2 (same branch, same day).** The soft sections of
+`gate_sweep.py` had not run since the float32 soft pass landed: the tool demanded
+bit-equal scores across its arms and stopped at its first soft cell (the shared and
+per-pair float32 passes agree to rounding only, by decision). With a float32 tolerance it
+runs; on SSE4 (nighthaven, wloczykij; 1, 6 and 16 threads; to L160) the default sits on
+the better arm in every cell. On AVX2 it did not, and the sweep's own last length (L160)
+hid how far: taken to L400 (nighthaven, protein, double and float32 batches, both modes;
+shared / own time in `simd_levels.hpp` beside the constants):
+- affine, one thread a core: `soft_kb` 3072 -> 3584 KiB (L151 at 4 double lanes). The
+  shared pass wins at L140 (0.78-0.93) and the old budget ended just below it (the default
+  ran at 1.26-1.28 for float32); at L160 float32 still wins (0.92) and double loses
+  (1.18-1.21), and the budget is one value for both.
+- affine, one thread: `soft_kb_1` 8192 -> 20480 KiB (L361). It wins to L350 (0.80-0.97);
+  the default ran at 1.19-1.26 (float32) and 1.07-1.12 (double) at L230-L300.
+- linear, one thread a core: `soft_linear_cells` 20000 -> 46000 (between L200 and L230);
+  the default ran at 1.16-1.30 at L160-L180.
+- linear, one thread: 140000 cells (`kSoftLinearCellsAvx2One`, between L350 and L400).
+- linear, more threads than cores: the old 20000 (`kSoftLinearCellsAvx2Smt`). At 12
+  threads on 6 cores the shared pass loses from L160 (L180 1.6-2.3x, L200 2.4-3.2x); the
+  first form of this change raised that case with the rest and the 12-thread re-sweep
+  caught it before it left the machine. Sweep every thread regime a cap applies to.
+After: one thread, 72 cells, default / better arm at most 1.03; six threads at most 1.09
+(float32 affine L160, the shared budget's compromise) but for float32 linear Local
+L160-L200, 1.11-1.12, where the shared pass is at 0.78-0.86 and the default does not
+reach it (not traced). Open, 12 threads only: from L230 the default runs 1.11-1.20 behind
+the own arm in soft linear (and float32 soft affine L180-L300) though both should be
+running own passes there; not traced either, and not known to be new.
+Suite on the build with the first form: nighthaven 8631 passed.
+
 **The old Piledriver note is retired**: the sentence under "The fill gates, per level and
 type" about its shared Local affine fills, and the 1.8-3x of its shared int16 score kernel
 at 22 x 30-80 (the sweep's two arms now read the same there, 1.00, so some route ahead of
