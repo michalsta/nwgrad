@@ -1266,9 +1266,20 @@ template <class T> constexpr int kUnitMinLen(bool path, int level) {
     // 0.46-0.83, L160 0.77-0.95, L200 0.92-1.23, L250 1.01-1.41.  int64 as AVX2 (scores L130
     // 1.21, paths 1.01-1.07).
     if (level == static_cast<int>(SimdLevel::Avx512)) return path ? 200 : 230;
-    return path ? 180 : 140;
+    // AVX2 paths re-measured 2026-12-31 after the tier's walk was rewritten (bitpar_walk;
+    // nighthaven, the same sweep, tier / shared fill, int16 / int32 / float32 alike).  One
+    // thread: L120 0.85-0.87, L140 0.90-0.93, L160 1.00-1.02, L180 1.19-1.22 -> 160 (180
+    // before).  Six threads: L100 0.85-0.86, L120 0.97-0.98, L140 1.11-1.15, L160 1.30-1.32
+    // (the shared fill stops scaling there: 47000 Mcell/s from L120 to L160) -> 130 with
+    // several threads (kUnitPathMinLenAvx2Mt, applied in unit_min_len; the floor is asked of
+    // min(len A, len B), which these 6 %-indel pairs put a few residues under the nominal L:
+    // with 140 the L140 batch stayed on the shared fill, at 0.91-0.94 of the tier).
+    // Twelve threads on the six cores: L100 1.01-1.09, L120 1.38-1.40, L140 1.44-1.47, L200
+    // 3.0 (two threads a core halve the shared fill's cache) -> 110 (kUnitPathMinLenAvx2Smt).
+    return path ? 160 : 140;
 #endif
 }
+inline constexpr int kUnitPathMinLenAvx2Mt = 130, kUnitPathMinLenAvx2Smt = 110;
 // The floor for a pair that runs its OWN fill anyway (Aligner::band_call_: a standalone
 // pair, fill "striped", a pair no shared group took).  There the alternative is the
 // striped per-pair fill, and the tier wins nearly from the start: nighthaven AVX2, DNA
@@ -1291,9 +1302,17 @@ template <class T> constexpr int kUnitOwnMinLen(bool path, int level) {
     return 12;
 #endif
 }
-template <class T> inline int unit_min_len(bool path, int level) noexcept {
+// `several`: the batch runs more than one thread; `shared_core`: more than there are cores.
+template <class T> inline int unit_min_len(bool path, int level, bool several = false, bool shared_core = false) noexcept {
     const int64_t o = band_gates()[1].load(std::memory_order_relaxed);
-    return o < 0 ? kUnitMinLen<T>(path, level) : (o > (1 << 30) ? (1 << 30) : static_cast<int>(o));
+    if (o >= 0) return o > (1 << 30) ? (1 << 30) : static_cast<int>(o);
+    const int k = kUnitMinLen<T>(path, level);
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    if (path && several && level == static_cast<int>(SimdLevel::Avx2) && !std::is_same_v<T, std::int64_t>)
+        return std::min(k, shared_core ? kUnitPathMinLenAvx2Smt : kUnitPathMinLenAvx2Mt);
+#endif
+    (void)several; (void)shared_core;
+    return k;
 }
 template <class T> inline int unit_own_min_len(bool path, int level) noexcept {
     const int64_t o = band_gates()[1].load(std::memory_order_relaxed);
@@ -1670,6 +1689,21 @@ inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33
                                                  {       1700,     3800,       6600,     1500,       2048,       4700,    2500000, kGateNoCap,       1700,       3800,       1700,       1700 },   // int64 (small_glob: 2026-12-17, below)
                                                  3072, 8192, 20000,
                                                  { 7000, 10000, 1000, 7000 }, { 5000, 5000, 0, 0 }, 16384, 800000 };
+// int16 score caps over alphabets above 8 at NEON, 2026-12-31 (spot M1 under macOS; these
+// groups also take an int32 batch's and a float batch's pairs when the parameters fit, so
+// the four classes read alike).  They stood at 1700 (L40), never measured since the per-lane
+// profile replaced the gather.  Protein, 30 % substituted, 1 thread, Mcell/s own -> shared:
+// affine L60 1914-2026 -> 3050-3165, L80 2566-2671 -> 3360-3440, L100 2949-3070 -> 3580-3635,
+// L120 3438-3589 -> 3606-3830, L150 Local 3905-3953 -> 4050 but Global 4040-4092 -> 4026-4032
+// (so Local 23000 cells, Global 14700); linear L60 2125-2319 -> 2820-2963, L80 2671-2783 ->
+// 2814-2890, the same from L100 (6600).  4 threads (gate_sweep, shared / own time): Global
+// affine L60 0.66-0.70, L100 0.85-0.87, L120 0.93-0.94, L150 0.98-0.99, L200 1.03-1.05; Local
+// affine L100 0.80-0.86, L150 0.91, L200 0.87-0.93, L250 0.96-1.00 (41000 with several
+// threads); linear L60 0.76-0.88, L80 0.97-1.03.
+// int32 lanes (an int64 batch's narrow groups; parameters past int16), the same sweep,
+// shared / own: affine L60 0.81-0.84 (1 thread) and 0.79-0.80 (4), L80 0.99-1.02 and
+// 0.85-0.93, L100 0.99-1.08 and 0.95-1.04 (3800 cells alone, 6600 with several threads);
+// linear Global L60 0.83, L80 1.5; linear Local L60 1.04-1.06 (stays 1700).
 // int64 small_glob at NEON (spot M1 under macOS, 2026-12-17, the same DNA batches as AVX-512's
 // note above, 1 thread; own fill / shared 2-lane int64 fill): the band off 1.00 at L700-5000
 // (1.12 at L1000 affine); the band on 2.26 at L1000 affine, and at 2 threads 2 of 6 x L5000
@@ -1687,8 +1721,8 @@ inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33
 // L60 0.80, L100 0.52, L300 0.35 -- which one cap cannot also serve (TODO.md).
 inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8000,     5120,      12288,       2800,     100000, kGateNoCap,      14700,      10300,      10300,      14700 },
                                                  {          0,        0,       3000,     3072,      12288,        800,       1900, kGateNoCap,          0,          0,          0,          0 },
-                                                 {       1700,     1700,       8000,     3072,       5120,      17000,     100000, kGateNoCap,       1700,       1700,       1700,       1700,      17000 },   // int16 (2026-12-17, below)
-                                                 {       1700,     1700,       8000,     4608,       6144,       4700,       4700, kGateNoCap,       1700,       1700,       1700,       1700 },
+                                                 {      41000,     6600,       8000,     3072,       5120,      17000,     100000, kGateNoCap,      14700,       6600,      23000,      14700,      17000 },   // int16 (2026-12-17, below; score caps 2026-12-31)
+                                                 {       6600,     1700,       8000,     4608,       6144,       4700,       4700, kGateNoCap,       6600,       3800,       3800,       3800 },   // int32 (score caps 2026-12-31)
                                                  {      14700,        0,          0,     4608,      12288,       2800,     450000,          0,      63100,          0,      14700,      63100 },   // int64 (small_glob: 2026-12-17, below)
                                                  3072, 8192, 20000,
                                                  { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 16384, 30000 };

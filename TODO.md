@@ -815,3 +815,7 @@ several threads.
   walk"): DNA L100 paths on AVX2 spend 2.4x the int8 score kernel's time in the int16
   table fill. Needs the kernel (small alphabets, linear first), a walk over the int8
   table, and a proof that a saturated neighbour cannot pass the walk's equality test.
+- **NEON gates left from the 2026-12-31 sweep** (AGENTS.md, "NEON: protein score caps"):
+  (1) soft caps: verify `perf/neon-soft-caps` (7 MiB / 13 MiB / 165000 cells) on spot,
+  with an 8-thread sweep (4 efficiency cores, never measured); (2) the int32-row score
+  caps' four-thread sweep; (3) hard affine Local with several threads past L300.
