@@ -1596,10 +1596,10 @@ inline constexpr GateLevelCaps kGateCapsSse    { {       6600,     1700,      20
 // at L60-L100 (its groups take the byte-table lookup: 9500 Mcell/s against 6200).
 inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20000,     3072,      12288,       4700,     220000, kGateNoCap,      31000,      10300,      31000,      31000,          0, 600, 300 },   // float32 (band: 2026-12-24, below)
                                                  {       6600,     1700,      20000,     3072,      12288,       1900, kGateNoCap, kGateNoCap,       6600,       6600,       6600,       6600,      30000, 350,   0 },   // double (small_glob_lin, band: 2026-12-24)
-                                                 {       1700,     1700,       4000,     1280,       1536,      41000,    1000000, kGateNoCap,       1700,       1700,       1700,       1700,     600000 },   // int16 (2026-12-16, below)
+                                                 {      10300,     3800,       4000,     1280,       1536,      41000,    1000000, kGateNoCap,      10300,       3800,      10300,      10300,     600000 },   // int16 (2026-12-16, below; score_*: 2026-12-30, "protein score-only")
                                                  {       1700,     3800,       4000,     2560,       2048,       5000,       8000, kGateNoCap,       1700,       3800,       1700,       1700,      14000, 0, 0, 8000 },   // int32 (small_*: 2026-12-27, below)
                                                  {       3800,     1700,       2500,     3072,      12288,       2800,       1900, kGateNoCap,       3800,       1700,       3800,       3800 },
-                                                 3072, 8192, 20000,
+                                                 3584, 20480, 46000,   // soft: 2026-12-30, "kSoftLinearCellsAvx2One" below
                                                  { 1000, 2000, 0, 5000 }, { 0, 0, 0, 0 }, 16384, 125000 };
 // int64 small_glob at AVX-512 (solace, 2026-12-17, DNA +2/-4 4/2, 90 % identity, score only,
 // 1 / 8 threads, the band off; own fill / shared 8-lane int64 fill): L1000 1.02-1.04 affine,
@@ -1770,9 +1770,24 @@ inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8
 //     loses in linear (1.10-1.55) -> Local 10500 (L100), Global 3800 (L60).
 // int32's own caps stay: its inter-pair kernel loses from L100 Global on (SSE4 1.33-2.10,
 // SSE2 2.5-4.5).  AVX-512 int16 has no cap; NEON keeps its own.
+// Protein score-only in int16 lanes (2026-12-30; an int16 batch, and the narrowed groups of
+// int32 / int64 / integral-float batches, which take this row).  The caps were ~L40 on AVX2
+// and "never" on SSE, from before the shared kernel had its per-lane profile ("Protein: a
+// per-lane query profile").  gate_sweep.py, BLOSUM62 pairs, shared / own time:
+//   AVX2 (nighthaven, 1 and 6 threads): affine L60 0.78-0.82, L80 0.92-0.96, L100 0.95-0.99,
+//     L120 1.00-1.07; linear L60 0.74-0.81 (the longer lengths were not reached by the
+//     sweep's shared arm) -> affine 10300 (L100), linear 3800 (L60).  The default ran at
+//     1.22-1.50 of the shared kernel at L60, 1.04-1.13 at L80.
+//   SSE4 (nighthaven forced, 1 and 6 threads; wloczykij, Piledriver, 1 and 16): affine L40
+//     0.56-0.71, L60 0.67-0.85, L80 0.79-0.98, L100 0.82-1.03, L120 0.92-1.03, L150
+//     0.93-1.00, L200 0.99-1.10; linear L40 0.54-0.78, L60 0.67-0.94 -> affine 14700 (L120),
+//     linear 3800.  The default ran at 1.40-1.88 at L40 and 1.18-1.50 at L60.
+// SSE2 keeps "never" (unmeasured).
 inline constexpr GateLevelCaps kGateCapsSse4 = [] {
     GateLevelCaps c = kGateCapsSse;
     c.i16.score_small_local = 41000; c.i16.score_small_global = 41000;
+    c.i16.score_affine = c.i16.score_affine_g = c.i16.score_affine_1 = c.i16.score_affine_g1 = 14700;
+    c.i16.score_linear = c.i16.score_linear_g = 3800;
     // float32 Global over <= 8 letters (2026-12-24, below): the own striped kernels win
     // without the band here, related and unrelated pairs alike.
     c.f32.score_small_global = 70000; c.f32_small_global_lin = 8000;
@@ -2243,6 +2258,27 @@ inline size_t inter_one_table_max_bytes(int n_threads, bool shared_core, int lev
     return kOneTableTotalBytes / static_cast<size_t>(n_threads);
 }
 
+// The shared soft pass on AVX2, re-measured 2026-12-30 (nighthaven, gate_sweep.py with its
+// soft lengths taken to L400, protein, double and float32 batches, Local and Global; shared /
+// own time).  The caps had been 3072 KiB / 8192 KiB / 20000 cells since the first fleet sweep.
+//   affine, 6 threads: L120 0.75-0.92, L140 0.78-0.93, L160 0.92 float32 but 1.18-1.20
+//     double, L180 1.36-2.17 -> soft_kb 3584 (L151 at 4 double lanes; it stopped below L140,
+//     where the default ran at 1.26-1.28 for float32).
+//   affine, 1 thread: L230-L300 0.80-0.93, L350 0.88-0.97, L400 0.97-1.08 -> soft_kb_1
+//     20480 (L361; it stopped near L200: 1.19-1.26 float32, 1.07-1.12 double at L230-L300).
+//     The type's hard budget (group_kb_1, 12 MiB) is asked first and ends at about the same
+//     length.
+//   linear, 6 threads: L160 0.79-0.86, L200 0.85-0.95, L230 0.96-1.23, L260 1.36-1.93 ->
+//     soft_linear_cells 46000 (between L200 and L230; at 20000 the default ran at 1.16-1.30
+//     at L160-L180).
+//   linear, 1 thread: L160-L300 0.79-0.96, L350 0.90-0.95, L400 1.06-1.13 -> 140000 cells
+//     (between L350 and L400), kSoftLinearCellsAvx2One: the table has one linear value.
+//   linear, 12 threads on 6 cores: L140 0.92-0.97, L160 0.93-1.30, L180 1.59-2.33, L200
+//     2.37-3.16 -> the old 20000 cells stay (kSoftLinearCellsAvx2Smt); at 46000 the default
+//     ran at 1.6-3.3x of the own pass at L180-L200.  Affine there loses from L140 (1.56-2.0)
+//     and never gets that far: the hard budget, scaled for shared cores, is asked first.
+inline constexpr std::size_t kSoftLinearCellsAvx2One = 140000, kSoftLinearCellsAvx2Smt = 20000;
+inline constexpr std::size_t kI16ProteinLocalKbSse4 = 3072, kI16ProteinLocalKbSse4One = 4608, kI16ProteinLocalKbAvx2One = 4096;
 template <class T>
 inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W, int Ws,
                             bool single, int level, bool small_alpha = false,
@@ -2297,6 +2333,20 @@ inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W,
     // (kProteinLocalGroupKbAvx2).
     if (!small_alpha && affine && !soft && !single && !shared_core && !global_mode && level_is_avx2(level))
         kb = std::max<size_t>(kb, kProteinLocalGroupKbAvx2);
+    // Protein Local table fills in int16 lanes (an int16 batch and every narrowed one): the
+    // shared fill wins much further than in Global, which sets the type's budget.
+    // gate_sweep.py 2026-12-30, shared / own: SSE4 several threads (nighthaven 6, wloczykij 16)
+    // L160 0.75-0.78, L200 0.76-0.87, L250 0.83-0.95, L300 1.04-2.07 -> 3072 KiB (L253 at 8
+    // lanes; the default ran at 1.15-1.41 at L160-L250); SSE4 one thread L300 still 0.80-0.92
+    // -> 4608 (L310; nothing longer measured).  AVX2 one thread L140 0.81-0.87, L160
+    // 0.85-0.89, L200 0.94-0.97, L250 0.99-1.00 -> 4096 (L206 at 16 lanes; the default ran
+    // at 1.13-1.23 at L140-L160).  AVX2 with several threads: kProteinLocalGroupKbAvx2.
+    if (!small_alpha && affine && !soft && !global_mode && std::is_same_v<T, std::int16_t>) {
+        if (level_is_sse4(level) && (single || !shared_core))
+            kb = std::max<size_t>(kb, single ? kI16ProteinLocalKbSse4One : kI16ProteinLocalKbSse4);
+        else if (level_is_avx2(level) && single)
+            kb = std::max<size_t>(kb, kI16ProteinLocalKbAvx2One);
+    }
     const size_t cap = gate_cap(Gate::InterGroupBytes, kb << 10);
     if (cells * static_cast<size_t>(W) * (affine ? 3 : 1) * sizeof(T) > cap) return false;
     if (!soft) return true;
@@ -2305,7 +2355,9 @@ inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W,
         return cells * static_cast<size_t>(Ws) * 5 * sizeof(double) <= scap;
     }
     const int64_t o = gate_override(Gate::InterSoftBytes);   // an override is bytes, as for affine
-    const size_t ccap = o < 0 ? lc.soft_linear_cells
+    const size_t ccap = o < 0 ? (!level_is_avx2(level) ? size_t(lc.soft_linear_cells)
+                                 : single ? kSoftLinearCellsAvx2One
+                                 : shared_core ? kSoftLinearCellsAvx2Smt : size_t(lc.soft_linear_cells))
                       : static_cast<size_t>(o) / (static_cast<size_t>(Ws) * 2 * sizeof(double));
     return cells <= ccap;
 }
