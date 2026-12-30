@@ -7482,6 +7482,9 @@ L140 and 0.75 at L160 with six threads, 0.71 at L120 and 0.85 at L140 with twelv
 Python suite on nighthaven: 8631 passed. wloczykij's SSE floor (80) was re-swept with the
 new walk at 1 / 8 / 32 threads and still sits at its crossover (L70 0.95-1.02, L80
 1.02-1.15 at one thread): unchanged. AVX-512 and NEON not re-measured.
+**Superseded the same day** ("The AVX2 path floor: 110, with a hole", below): the six-
+and twelve-thread rows above came from 4 M-cell calls, where worker start-up decides, and
+the constants `kUnitPathMinLenAvx2Mt` / `Smt` (130 / 110) they set are gone.
 
 ### The unit-cost tier: several pairs a pass (branch `perf/unit-walk-match`, 2026-12-31)
 
@@ -7552,24 +7555,40 @@ scores the pass serves pairs of 128-256 columns (and callers of the own fills).
 One cell read against the rest, wloczykij score L130 at 32 threads 0.77 (1.01 on the
 previous build of the same kernel): not reproduced in the neighbouring cells, not chased.
 
-**The AVX2 path floors again** (`kUnitMinLen`, `kUnitPathMinLenAvx2Mt` / `Smt`): with the
-pass, tier / shared fill on nighthaven, int16 and float32: one thread L64 0.84-0.87, L80
-0.85-0.87, L100 0.98-1.00, L120 1.21-1.23, L140 1.05-1.07, L160 1.16-1.18 -> floor 160 ->
-110; six threads L80 0.82-0.88, L100 1.13-1.24, L120 1.17-1.28 -> 130 -> 90; twelve L64
-0.99-1.01, L80 1.13-1.15, L100 1.26-1.40 -> 110 -> 70. After, default / better arm: one
-thread 0.98-1.02 at L40-L160 but L64 int16 0.94 (float32 0.98); six 0.97-1.04 but for
-four scattered single-type cells (0.88-1.16, none repeated in the other type); twelve
-0.93 at L64 (under the floor, where the tier now leads by 2-7 %), 0.96-1.03 elsewhere.
-SSE (wloczykij, floor 80): the tier's paths win from L50-L60 at 1 and 8 threads
-(1.05-1.21) and lose below L100 at 32 (0.71-0.91, in a sweep whose small batches are
-mostly fixed cost at that count): unchanged. AVX-512 and NEON compile (the aarch64 cross
-build), untimed; their floors are unchanged.
+**The AVX2 path floor: 110, with a hole** (`kUnitMinLen`, `unit_path_hole`,
+`unit_plan_takes`). The first sweep of this branch, and #114's before it, set
+several-thread floors (130 / 110, then 90 / 70) from calls of 4 M cells: 80-150 us at six
+threads, where worker start-up decides the arms, not the kernels. **A floor sweep needs
+calls long enough that the threads' start is noise** (here 40 M cells, the arms
+interleaved in one process: `p_reg2.py` in the session's scratchpad; the fleet harness's
+L100 cell, 30 M cells at six threads, had read 0.95 of main where the short sweep
+promised 1.13-1.24). Re-measured that way on nighthaven, tier / shared fill, paths, int16
+/ int32 / float32 alike:
+
+| L | 100 | 105 | 110 | 120 | 128 | 135 | 150 | 160 | 170 | 180 | 200 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| one thread | 0.96-0.97 | 1.00-1.01 | 1.03-1.05 | 1.09-1.11 | 1.15-1.17 | 0.93-0.94 | 1.00-1.02 | 1.06-1.07 | 1.09-1.10 | 1.14-1.16 | 1.25-1.26 |
+| six | 0.92-0.93 | 0.94-0.96 | 1.01-1.02 | 1.01-1.03 | 1.11-1.13 | 0.89-0.91 | 0.97-0.98 | 0.98-1.01 | 1.04-1.09 | 1.11-1.17 | 1.20-1.24 |
+| twelve (two a core) | 1.10-1.13 | 1.11-1.16 | 1.19-1.24 | 1.24-1.29 | 1.34-1.40 | 1.10-1.14 | 1.26-1.28 | 1.28-1.31 | 1.35-1.47 | 1.45-1.80 | 3.0 |
+
+(L90: 0.91-0.92, 0.88-0.89, 1.03-1.06; L80 twelve threads 0.97.) The dip past 128 ROWS is
+the three-block pair: a pass's eight lanes hold four pairs of two blocks but only two of
+three. So the plan sends a pair to the tier from min(len) 110 at any thread count, except
+a pair of more than 128 rows (len A; the blocks are rows), which needs 150 at one thread
+and 165 with several; with more threads than cores the floor is 90 and there is no hole
+(the shared fill has half a core's cache there). An explicit `band_min_len` replaces
+floor and hole. After (default / better arm, 66 cells: 11 lengths, int16 and int32, 1 / 6
+/ 12 threads): 0.98-1.05. int64, score-only, SSE, AVX-512 and NEON: unchanged, and SSE's
+several-thread reading (wloczykij, floor 80: the tier's paths win from L50-L60 at 1 and 8
+threads, lose below L100 at 32) came from the short-call sweep too: to be redone at
+length before it is acted on.
 
 **Tests.** `tests/Python/test_bitpar_multi.py`: pass off against on, every type, both
 fills, score / path / guide / hard gradient, 1 and several threads, lengths around every
 block edge with mixed block counts in a group, protein (20 mask rows), pairs no predicted
 band proves, repeated calls and `set_params` on one batch; the counters must show passes
-run and taken. Suites: nighthaven 8673 passed, cudak (sse4) 8000 passed + ctest 19 / 19.
+run and taken. Suites: nighthaven 8673 passed (the final tree), cudak (sse4) 8000 passed + ctest 19 / 19
+(before the floor rule, which SSE does not take).
 
 ### NEON: protein score caps re-measured (branch `perf/neon-score-caps`, 2026-12-31)
 

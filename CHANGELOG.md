@@ -239,8 +239,9 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - Batches of short unit-cost (edit distance) Global pairs: the bit-parallel pass now runs
   several pairs at once in the vector lanes one pair left idle. Paths of 40-100-residue
   pairs 1.4-1.6x on AVX2 (1.1-1.3x at SSE4), 130-200 residues 1.1x; scores of 200-residue
-  pairs 1.25-1.3x. The AVX2 length from which paths take this route fell from 160 to 110
-  (90 with several threads). Results are bit for bit the same.
+  pairs 1.25-1.3x. On AVX2, paths take this route from 110 residues (160 before), except
+  pairs of 129 to about 150 rows, where the shared fill is still faster. Results are bit
+  for bit the same.
 - The same paths on AVX2 with several threads, at 130-180 residues: 1.1-1.5x (they take
   the bit-parallel tier sooner; 1.4x from 120 residues with more threads than cores).
 - Apple Silicon: protein score-only batches of 60-120 residues take the shared kernel
