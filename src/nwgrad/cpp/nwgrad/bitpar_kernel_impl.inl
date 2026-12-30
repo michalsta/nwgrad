@@ -164,7 +164,7 @@ static long long bitpar_band_vec(::BitparScratch& s, int m, int n, int w, long l
     const std::uint64_t* const peq = s.peq.data();
     const unsigned char* const bs = s.bs.data() + ::kBitparPad;
     for (int r = 0; r < nb + B; ++r) { pv[r] = ~std::uint64_t(0); mv[r] = 0; }
-    s.hbuf.assign(static_cast<std::size_t>(n) + 2 * ::kBitparPad + 2, 1);
+    ::bitpar_fill(s.hbuf, static_cast<std::size_t>(n) + 2 * ::kBitparPad + 2, static_cast<unsigned char>(1));
     unsigned char* const hb = s.hbuf.data() + ::kBitparPad;
     const BpV ONE = BpV::gen([](int) { return std::uint64_t(1); });
     long long steps = 0;
@@ -182,7 +182,7 @@ static long long bitpar_band_vec(::BitparScratch& s, int m, int n, int w, long l
             s.tr_base[g] = tot; s.tr_t0[g] = t0;
             tot += static_cast<std::size_t>(t1 - t0 + 1) * 2 * B;
         }
-        if (s.tr.size() < tot) s.tr.resize(tot);
+        if (s.tr.size() < tot) s.tr.resize(tot, false);
         trw = s.tr.data();
     }
 
@@ -353,7 +353,7 @@ static void bitpar_multi_vec(::BitparMulti& g, int trace) {
     if (trace) {
         g.tr_B = B; g.tr_t0 = t0;
         const std::size_t tot = static_cast<std::size_t>(t1 - t0 + 1) * 2 * B;
-        if (g.tr.size() < tot) g.tr.resize(tot);
+        if (g.tr.size() < tot) g.tr.resize(tot, false);
         trg = g.tr.data();
     }
     BpV P[NV], M[NV], CP[NV], CM[NV], HEAD[NV];

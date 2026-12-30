@@ -7590,6 +7590,77 @@ band proves, repeated calls and `set_params` on one batch; the counters must sho
 run and taken. Suites: nighthaven 8673 passed (the final tree), cudak (sse4) 8000 passed + ctest 19 / 19
 (before the floor rule, which SSE does not take).
 
+### The unit-cost kernel's arrays are placed (branch `perf/bitpar-placed`, 2026-12-30)
+
+**Found** by the fleet harness: DNA L10000 unit-cost paths read 0.76 of main on a branch
+that had not touched them. It was no regression. One build, one fixture, one thread:
+a process ran the call at 596 us or at 815 us (333k or 244k Mcell/s; main `m4` 308k or
+229k), the same for every call and every batch object of that process, and a quarter of
+the launches drew the slow state (6 of 24; main 3 of 20).
+
+**What it was not** (each measured, nighthaven): the stack (16 environment paddings, 256
+bytes apart: one slow launch in 32, unrelated to the padding); 4 KiB aliasing
+(`ld_blocks.address_alias` the same in both states); page faults or system time (0 a
+call); a slow CPU (pinned to each of the 12 in turn: 23 fast, and the one slow CPU fast a
+round earlier); address randomization (`setarch -R`: 4 slow of 20); the hash seed alone
+(a seed slow once, fast when repeated, with ASLR on). With BOTH fixed the state mostly
+followed the seed (seed 7 slow 4 of 4, seed 6 fast 4 of 4): the heap's layout, i.e. where
+malloc put the kernel's small arrays.
+
+**What it was.** `BitparScratch`'s arrays were `std::vector`s, 16-byte aligned by malloc,
+and the AVX2 kernel reads and writes `pv` / `mv` (the recurrence's state, stored at the
+end of a trip and loaded at the start of the next) 32 bytes at a time. Counters, slow /
+fast: instructions 0.95, cycles 1.30, L1 misses 1.21, `exe_activity.bound_on_loads` 4.3x
+(69 M -> 294 M cycles), `cycle_activity.stalls_l1d_miss` 6.4x. The mechanism past that is
+inferred, not shown: an array starting 16 bytes off a 32-byte boundary has every other
+store straddle a cache line, and a load cannot be forwarded from such a store.
+(`perf record` could not catch the slow state: under it neither seed kept its state.)
+The trace buffer, mmap'd, sat at 16 mod 32 in EVERY launch: 145 000 split stores a call
+(`mem_inst_retired.split_stores`), which cost nothing measurable (the fast state's speed
+is the same with it aligned).
+
+**Fix.** The arrays are `PlacedVec`s (dp_buffer.hpp: the 64-byte allocator, and a chosen
+cache line of the 4 KiB page for `data()`): masks, pv, mv, the column stream, the group
+buffer and the trace at lines 0 / 12 / 24 / 36 / 44 / 52 (`bitpar_line`); a multi-pair
+pass's pairs 5 lines apart from each other. `NWGRAD_BP_LINES=a,b,c,d,e,f` moves them, -1
+leaves an array where the allocator put it (measuring). After: 30 launches of 30 fast;
+with -1 everywhere (aligned, not placed) 20 of 20; each array moved through its page in
+turn, the others fixed (96 placements): all 328-335k. So alignment is what matters and
+the lines are only there to make every launch the same launch. Against the build before
+(`p_thr4.py`, best of 3, which hides the slow state): L24-L3000, paths and scores, 1 and 6
+threads: 0.98-1.03. Suite on nighthaven: 8673 passed. Bit-identical (addresses only).
+
+**Reading benchmarks.** A cell of this tier that moves by 0.73 or 1.37 between two builds
+of main's kernel was this coin. AVX-512 reads 64 bytes at a time, so three of malloc's
+four residues split there: unmeasured, fixed by the same change. SSE and NEON (16-byte
+accesses) never had it.
+
+**Also learned on the way** (wloczykij): the 2-3x swings of some 32-thread fleet cells
+between runs (protein L300 linear Global paths: 7025, 13142, 5456 Mcell/s on three trees
+that did not differ there) were not the Work pool's lease order. A sticky lease (a thread
+takes back the Work it used last; branch `perf/sticky-work`) moved that workload 1.07x
+and DNA L100 Local paths 1.03-1.04x at 32 threads, the other five within 2 %, and the
+same pairs ran a steady 28-30k outside the harness. The harness's records show a load of
+6-10 before those cells: other users' jobs. Read 32-thread cells there against the load.
+On nighthaven the sticky lease read 1.00 at 1 and 6 threads (seven workloads) and
+0.91-1.00 at 12: dropped, the branch left unpushed.
+
+**The other tiers' scratch**, checked for the same coin: the int8 and int16 proving
+kernels align their rows to 64 bytes by hand (score8 / score16_kernel_impl.inl); the
+adaptive band kernel takes its rolling generations from a plain vector, but its
+anti-diagonal accesses are one element off each other by construction, and 16 launches
+each of five calls (affine / linear, score / path, L1000-L10000) agreed within 1 %.
+
+**The SSE path floor (80), swept at length** (40-200 M-cell calls, tier / shared fill,
+int16 / int32 / float32 alike). wloczykij (Piledriver): one thread L40 0.94-0.95, L50
+1.04-1.06, L60 1.17-1.18, L70 1.09-1.10, L80 1.18-1.20, L100 1.37; eight threads L40
+1.04-1.07, L50 1.17-1.19; 32 threads 1.13-1.81 from L40.  nighthaven with the level
+forced to sse4: one and six threads L50 0.85-0.93, L60 0.95-1.03, L70 0.89-0.93 (two
+blocks: two pairs a pass of four lanes), L80 1.00-1.03, L100 1.13-1.16; twelve threads
+L50 1.00-1.02, L60 1.13-1.14, L80 1.15-1.17.  Piledriver would take a floor of 50 (and
+the short-call sweep's "loses below L100 at 32 threads" was the start-up artifact);
+Intel wants 80.  The table follows Intel: unchanged.
+
 ### NEON: protein score caps re-measured (branch `perf/neon-score-caps`, 2026-12-31)
 
 I had spot for two hours and ran `tools/gate_sweep.py` over it mainly to confirm #110's

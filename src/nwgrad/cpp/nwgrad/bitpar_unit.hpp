@@ -55,20 +55,60 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
+
+#include "dp_buffer.hpp"
+
+// Where the kernels' arrays sit in their 4 KiB pages (cache lines 0 .. 63; PlacedVec): the
+// masks, pv, mv, the column stream, the group buffer, the trace.  NWGRAD_BP_LINES=a,b,c,d,e,f
+// overrides them (measuring), -1 leaves an array where the allocator put it.
+inline int bitpar_line(int k) noexcept {
+    static const struct Lines {
+        int v[6] = {0, 12, 24, 36, 44, 52};
+        Lines() {
+            if (const char* e = std::getenv("NWGRAD_BP_LINES")) {
+                for (int i = 0; i < 6 && *e; ++i) {
+                    char* end = nullptr;
+                    const long x = std::strtol(e, &end, 10);
+                    if (end == e) break;
+                    v[i] = x < 0 ? -1 : static_cast<int>(x % 64);
+                    e = (*end == ',') ? end + 1 : end;
+                }
+            }
+        }
+    } L;
+    return L.v[k];
+}
+template <class T> inline void bitpar_fill(PlacedVec<T>& v, std::size_t n, T x) {
+    v.resize(n, false);
+    std::fill_n(v.data(), n, x);
+}
 
 inline constexpr int kBitparPad = 32;   // lanes a vector kernel may overrun on either side
 
 struct BitparScratch {
-    std::vector<std::uint64_t> peq;     // (nb + pad) rows of ns words: the match mask of slot s on block r at [r * ns + s]
-    std::vector<std::uint64_t> pv, mv;  // nb + pad
-    std::vector<unsigned char> bs;      // b's slots: column j at [kBitparPad + j], zero (no match) around
-    std::vector<unsigned char> hbuf;    // the vector kernels' horizontal deltas between block groups
+    // The arrays are PLACED (bitpar_line): from malloc their positions relative to one
+    // another followed the heap's history, and some relations cost the banded kernel 37 %
+    // (AGENTS.md, "The unit-cost kernel's arrays are placed").
+    PlacedVec<std::uint64_t> peq;       // (nb + pad) rows of ns words: the match mask of slot s on block r at [r * ns + s]
+    PlacedVec<std::uint64_t> pv, mv;    // nb + pad
+    PlacedVec<unsigned char> bs;        // b's slots: column j at [kBitparPad + j], zero (no match) around
+    PlacedVec<unsigned char> hbuf;      // the vector kernels' horizontal deltas between block groups
+    BitparScratch() { place(0); }
+    // `shift`: lines added to each array's place (a multi-pair pass's pairs: apart from each other)
+    void place(int shift) noexcept {
+        PlacedVec<std::uint64_t>* w[4] = {&peq, &pv, &mv, &tr};
+        const int kw[4] = {0, 1, 2, 5};
+        for (int i = 0; i < 4; ++i) { const int l = bitpar_line(kw[i]); w[i]->place(l < 0 ? -1 : (l + shift) % 64); }
+        PlacedVec<unsigned char>* b[2] = {&bs, &hbuf};
+        for (int i = 0; i < 2; ++i) { const int l = bitpar_line(3 + i); b[i]->place(l < 0 ? -1 : (l + shift) % 64); }
+    }
     // The trace of the last pass run with `trace`: blocks in groups of tr_B; group g's
     // trips from tr_t0[g], 2 tr_B words a trip at tr_base[g] (DG of each lane, then UP);
     // block r = g tr_B + l runs column j on trip j + l.
-    std::vector<std::uint64_t> tr;
+    PlacedVec<std::uint64_t> tr;
     std::vector<std::size_t> tr_base;
     std::vector<long long> tr_t0;
     int tr_B = 1;
@@ -97,13 +137,13 @@ inline void bitpar_prepare(BitparScratch& s, const unsigned char* a, int m, cons
         if (!s.slot[a[i]]) { s.slot[a[i]] = ns++; s.used[s.nused++] = a[i]; }
     s.ns = ns;
     const std::size_t rows = static_cast<std::size_t>(nb) + (pad_rows ? kBitparPad : 0);
-    s.peq.assign(rows * static_cast<std::size_t>(ns), 0);
+    bitpar_fill(s.peq, rows * static_cast<std::size_t>(ns), std::uint64_t(0));
     for (int i = 0; i < m; ++i)
         s.peq[static_cast<std::size_t>(i >> 6) * static_cast<std::size_t>(ns) + static_cast<std::size_t>(s.slot[a[i]])]
             |= std::uint64_t(1) << (i & 63);
-    s.pv.resize(static_cast<std::size_t>(nb) + kBitparPad);
-    s.mv.resize(static_cast<std::size_t>(nb) + kBitparPad);
-    s.bs.assign(static_cast<std::size_t>(n) + static_cast<std::size_t>(extra) + 2 * kBitparPad + 2, 0);
+    s.pv.resize(static_cast<std::size_t>(nb) + kBitparPad, false);
+    s.mv.resize(static_cast<std::size_t>(nb) + kBitparPad, false);
+    bitpar_fill(s.bs, static_cast<std::size_t>(n) + static_cast<std::size_t>(extra) + 2 * kBitparPad + 2, static_cast<unsigned char>(0));
     for (int j = 0; j < n; ++j) s.bs[static_cast<std::size_t>(kBitparPad + 1 + j)] = static_cast<unsigned char>(s.slot[b[j]]);
 }
 
@@ -144,7 +184,7 @@ inline long long bitpar_band_scalar(BitparScratch& s, int m, int n, int w, long 
             s.tr_base[static_cast<std::size_t>(r)] = tot; s.tr_t0[static_cast<std::size_t>(r)] = cs;
             tot += 2 * static_cast<std::size_t>(ce - cs + 1);
         }
-        if (s.tr.size() < tot) s.tr.resize(tot);
+        if (s.tr.size() < tot) s.tr.resize(tot, false);
         tr = s.tr.data();
     }
     long long steps = 0;
@@ -286,7 +326,12 @@ struct BitparMulti {
     int m[kBitparMultiLanes], n[kBitparMultiLanes], w[kBitparMultiLanes], lane0[kBitparMultiLanes];
     long long d[kBitparMultiLanes];             // out: each pair's value at its width
     long long steps[kBitparMultiLanes];         // out: block steps
-    std::vector<std::uint64_t> tr;              // out, with `trace`: 2 B words a trip from trip t0
+    PlacedVec<std::uint64_t> tr;                // out, with `trace`: 2 B words a trip from trip t0
+    BitparMulti() {
+        for (int p = 0; p < kBitparMultiLanes; ++p) sc[p].place(5 * p + 3);   // apart from each other, and from a single pass's
+        const int l = bitpar_line(5);
+        tr.place(l < 0 ? -1 : l);
+    }
     std::size_t tr_B = 1;
     long long tr_t0 = 1;
     std::vector<std::uint64_t> zrow;            // an idle lane's masks and stream: zeros

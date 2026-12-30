@@ -236,6 +236,10 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   residues, affine 1.07-1.26x at 230-300 residues with one thread and 1.26x at 140
   (float32) with several.
 - Paths of unit-cost (edit distance) Global DNA alignments: 1.1-1.15x from 300 residues.
+- Unit-cost (edit distance) Global alignments on AVX2 no longer run 1.37x slower in about
+  one process in four: the bit-parallel kernel's state arrays came from malloc at 16-byte
+  alignment, and some placements made its 32-byte stores straddle cache lines. They are
+  now 64-byte aligned.
 - Batches of short unit-cost (edit distance) Global pairs: the bit-parallel pass now runs
   several pairs at once in the vector lanes one pair left idle. Paths of 40-100-residue
   pairs 1.4-1.6x on AVX2 (1.1-1.3x at SSE4), 130-200 residues 1.1x; scores of 200-residue
