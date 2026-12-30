@@ -1542,7 +1542,7 @@ inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20
                                                  {      10300,     3800,       4000,     1280,       1536,      41000,    1000000, kGateNoCap,      10300,       3800,      10300,      10300,     600000 },   // int16 (2026-12-16, below; score_*: 2026-12-30, "protein score-only")
                                                  {       1700,     3800,       4000,     2560,       2048,       5000,       8000, kGateNoCap,       1700,       3800,       1700,       1700,      14000, 0, 0, 8000 },   // int32 (small_*: 2026-12-27, below)
                                                  {       3800,     1700,       2500,     3072,      12288,       2800,       1900, kGateNoCap,       3800,       1700,       3800,       3800 },
-                                                 3072, 8192, 20000,
+                                                 3584, 20480, 46000,   // soft: 2026-12-30, "kSoftLinearCellsAvx2One" below
                                                  { 1000, 2000, 0, 5000 }, { 0, 0, 0, 0 }, 16384, 125000 };
 // int64 small_glob at AVX-512 (solace, 2026-12-17, DNA +2/-4 4/2, 90 % identity, score only,
 // 1 / 8 threads, the band off; own fill / shared 8-lane int64 fill): L1000 1.02-1.04 affine,
@@ -2190,6 +2190,23 @@ inline size_t inter_one_table_max_bytes(int n_threads, bool shared_core, int lev
     return kOneTableTotalBytes / static_cast<size_t>(n_threads);
 }
 
+// The shared soft pass on AVX2, re-measured 2026-12-30 (nighthaven, gate_sweep.py with its
+// soft lengths taken to L400, protein, double and float32 batches, Local and Global; shared /
+// own time).  The caps had been 3072 KiB / 8192 KiB / 20000 cells since the first fleet sweep.
+//   affine, 6 threads: L120 0.75-0.92, L140 0.78-0.93, L160 0.92 float32 but 1.18-1.20
+//     double, L180 1.36-2.17 -> soft_kb 3584 (L151 at 4 double lanes; it stopped below L140,
+//     where the default ran at 1.26-1.28 for float32).
+//   affine, 1 thread: L230-L300 0.80-0.93, L350 0.88-0.97, L400 0.97-1.08 -> soft_kb_1
+//     20480 (L361; it stopped near L200: 1.19-1.26 float32, 1.07-1.12 double at L230-L300).
+//     The type's hard budget (group_kb_1, 12 MiB) is asked first and ends at about the same
+//     length.
+//   linear, 6 threads: L160 0.79-0.86, L200 0.85-0.95, L230 0.96-1.23, L260 1.36-1.93 ->
+//     soft_linear_cells 46000 (between L200 and L230; at 20000 the default ran at 1.16-1.30
+//     at L160-L180).
+//   linear, 1 thread: L160-L300 0.79-0.96, L350 0.90-0.95, L400 1.06-1.13 -> 140000 cells
+//     (between L350 and L400), kSoftLinearCellsAvx2One: the table has one linear value.
+// More threads than cores: see kSoftSmt* (measured apart).
+inline constexpr std::size_t kSoftLinearCellsAvx2One = 140000;
 inline constexpr std::size_t kI16ProteinLocalKbSse4 = 3072, kI16ProteinLocalKbSse4One = 4608, kI16ProteinLocalKbAvx2One = 4096;
 template <class T>
 inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W, int Ws,
@@ -2267,7 +2284,7 @@ inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W,
         return cells * static_cast<size_t>(Ws) * 5 * sizeof(double) <= scap;
     }
     const int64_t o = gate_override(Gate::InterSoftBytes);   // an override is bytes, as for affine
-    const size_t ccap = o < 0 ? lc.soft_linear_cells
+    const size_t ccap = o < 0 ? (single && level_is_avx2(level) ? kSoftLinearCellsAvx2One : size_t(lc.soft_linear_cells))
                       : static_cast<size_t>(o) / (static_cast<size_t>(Ws) * 2 * sizeof(double));
     return cells <= ccap;
 }
