@@ -754,3 +754,15 @@ several threads.
   +2-3 % over the share rule on AVX2 (remainder batches +7-18 %), but 0.90 on AVX-512 ragged
   float32 batches (worst 0.31): it assumes a group beats its pairs' own fills, and where a
   cap is wrong the share rule's cut was hiding that. Re-measure after the float caps.
+
+## After the start tree (2026-12-29)
+
+- **The sized worker count's blind spots** (2026-12-29): `parallel_for_c_` (cigars,
+  `grads_into`) and the streaming `align()` still start n_threads; a call on part of a
+  batch is sized by the whole batch; the cost units (1 / 2 / 10 for score / tables / soft)
+  are three numbers for what the fills really cost (a banded step, a tracked batch and
+  float32 against double soft all differ). The constant (50k cells a thread) is
+  nighthaven's; wloczykij's own is 100-150k (a per-host constant, e.g. from timing the
+  first call's thread starts, would give it another ~10 %); solace and spot are unmeasured.
+- **The `Work` lease of a fresh worker**: what a started thread does before its first cell
+  (lease, buffers) was not separated from the start cost here.

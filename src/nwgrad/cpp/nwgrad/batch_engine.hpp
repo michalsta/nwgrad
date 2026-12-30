@@ -4556,7 +4556,39 @@ private:
     template<typename Worker>
     void run_workers_(size_t N, Worker& worker) {
         if (N == 0) return;
-        run_workers_guarded(std::min<int>(s_.n_threads, static_cast<int>(std::min<size_t>(N, 1u << 30))), worker);
+        run_workers_guarded(std::min<int>(call_threads_(), static_cast<int>(std::min<size_t>(N, 1u << 30))), worker);
+    }
+    // The worker count of a call: n_threads, or fewer when the batch is too small to pay for
+    // them.  A started thread costs the call a fixed time (creation, wake-up, its Work's
+    // lease), so a call of W cells on t threads takes about c t + W / t and is fastest at
+    // t = sqrt(W / c).  c is 50-150k score-only cells' worth of time on the hosts it was
+    // measured on (kThreadCells, below).  A table fill counts double, a soft pass ten
+    // times.  The cells are the whole batch's (a call on part of it keeps more workers, as
+    // before), summed only until they pass n_threads^2 * kThreadCells, so a large batch
+    // pays a few thousand additions.  Gate `call_threads` / NWGRAD_CALL_THREADS=0: n_threads
+    // always.  The plans' byte budgets keep reading n_threads as set: no route moves, and
+    // results cannot (the same workers drain the same queue).
+    // 50k, not the 100-150k that fits wloczykij's best counts: nighthaven starts threads
+    // faster than it fills cells, and at 100k a 3 M-cell call ran on 5 of its 6 threads at
+    // 0.93-0.96 of the speed of 6 (score-only and path calls, DNA and protein L130-L200).
+    // Too many threads by a factor f costs (f + 1 / f) / 2, so 50k costs wloczykij ~6-15 %
+    // of what it could have at its own constant, against 2-5x gained.
+    static constexpr double kThreadCells = 50000.0;
+    int call_threads_() const noexcept {
+        const int nt = s_.n_threads;
+        if (nt <= 1 || !nw_call_threads_on()) return nt;
+        const double unit = grad_mode_ == GradMode::Soft ? 10.0 : grad_mode_ == GradMode::None ? 1.0 : 2.0;
+        const double limit = static_cast<double>(nt) * nt * kThreadCells / unit;
+        double cells = 0;
+        const size_t n = size();
+        for (size_t i = 0; i < n; ++i) {
+            cells += static_cast<double>(len_a(i) + 1) * static_cast<double>(len_b(i) + 1);
+            if (cells >= limit) return nt;
+        }
+        // Rounded to nearest, not up: at 160k cells (sqrt 1.26) one thread beat two on both
+        // hosts (wloczykij score-only 42 us against 74; nighthaven 8 against 17).
+        const int t = static_cast<int>(std::sqrt(cells * unit / kThreadCells) + 0.5);
+        return std::max(1, std::min(nt, t));
     }
 
     // ── Soft guide deferral (batch_soft_defer.inl) ──────────────────────────────

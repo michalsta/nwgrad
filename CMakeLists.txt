@@ -573,6 +573,7 @@ if (NWGRAD_BUILD_TESTS)
         tests/cpp/test_aligner.cpp
         tests/cpp/test_alignment_path.cpp
         tests/cpp/test_preconditions.cpp
+        tests/cpp/test_parallel.cpp
         tests/cpp/test_gradient.cpp
         tests/cpp/test_batch.cpp
         tests/cpp/test_banded.cpp
