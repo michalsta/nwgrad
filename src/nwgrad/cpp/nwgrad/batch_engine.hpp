@@ -4560,9 +4560,7 @@ private:
     template<typename Worker>
     void run_workers_(size_t N, Worker& worker) {
         if (N == 0) return;
-        bool fresh = false;
-        const int t = call_threads_(&fresh);
-        run_workers_guarded(std::min<int>(t, static_cast<int>(std::min<size_t>(N, 1u << 30))), worker, fresh);
+        run_workers_guarded(std::min<int>(call_threads_(), static_cast<int>(std::min<size_t>(N, 1u << 30))), worker);
     }
     // Task claims.  The workers of a call take tasks off one atomic counter.  One pair a
     // claim is right for long pairs and for groups; for SHORT pairs on their own fills it
@@ -4626,32 +4624,12 @@ private:
     static constexpr double kPoolCells = 5000.0;
     static constexpr double kTierUnit = 0.25;
     static constexpr double kTierPow = 8.0;
-    // A BIG call starts its threads (the start tree) even with the pool on: from
-    // kFreshUnits weighted cells a thread.  The pool exists for calls whose time is their
-    // threads' start; a call with milliseconds of work a thread gains nothing from it (a
-    // start is 20-40 us), and on a machine with many cache domains parked workers are
-    // placed worse than new ones often enough to matter.  wloczykij (64 cores, 8 nodes),
-    // 2026-12-31, the fleet harness's protein L300 path cells (3333 pairs, 320 M cells,
-    // set_params before each pass), 32 threads, three processes each: pool 15.8 / 14.6 /
-    // 15.7 ms, threads started 13.7 / 14.6 / 13.6 (Local 18.7 / 17.8 / 17.5 against 16.9 /
-    // 16.5 / 16.4); inside the harness's whole map, beside other tools' arms, 45.6 ms
-    // against 26.0 before the pool.  With 2 s between calls one pooled process of two sat
-    // at 26 ms a call (8 threads, score-only) where the rest ran 19.  Below the threshold
-    // the pool keeps its lead whatever the spacing (L100 hard, 40 M weighted cells, 32
-    // threads, 2 s apart: 2.2 ms against 3.6).  nighthaven (one cache domain) ties either
-    // way at these sizes.  NWGRAD_POOL_BIG=1 keeps big calls on the pool (A/B).
-    static constexpr double kFreshUnits = 4.0e6;
-    int call_threads_(bool* fresh = nullptr) const noexcept {
+    int call_threads_() const noexcept {
         const int nt = s_.n_threads;
-        if (fresh) *fresh = false;
         if (nt <= 1 || !nw_call_threads_on()) return nt;
         const double unit = grad_mode_ == GradMode::Soft ? 10.0 : grad_mode_ == GradMode::None ? 1.0 : 2.0;
-        const bool pool = thread_pool_enabled();
-        const double K = pool ? kPoolCells : kThreadCells;
+        const double K = thread_pool_enabled() ? kPoolCells : kThreadCells;
         const double limit = static_cast<double>(nt) * nt * K / unit;
-        // cells from which the call is big (the walk below goes on to it, no further)
-        const double big = fresh && pool && !nw_pool_big_calls() ? kFreshUnits * nt / unit : 0.0;
-        const double stop = std::max(limit, big);
         double cells = 0;
         const size_t n = size();
         if (unit_plan_min_(grad_mode_ == GradMode::None) > 0) {
@@ -4672,14 +4650,13 @@ private:
                 cells += std::min(kTierUnit * c, kTierPow * r * std::sqrt(std::sqrt(r)));
             }
             if (seen) cells *= static_cast<double>(n) / static_cast<double>(seen);
+            if (cells >= limit) return nt;
         } else {
             for (size_t i = 0; i < n; ++i) {
                 cells += static_cast<double>(len_a(i) + 1) * static_cast<double>(len_b(i) + 1);
-                if (cells >= stop) break;
+                if (cells >= limit) return nt;
             }
         }
-        if (big > 0 && cells >= big) *fresh = true;
-        if (cells >= limit) return nt;
         // Rounded to nearest, not up: at 160k cells (sqrt 1.26) one thread beat two on both
         // hosts (wloczykij score-only 42 us against 74; nighthaven 8 against 17).
         const int t = static_cast<int>(std::sqrt(cells * unit / K) + 0.5);

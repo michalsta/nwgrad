@@ -223,12 +223,6 @@ inline bool nw_call_threads_on() noexcept {
     return on;
 }
 
-// NWGRAD_POOL_BIG=1: big calls stay on the worker pool (BatchEngine::kFreshUnits sends them
-// to started threads).  An A/B switch.
-inline bool nw_pool_big_calls() noexcept {
-    static const bool on = [] { const char* e = std::getenv("NWGRAD_POOL_BIG"); return e && e[0] == '1'; }();
-    return on;
-}
 // BatchEngine::claim_chunk_ (short own-fill pairs claimed several at a time) is on unless
 // NWGRAD_CLAIM_CHUNK=0.
 inline bool nw_claim_chunks_on() noexcept {
@@ -479,7 +473,7 @@ inline int thread_pool_size() noexcept {
 }
 
 template<typename Worker>
-inline void run_workers_guarded(int n_threads, Worker&& worker, bool fresh_threads = false) {
+inline void run_workers_guarded(int n_threads, Worker&& worker) {
     if (n_threads < 1) n_threads = 1;
 
     std::mutex         err_mutex;
@@ -499,7 +493,7 @@ inline void run_workers_guarded(int n_threads, Worker&& worker, bool fresh_threa
 
     // The pool first (above); what follows is the path when it is off, busy with another
     // call, or this is a call from inside one.
-    if (n_threads > 1 && !fresh_threads && thread_pool_detail::run(
+    if (n_threads > 1 && thread_pool_detail::run(
             n_threads, [](void* c) { (*static_cast<decltype(guarded)*>(c))(); }, &guarded)) {
         if (first_err) std::rethrow_exception(first_err);
         return;
