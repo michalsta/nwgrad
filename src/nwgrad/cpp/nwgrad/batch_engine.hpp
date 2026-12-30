@@ -4613,14 +4613,23 @@ private:
     // 0.93-0.96 of the speed of 6 (score-only and path calls, DNA and protein L130-L200).
     // Too many threads by a factor f costs (f + 1 / f) / 2, so 50k costs wloczykij ~6-15 %
     // of what it could have at its own constant, against 2-5x gained.
+    // On the worker pool (parallel.hpp) a worker is woken, not started, and costs a tenth:
+    // kPoolCells.  Sized / best of {50k, 20k, 10k, 5k, 2k, every thread} over 18 calls
+    // (0.25-64 M cells; fills at L50-L400 and the unit-cost tier), geomean: nighthaven at
+    // 3 / 6 / 12 threads 5k 0.985 / 0.992 / 0.980 (50k: 0.95 / 0.95 / 0.87; every thread:
+    // 0.98); wloczykij at 8 / 32 / 64 threads 5k 0.945 / 0.885 / 0.947 (50k: 0.88 / 0.77 /
+    // 0.66; every thread: 0.97 / 0.86 / 0.79).  kThreadCells stays for calls that start
+    // their threads (the pool switched off).
     static constexpr double kThreadCells = 50000.0;
+    static constexpr double kPoolCells = 5000.0;
     static constexpr double kTierUnit = 0.25;
     static constexpr double kTierPow = 8.0;
     int call_threads_() const noexcept {
         const int nt = s_.n_threads;
         if (nt <= 1 || !nw_call_threads_on()) return nt;
         const double unit = grad_mode_ == GradMode::Soft ? 10.0 : grad_mode_ == GradMode::None ? 1.0 : 2.0;
-        const double limit = static_cast<double>(nt) * nt * kThreadCells / unit;
+        const double K = thread_pool_enabled() ? kPoolCells : kThreadCells;
+        const double limit = static_cast<double>(nt) * nt * K / unit;
         double cells = 0;
         const size_t n = size();
         if (unit_plan_min_(grad_mode_ == GradMode::None) > 0) {
@@ -4650,7 +4659,7 @@ private:
         }
         // Rounded to nearest, not up: at 160k cells (sqrt 1.26) one thread beat two on both
         // hosts (wloczykij score-only 42 us against 74; nighthaven 8 against 17).
-        const int t = static_cast<int>(std::sqrt(cells * unit / kThreadCells) + 0.5);
+        const int t = static_cast<int>(std::sqrt(cells * unit / K) + 0.5);
         return std::max(1, std::min(nt, t));
     }
 
