@@ -555,6 +555,14 @@ Open before it can go in:
 
 ## The unit-cost tier: what is left (branch `perf/bitpar-unit`, 2026-12-24; AGENTS.md "The unit-cost tier")
 
+- **Small calls at many threads: 60-80 us a started thread on wloczykij** (2026-12-29).
+  A 4 M-cell batch cost ~1 ms at 16 threads and ~3 ms at 32, whatever filled it. Since
+  answered by the start tree (#106) and the sized worker count (#107). That was NOT the
+  whole of the loss map's 32-thread unit-cost cells, as this note first claimed: with both
+  in, DNA L100 Global linear paths at 32 threads were still 2.3x behind WFA2 on a 300 M-cell
+  batch. The rest was false sharing between workers that claimed one pair at a time, and
+  a worker count that took the tier's cells for a fill's (#108).
+
 - **AVX-512 (solace) and NEON (spot) are untimed**; the vector pass there is compiled and, for
   NEON, not yet run at all (no aarch64 host was up).  Run `ctest -R bitpar`-equivalent
   (`nwgrad_tests "[bitpar]"`), `tools/fuzz_band.py` and the fleet's DNA linear Global cells.
@@ -628,10 +636,9 @@ several threads.
   float kernel's lazy-F rounds, or the last pair's score density) could take the related
   cells back; so could a proving int16 kernel that pays on NEON, which today's does not.
 
-- **Float narrowing: what is left** (2026-12-26, AGENTS.md "Float narrowing"). (1) AArch64:
-  off by default, untimed (spot was unavailable for timing); correctness there is also not
-  yet run. Time `tools/bench_float_narrow.py` with `NWGRAD_FLOAT_NARROW=1` against 0 and
-  flip `kFloatNarrowDefault` if it pays. (2) Done (`float_score_narrow_`, 2026-12-27). (3) The
+- **Float narrowing: what is left** (2026-12-26, AGENTS.md "Float narrowing"). (1) AArch64: done
+  (table fills 2026-12-27, score-only 2026-12-29 once the narrowed linear score kernel
+  there was the one-row one). (2) Done (`float_score_narrow_`, 2026-12-27). (3) The
   streaming `align()` has no narrow groups (as for the integer classes). (4) The integer
   classes' linear `auto` past hb_cutoff loses 2-4 % to the float route's int16-lane Grid
   (L1000: 5128 against 5321): int32 linear `auto` could take that Grid too. (5) AVX-512,

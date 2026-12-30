@@ -1226,21 +1226,78 @@ inline bool bitpar_unit_scores(const S* blk, std::size_t N, double gea, double g
 template <class T> constexpr int kUnitMinLen(bool path, int level) {
 #if !(defined(__aarch64__) || defined(_M_ARM64))
     if (level == static_cast<int>(SimdLevel::Baseline) || level == static_cast<int>(SimdLevel::Sse4)) {
-        if (std::is_same_v<T, double>) return 24;
-        if (std::is_same_v<T, float>) return path ? 28 : 40;
+        // Re-measured 2026-12-29 (wloczykij, the sweep of "Two floors" in AGENTS.md; tier /
+        // shared fill at one thread): float32 / double take the integer row here too (their
+        // own, 28 / 40 and 24, dated from float lanes: double score-only L40-L100 ran at
+        // 0.37-0.49 of the better arm, kept off the shared fill and then held to int16's
+        // floor by the narrowed aligner; float32 / double paths L40 0.67, L60 0.85).  Paths:
+        // L40 0.59-0.71, L60 0.84-0.87, L80 1.01-1.04, L100 1.14-1.26, L130 1.40-1.43.
+        // Scores: L80 0.87-0.99, L100 0.94-1.22, L130 1.75-2.05.  8 threads on one node
+        // agree (paths L60 0.86-0.94, L100 1.11-1.22; scores L100 1.01-1.06, L130 1.04-1.28).
+        // double score-only: 70 (tier / shared L60 0.89, L80 1.34, L100 1.57; with 110 the
+        // default read 0.75 / 0.68 of the tier at L80 / L100).
         if (std::is_same_v<T, std::int64_t>) return path ? 45 : 24;
-        return path ? 95 : 125;
+        if (std::is_same_v<T, double> && !path) return 70;
+        return path ? 80 : 110;
     }
 #endif
     (void)level;
-    if (std::is_same_v<T, double>) return path ? 45 : 40;
-    if (std::is_same_v<T, float>) return path ? 80 : 60;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    // NEON, measured 2026-12-29 (spot, M1, macOS; DNA 0 / -1 / 1, 10 % substituted + 6 % indel,
+    // one thread; tier / the shared fill, int16 / int32 / float32 / double alike): paths L60
+    // 0.72, L100 1.06, L130 1.33, L160 1.58, L200 1.94; scores L60 0.88, L100 1.55, L130
+    // 2.4-2.6, L160 2.3-3.0.  int64 (no int16 groups for it): scores L60 1.84, paths 1.24.
+    // AVX2's row (180 / 140) left L100-L160 integer pairs on the shared fill at 0.39-0.75 of
+    // the tier.
+    if (std::is_same_v<T, std::int64_t>) return path ? 50 : 30;   // tier / shared: scores L40 1.20, L60 1.84; paths L40 0.90, L60 1.23
+    return path ? 95 : 75;
+#else
+    // float32 / double take int16's row (2026-12-29): a unit-cost problem has integral
+    // parameters, so since the float route its shared fill is the int16 one.  Their own rows
+    // (80 / 60 and 45 / 40) dated from float lanes; with them the plan kept L45-L180 pairs
+    // off a shared fill that is 1.14-1.83x the tier there (paths, L60-L160), and the pairs
+    // then ran the narrowed int16 aligner, whose floor was int16's: no tier at all
+    // (score-only L130: 8020 Mcell/s against the shared fill's 18170).
     if (std::is_same_v<T, std::int64_t>) return path ? 130 : 120;
+    // AVX-512 (solace under WSL, 2026-12-29, the same sweep, one thread; tier / shared fill,
+    // int16 / int32 / float32 / double, main and this branch alike): its 32-lane int16 groups
+    // hold out longer.  Scores L130 0.66-0.89, L160 0.66-0.76, L200 0.91-0.96, L250 0.99-1.14
+    // (with AVX2's 140 the default sat at 0.67-0.81 of the shared fill at L160); paths L130
+    // 0.46-0.83, L160 0.77-0.95, L200 0.92-1.23, L250 1.01-1.41.  int64 as AVX2 (scores L130
+    // 1.21, paths 1.01-1.07).
+    if (level == static_cast<int>(SimdLevel::Avx512)) return path ? 200 : 230;
     return path ? 180 : 140;
+#endif
+}
+// The floor for a pair that runs its OWN fill anyway (Aligner::band_call_: a standalone
+// pair, fill "striped", a pair no shared group took).  There the alternative is the
+// striped per-pair fill, and the tier wins nearly from the start: nighthaven AVX2, DNA
+// 0 / -1 / 1, 10 % substituted + 6 % indel, tier / own fill, every type alike: score-only
+// L12 1.33-1.35, L20 1.45, L30 1.43, L45 1.62, L64 1.77, L100 2.0; paths L12 1.14-1.20 (int16
+// 0.67), L20 1.62-1.66 (int16 0.98), L30 2.3 (int16 1.37), L45 3.4 (2.05), L64 1.6-1.7,
+// L100 1.7-2.0.  NEON (spot, the same sweep): scores L12 1.26-1.87, L20 1.41-1.80, L30
+// 1.57-1.93, L45 1.66-2.32, L64 2.07-2.80, L100 2.7-3.7; paths L12 1.07 (int16) and 1.33-1.47,
+// L20 1.43-1.78, L30 2.25-2.54, L45 3.5-3.7, L64 2.1-2.3, L100 2.5-2.7: 12 for both.
+// The SSE levels (wloczykij, Piledriver sse4): scores L12 0.95-1.02, L20 1.12-1.30, L30
+// 1.19-1.38, L45 1.4-1.8, L64 1.9-2.1, L100 2.2-2.8; paths L12 1.28-1.50 (int16 0.88), L20
+// 2.0-2.3 (int16 1.25), L30 3.1-3.5 (1.86), L45 4.9-5.2 (2.64), L100 2.7-3.8: 20 for both.
+template <class T> constexpr int kUnitOwnMinLen(bool path, int level) {
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    if (level == static_cast<int>(SimdLevel::Baseline) || level == static_cast<int>(SimdLevel::Sse4))
+        return 20;
+    return path ? 24 : 12;
+#else
+    (void)path; (void)level;
+    return 12;
+#endif
 }
 template <class T> inline int unit_min_len(bool path, int level) noexcept {
     const int64_t o = band_gates()[1].load(std::memory_order_relaxed);
     return o < 0 ? kUnitMinLen<T>(path, level) : (o > (1 << 30) ? (1 << 30) : static_cast<int>(o));
+}
+template <class T> inline int unit_own_min_len(bool path, int level) noexcept {
+    const int64_t o = band_gates()[1].load(std::memory_order_relaxed);
+    return o < 0 ? kUnitOwnMinLen<T>(path, level) : (o > (1 << 30) ? (1 << 30) : static_cast<int>(o));
 }
 // The narrowed Scores walk (Aligner::narrow_viterbi_): an int32 / int64 pair narrowed onto
 // int16 runs int16 `auto`'s Scores fill where int16's own `auto` would (auto_scores_) and
