@@ -1270,12 +1270,16 @@ template <class T> constexpr int kUnitMinLen(bool path, int level) {
     // nighthaven, the same sweep, tier / shared fill, int16 / int32 / float32 alike).  One
     // thread: L120 0.85-0.87, L140 0.90-0.93, L160 1.00-1.02, L180 1.19-1.22 -> 160 (180
     // before).  Six threads: L100 0.85-0.86, L120 0.97-0.98, L140 1.11-1.15, L160 1.30-1.32
-    // (the shared fill stops scaling there: 47000 Mcell/s from L120 to L160) -> 140 with
-    // several threads (kUnitPathMinLenAvx2Mt, applied in unit_min_len).
+    // (the shared fill stops scaling there: 47000 Mcell/s from L120 to L160) -> 130 with
+    // several threads (kUnitPathMinLenAvx2Mt, applied in unit_min_len; the floor is asked of
+    // min(len A, len B), which these 6 %-indel pairs put a few residues under the nominal L:
+    // with 140 the L140 batch stayed on the shared fill, at 0.91-0.94 of the tier).
+    // Twelve threads on the six cores: L100 1.01-1.09, L120 1.38-1.40, L140 1.44-1.47, L200
+    // 3.0 (two threads a core halve the shared fill's cache) -> 110 (kUnitPathMinLenAvx2Smt).
     return path ? 160 : 140;
 #endif
 }
-inline constexpr int kUnitPathMinLenAvx2Mt = 140;
+inline constexpr int kUnitPathMinLenAvx2Mt = 130, kUnitPathMinLenAvx2Smt = 110;
 // The floor for a pair that runs its OWN fill anyway (Aligner::band_call_: a standalone
 // pair, fill "striped", a pair no shared group took).  There the alternative is the
 // striped per-pair fill, and the tier wins nearly from the start: nighthaven AVX2, DNA
@@ -1298,16 +1302,16 @@ template <class T> constexpr int kUnitOwnMinLen(bool path, int level) {
     return 12;
 #endif
 }
-// `several`: the batch runs more than one thread.
-template <class T> inline int unit_min_len(bool path, int level, bool several = false) noexcept {
+// `several`: the batch runs more than one thread; `shared_core`: more than there are cores.
+template <class T> inline int unit_min_len(bool path, int level, bool several = false, bool shared_core = false) noexcept {
     const int64_t o = band_gates()[1].load(std::memory_order_relaxed);
     if (o >= 0) return o > (1 << 30) ? (1 << 30) : static_cast<int>(o);
     const int k = kUnitMinLen<T>(path, level);
 #if !(defined(__aarch64__) || defined(_M_ARM64))
     if (path && several && level == static_cast<int>(SimdLevel::Avx2) && !std::is_same_v<T, std::int64_t>)
-        return k < kUnitPathMinLenAvx2Mt ? k : kUnitPathMinLenAvx2Mt;
+        return std::min(k, shared_core ? kUnitPathMinLenAvx2Smt : kUnitPathMinLenAvx2Mt);
 #endif
-    (void)several;
+    (void)several; (void)shared_core;
     return k;
 }
 template <class T> inline int unit_own_min_len(bool path, int level) noexcept {
