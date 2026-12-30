@@ -4615,24 +4615,37 @@ private:
     // of what it could have at its own constant, against 2-5x gained.
     static constexpr double kThreadCells = 50000.0;
     static constexpr double kTierUnit = 0.25;
+    static constexpr double kTierPow = 1.6;
     int call_threads_() const noexcept {
         const int nt = s_.n_threads;
         if (nt <= 1 || !nw_call_threads_on()) return nt;
-        double unit = grad_mode_ == GradMode::Soft ? 10.0 : grad_mode_ == GradMode::None ? 1.0 : 2.0;
-        // A batch the unit-cost tier takes (bit-parallel: several times fewer ns a cell) is
-        // a quarter of the work its cells say.  Unweighted, sized / best fixed thread count
-        // over 1-64 M-cell calls at L100 and L300 read 0.73 on wloczykij (0.49 at worst) and
-        // 0.93 on nighthaven; at 0.25, 1.01 and 0.98 (0.5: 0.90 / 0.96; 0.125: 1.02 / 0.955).
-        // Whatever the pairs' lengths: below the tier's floor such a batch runs the shared
-        // int8 / int16 kernels, as cheap a cell (nighthaven, L100, under AVX2's floor of 140,
-        // 1 M cells score-only at 6 threads asked: 24971 Mcell/s unweighted, 33900 weighted).
-        if (unit_plan_min_(grad_mode_ == GradMode::None) > 0) unit *= kTierUnit;
+        const double unit = grad_mode_ == GradMode::Soft ? 10.0 : grad_mode_ == GradMode::None ? 1.0 : 2.0;
         const double limit = static_cast<double>(nt) * nt * kThreadCells / unit;
         double cells = 0;
         const size_t n = size();
-        for (size_t i = 0; i < n; ++i) {
-            cells += static_cast<double>(len_a(i) + 1) * static_cast<double>(len_b(i) + 1);
+        if (unit_plan_min_(grad_mode_ == GradMode::None) > 0) {
+            // A batch with unit-cost parameters is far less work than its cells say, and the
+            // longer the pair the less: the bit-parallel tier's time a pair grows about as
+            // cells^0.75 (nighthaven, score-only, one thread: 0.33 us at L100, 2.3 at L300,
+            // 9 at L1000, 34 at L3000), and under the tier's floor the shared int8 / int16
+            // kernels run at about a quarter of a fill's cost.  A pair counts the lesser:
+            // min(kTierUnit c, kTierPow c^0.75) cells.  At most 1024 pairs are looked at,
+            // evenly spaced (two square roots each).  Timings: AGENTS.md, "Short pairs are
+            // claimed in runs".
+            const size_t step = n / 1024 + 1;
+            size_t seen = 0;
+            for (size_t i = 0; i < n; i += step, ++seen) {
+                const double c = static_cast<double>(len_a(i) + 1) * static_cast<double>(len_b(i) + 1);
+                const double r = std::sqrt(c);
+                cells += std::min(kTierUnit * c, kTierPow * r * std::sqrt(r));
+            }
+            if (seen) cells *= static_cast<double>(n) / static_cast<double>(seen);
             if (cells >= limit) return nt;
+        } else {
+            for (size_t i = 0; i < n; ++i) {
+                cells += static_cast<double>(len_a(i) + 1) * static_cast<double>(len_b(i) + 1);
+                if (cells >= limit) return nt;
+            }
         }
         // Rounded to nearest, not up: at 160k cells (sqrt 1.26) one thread beat two on both
         // hosts (wloczykij score-only 42 us against 74; nighthaven 8 against 17).
