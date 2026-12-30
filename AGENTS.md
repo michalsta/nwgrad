@@ -7540,9 +7540,15 @@ latency-bound (the add's carry chain), not throughput-bound. The idle lanes are 
 
 The gain is where a pair leaves lanes idle. AVX2 has 8 lanes a pass: pairs of up to 64
 rows go eight a pass, up to 128 rows four, 129-256 rows two (L130 / L200), and a pair of
-more than 4 blocks runs alone as before. SSE has four lanes, so only pairs of up to 128 rows share. A
-score-only pass at L64-L100 does not gain: there the untraced kernel is a few hundred
-cycles and the per-pair setup (`bitpar_prepare`, the cache) is the cost either way.
+more than 4 blocks runs alone as before. SSE has four lanes, so only pairs of up to 128 rows share. The
+score rows at L64-L100 read 1.00 because the pass never runs there: a score-only call's
+pairs of up to 127 columns are taken by the int8 inter-pair groups (`ensure_plan8_`)
+before the tier sees them, with or without a forced floor (`_bitpar_multi_stats`: 16 of
+976 pairs reached a pass at L64, all 204 at L140). That routing is right: the tier with
+the pass (reached through fill "striped"), against the int8 groups, score-only, indel
+pairs, one thread: L32 6026 vs 19350 Mcell/s, L64 16978 vs 28210, L100 22334 vs 33567,
+L120 29086 vs 35361; six threads L64 70270 vs 102868, L120 106761 vs 117820. So for
+scores the pass serves pairs of 128-256 columns (and callers of the own fills).
 One cell read against the rest, wloczykij score L130 at 32 threads 0.77 (1.01 on the
 previous build of the same kernel): not reproduced in the neighbouring cells, not chased.
 
