@@ -2205,8 +2205,11 @@ inline size_t inter_one_table_max_bytes(int n_threads, bool shared_core, int lev
 //     at L160-L180).
 //   linear, 1 thread: L160-L300 0.79-0.96, L350 0.90-0.95, L400 1.06-1.13 -> 140000 cells
 //     (between L350 and L400), kSoftLinearCellsAvx2One: the table has one linear value.
-// More threads than cores: see kSoftSmt* (measured apart).
-inline constexpr std::size_t kSoftLinearCellsAvx2One = 140000;
+//   linear, 12 threads on 6 cores: L140 0.92-0.97, L160 0.93-1.30, L180 1.59-2.33, L200
+//     2.37-3.16 -> the old 20000 cells stay (kSoftLinearCellsAvx2Smt); at 46000 the default
+//     ran at 1.6-3.3x of the own pass at L180-L200.  Affine there loses from L140 (1.56-2.0)
+//     and never gets that far: the hard budget, scaled for shared cores, is asked first.
+inline constexpr std::size_t kSoftLinearCellsAvx2One = 140000, kSoftLinearCellsAvx2Smt = 20000;
 inline constexpr std::size_t kI16ProteinLocalKbSse4 = 3072, kI16ProteinLocalKbSse4One = 4608, kI16ProteinLocalKbAvx2One = 4096;
 template <class T>
 inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W, int Ws,
@@ -2284,7 +2287,9 @@ inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W,
         return cells * static_cast<size_t>(Ws) * 5 * sizeof(double) <= scap;
     }
     const int64_t o = gate_override(Gate::InterSoftBytes);   // an override is bytes, as for affine
-    const size_t ccap = o < 0 ? (single && level_is_avx2(level) ? kSoftLinearCellsAvx2One : size_t(lc.soft_linear_cells))
+    const size_t ccap = o < 0 ? (!level_is_avx2(level) ? size_t(lc.soft_linear_cells)
+                                 : single ? kSoftLinearCellsAvx2One
+                                 : shared_core ? kSoftLinearCellsAvx2Smt : size_t(lc.soft_linear_cells))
                       : static_cast<size_t>(o) / (static_cast<size_t>(Ws) * 2 * sizeof(double));
     return cells <= ccap;
 }
