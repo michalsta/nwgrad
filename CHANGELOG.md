@@ -227,11 +227,6 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - **Windows** (below), including building from source with MinGW-w64.
 
 ### Performance
-- Soft training loops on float32 batches whose pairs do not fit float32 (long pairs with
-  cheap gaps, very low temperatures) no longer pay a failed float32 attempt for every pair
-  at every `set_params()`: a step was 1.4-2.3x the double batch's and is now 1.02-1.08x.
-  A pair that float32 refused is retried after 1, 3, 7, 15, then every 31 parameter
-  updates, and runs in double meanwhile.
 - Protein score-only batches of 40-100 residues take the shared kernel again (BLOSUM-class
   parameters, any integer or float type): 1.2-1.5x at 60 residues on AVX2, up to 1.9x at
   40 residues on SSE4. Protein Local alignments with paths or gradients keep the shared
@@ -240,6 +235,11 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - Soft batches on AVX2 keep the shared pass further: linear gaps 1.16-1.30x at 160-200
   residues, affine 1.07-1.26x at 230-300 residues with one thread and 1.26x at 140
   (float32) with several.
+- Soft training loops on float32 batches whose pairs do not fit float32 (long pairs with
+  cheap gaps, very low temperatures) no longer pay a failed float32 attempt for every pair
+  at every `set_params()`: a step was 1.4-2.3x the double batch's and is now 1.02-1.08x.
+  A pair that float32 refused is retried after 1, 3, 7, 15, then every 31 parameter
+  updates, and runs in double meanwhile.
 - Paths of unit-cost (edit distance) Global DNA alignments: 1.1-1.15x from 300 residues.
 - Batches of short unit-cost (edit distance) Global pairs: the bit-parallel pass now runs
   several pairs at once in the vector lanes one pair left idle. Paths of 40-100-residue
