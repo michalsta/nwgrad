@@ -227,6 +227,10 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - **Windows** (below), including building from source with MinGW-w64.
 
 ### Performance
+- Scanning a short sequence along long ones (up to 48 residues against 1000 or more, DNA
+  or RNA, linear gaps, Local, score only, integral scores such as +1 / -1) is 1.4-2.2x
+  faster on AVX2 for int16, int32 and, from 2000 columns, float batches: such groups now
+  stay on the shared kernel.
 - Protein score-only batches of 40-100 residues take the shared kernel again (BLOSUM-class
   parameters, any integer or float type): 1.2-1.5x at 60 residues on AVX2, up to 1.9x at
   40 residues on SSE4. Protein Local alignments with paths or gradients keep the shared

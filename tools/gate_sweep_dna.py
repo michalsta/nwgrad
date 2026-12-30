@@ -2,6 +2,7 @@
 """Small-alphabet (DNA) score-only: shared (inter-pair) kernel vs own fill, pair-sized problems.
 Arms in one process, interleaved: inter (inter_score_small_cells=None), own (=0), default.
   gate_sweep_dna.py --out f.jsonl --threads 1 6 --types int16 int32 [--lens ...] [--shapes sq s22 mix]
+  A shape s<m> is m x L (a mutated copy of A somewhere in B): --shapes s22 s48 s100 --lens 1000 5000
 """
 import argparse, json, os, sys, time
 import numpy as np
@@ -11,7 +12,8 @@ CLS = {"float32": "SeqPairBatch", "double": "SeqPairBatchDouble", "int16": "SeqP
        "int32": "SeqPairBatchInt32", "int64": "SeqPairBatchInt64"}
 PROBS = {  # name: (match, mismatch, go, ge) by (gap, mode); fleet = the fleetbench problems
     "fleet": {("affine", "global"): (2, -4, 4, 2), ("affine", "local"): (2, -4, 4, 2),
-              ("linear", "global"): (0, -1, 0, 1), ("linear", "local"): (1, -1, 0, 1)},
+              ("linear", "global"): (0, -1, 0, 1), ("linear", "local"): (1, -1, 0, 1),
+              ("affine", "glocal"): (2, -4, 4, 2), ("linear", "glocal"): (1, -1, 0, 1)},
     "alt":   {("affine", "global"): (2, -3, 5, 2), ("affine", "local"): (2, -3, 5, 2),
               ("linear", "global"): (2, -3, 0, 2), ("linear", "local"): (2, -3, 0, 2)},
     # small steps: int16's quarter rule holds to m + n ~2600, so its caps can be swept past L650
@@ -22,7 +24,8 @@ PROBS = {  # name: (match, mismatch, go, ge) by (gap, mode); fleet = the fleetbe
               ("linear", "global"): (600, -900, 0, 600), ("linear", "local"): (600, -900, 0, 600)},
     # alt x 0.37: not integral, so a float batch runs its floating kernels (no integer route)
     "frac":  {("affine", "global"): (0.74, -1.11, 1.85, 0.74), ("affine", "local"): (0.74, -1.11, 1.85, 0.74),
-              ("linear", "global"): (0.74, -1.11, 0, 0.74), ("linear", "local"): (0.74, -1.11, 0, 0.74)},
+              ("linear", "global"): (0.74, -1.11, 0, 0.74), ("linear", "local"): (0.74, -1.11, 0, 0.74),
+              ("affine", "glocal"): (0.74, -1.11, 1.85, 0.74), ("linear", "glocal"): (0.74, -1.11, 0, 0.74)},
 }
 def params(pr, gap, mode):
     ma, mi, go, ge = PROBS[pr][(gap, mode)]
@@ -49,8 +52,8 @@ def fixture(shape, L, n, seed, related=True):
             b = mutate(rng, a) if related else rnd(len(a))
         elif shape == "sqx":                    # exactly L x L
             a = rnd(L); b = "".join(np.where(rng.random(L) < 0.1, S[rng.integers(0, 4, L)], np.array(list(a))))
-        elif shape == "s22":                    # 22 x L, a mutated copy of A somewhere in B
-            a = rnd(22); o = int(rng.integers(0, L - 21)); b = rnd(o) + mutate(rng, a, 0.2, 0.0) + rnd(L - 22 - o)
+        elif shape[0] == "s" and shape[1:].isdigit():   # m x L, a mutated copy of A somewhere in B
+            mm = int(shape[1:]); a = rnd(mm); o = int(rng.integers(0, L - mm + 1)); b = rnd(o) + mutate(rng, a, 0.2, 0.0) + rnd(L - mm - o)
         elif shape == "wide":                   # random lengths L/2 .. 2L
             a = rnd(int(L * rng.uniform(0.5, 2.0))); b = mutate(rng, a)
         elif shape == "mix":                    # half miRNA 22 x 50, half ~L of random length (0.6-1.67 L)
@@ -82,7 +85,7 @@ def main():
     for thr in a.threads:
       for shape in a.shapes:
         for L in a.lens:
-            n = int(a.cells * max(1, thr) ** 0.7 / (L * (22 if shape == "s22" else L)))
+            n = int(a.cells * max(1, thr) ** 0.7 / (L * (int(shape[1:]) if shape[1:].isdigit() else L)))
             n = (max(256 if L < 1000 else 64, min(n, 60000)) + 63) // 64 * 64
             A, B = fixture(shape, L, n, 1234 + L, not a.unrelated)
             cells = sum(len(x) * len(y) for x, y in zip(A, B))
