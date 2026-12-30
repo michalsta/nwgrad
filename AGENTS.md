@@ -7455,6 +7455,34 @@ in the walk. The lever would be an int8 TABLE fill for short pairs with a proof 
 walk's cells are exact (the score-only int8 tier's argument does not cover the walk's
 equality tests against a saturated neighbour): not attempted (TODO.md).
 
+**The AVX2 path floor after the walk (branch `perf/unit-floor-avx2`, 2026-12-31).** With
+the walk cheaper I went back to the floor that keeps short unit-cost pairs off this tier
+when they want paths (`kUnitMinLen`, 180 on AVX2), expecting a small move. The move with
+one thread was small; with several it was not, and it had nothing to do with the walk: the
+floor had only ever been measured at one thread. nighthaven, `p_uc2.py` (DNA 0 / -1 / 1,
+10 % substituted + 6 % indel), paths, tier / shared fill, int16 / int32 / float32 / double
+alike:
+
+| threads | L100 | L120 | L140 | L160 | L180 | L200 |
+|---|---|---|---|---|---|---|
+| 1 | 0.74-0.76 | 0.84-0.87 | 0.90-0.93 | 1.00-1.02 | 1.19-1.24 | 1.23-1.25 |
+| 6 | 0.85-0.90 | 0.93-0.99 | 1.11-1.15 | 1.28-1.32 | 1.36-1.69 | 1.39-1.42 |
+| 12 (two a core) | 1.01-1.09 | 1.38-1.40 | 1.44-1.47 | 1.56-1.59 | 1.94-1.97 | 3.0 |
+
+The shared fill stops scaling with threads from about L120 (47000 Mcell/s at six threads
+from L120 to L160; with two threads a core it *falls*, 44000 at L100 to 28000 at L200),
+while the tier, which keeps two bits a cell, does not. So `unit_min_len` takes the thread
+count: 160 alone, 130 with several threads, 110 when they share cores
+(`kUnitPathMinLenAvx2Mt` / `Smt`; int64 and score-only unchanged). The floor is asked of
+min(len A, len B), a few residues under the nominal L of these pairs. Default / better arm
+after, four types a cell: one thread 0.98-1.03 at every length; six threads 0.97-1.01 but
+for five scattered single-type cells (0.79-1.23, not repeated in the neighbouring types);
+twelve 0.97-1.03 from L120 and 0.92-0.96 at L100 (under the floor). Before: 0.87-0.90 at
+L140 and 0.75 at L160 with six threads, 0.71 at L120 and 0.85 at L140 with twelve.
+Python suite on nighthaven: 8631 passed. wloczykij's SSE floor (80) was re-swept with the
+new walk at 1 / 8 / 32 threads and still sits at its crossover (L70 0.95-1.02, L80
+1.02-1.15 at one thread): unchanged. AVX-512 and NEON not re-measured.
+
 ### NEON: protein score caps re-measured (branch `perf/neon-score-caps`, 2026-12-31)
 
 I had spot for two hours and ran `tools/gate_sweep.py` over it mainly to confirm #110's
