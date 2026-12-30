@@ -7268,6 +7268,37 @@ with the pool on and off) and `[parallel]` under TSan (gcc, skynet): clean.
 Python threads; fork and multiprocessing; exit during a call; the environment switch).
 Python suite nighthaven 8631 passed, cudak 7958.
 
+### The unit-cost tier's path walk (branch `perf/unit-walk`, 2026-12-31)
+
+`bitpar_walk` (bitpar_unit.hpp) paid, for every move of a path: a 64-bit division (the
+block's trace group, `r / tr_B`), a multiply for the column's words, a `push_back` with
+its capacity test, and at the end a reversal of the whole path. Everything but the column
+is fixed inside a block of 64 rows, so it is now worked out once a block; the moves are
+written from the back of an m + n buffer (the walk runs end to start) and the unused
+front dropped once. The same bits read in the same order: the path is the same path
+(the suite's unit-cost path tests, every level; Python suite nighthaven 8631 passed).
+
+Unit-cost DNA pairs (0 / -1, gap 1; 10 % substituted), paths, Mcell/s, main -> walk, best
+of three processes:
+
+| | nighthaven AVX2, 1 thread | 6 threads | wloczykij SSE4, 1 thread | 32 threads |
+|---|---|---|---|---|
+| L100 | (not on the tier) | | 2754 -> 3009 (1.09) | 42011 -> 44127 (1.05) |
+| L300 | 23893 -> 27516 (1.15) | 122192 -> 140271 (1.15) | 8422 -> 9213 (1.09) | 126722 -> 130306 (1.03) |
+| L1000 | 78648 -> 90442 (1.15) | 386934 -> 439160 (1.13) | 27877 -> 30691 (1.10) | 362339 -> 377337 (1.04) |
+| L3000 | 191733 -> 214745 (1.12) | 903404 -> 989220 (1.09) | 64164 -> 69088 (1.08) | 797372 -> 830706 (1.04) |
+
+Score-only and the lengths below the tier's floor read 1.00 (controls).
+
+**What the L100 cell is made of** (the one still nearest WFA2 on both hosts; perf on
+nighthaven, symbols, one thread, 3000 pairs): on AVX2 it is not this tier at all. Samples:
+the shared int16 table fill (`inter_fill_linear<short>`) ~600, the linear path walk
+(`path_walk_ool_`) ~370; the whole score-only call's kernel (`inter8_score_linear`, int8
+lanes) ~250. So paths at this length cost 2.4x the score kernel in the fill and 1.5x more
+in the walk. The lever would be an int8 TABLE fill for short pairs with a proof that the
+walk's cells are exact (the score-only int8 tier's argument does not cover the walk's
+equality tests against a saturated neighbour): not attempted (TODO.md).
+
 ### Python bindings (`py_exports.cpp`)
 
 nanobind module `nwgrad_ext`, re-exported from `src/nwgrad/__init__.py`. Exposes:

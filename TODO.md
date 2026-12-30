@@ -798,3 +798,8 @@ several threads.
 - **Worker placement.** Parked workers wake where the scheduler puts them; nothing pins
   them or keeps a worker's `Work` buffers on its node. wloczykij showed no NUMA effect on
   the unit-cost calls (numactl bindings changed nothing), fills past L2 not measured.
+
+- **An int8 table fill for short pairs' paths** (AGENTS.md, "The unit-cost tier's path
+  walk"): DNA L100 paths on AVX2 spend 2.4x the int8 score kernel's time in the int16
+  table fill. Needs the kernel (small alphabets, linear first), a walk over the int8
+  table, and a proof that a saturated neighbour cannot pass the walk's equality test.
