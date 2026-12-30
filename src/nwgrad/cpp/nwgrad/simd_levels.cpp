@@ -1258,7 +1258,7 @@ int band_run(BandReq& q, double& score) {
     // when its scores are looked up one by one (that band cell runs 3-5x slower; gathered,
     // ~2x, and the quarter kept every protein L1000 pair off the band: its probe is 7 % of
     // the table).
-    if (frac(w) > ((subk == 0 && !band_gathers(q.backend)) ? 0.25 : 0.5) * max_frac) return decline();
+    if (frac(w) > ((subk == 0 && !band_gather_rules(q.backend, q.linear != 0, q.hops != nullptr, mn)) ? 0.25 : 0.5) * max_frac) return decline();
     // One fill of band ww with kernel type K (K = T, or int16_t saturating); the score as a double.
     auto fill_k = [&]<class K>(int ww, bool codes, bool sat) -> double {
         static thread_local std::vector<K> rows, kblk, kprof;
