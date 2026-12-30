@@ -227,6 +227,12 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - **Windows** (below), including building from source with MinGW-w64.
 
 ### Performance
+- A batch call starts only as many workers as its size pays for (about the square root
+  of its cells / 50k, at most `n_threads`): small and mid-sized batches on many-core
+  hosts no longer pay for threads that find no work. With the start tree below, a
+  default 64-thread call on a 64-core Piledriver takes about a third of its former
+  time over batches of 16-1024 short pairs; a 6-core desktop 0.98, 0.87 at 12 threads.
+  `NWGRAD_CALL_THREADS=0` restores `n_threads` workers for every call.
 - Batch calls on many-core hosts: worker threads start each other in a tree instead of
   one by one from the caller, and a small call stops starting threads once its work is
   gone. On a 64-core Piledriver a default (64-thread) call is 1.6x faster in geomean

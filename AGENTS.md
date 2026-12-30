@@ -6943,6 +6943,68 @@ workers arrive when the work lasts; a worker's exception reaches the caller and 
 launcher works afterwards; nested calls and `nw_concurrent_workers`. Under TSan clean
 (skynet). Python suite: nighthaven 8461 passed (binary-tree form).
 
+### A worker count sized to the call (branch `perf/worker-count`, 2026-12-29)
+
+**Why.** The start tree left a mid-sized call at 64 threads 2-6x from its best thread count:
+the tree is fully up before such a call ends, and every started thread costs the call a
+fixed time (its creation, its wake-up, its `Work`'s lease) whether or not there was work
+for it. A call of W cells on t threads takes about c t + W / t, fastest at t =
+sqrt(W / c). Best fixed counts (score-only int16): 1 at 160k cells, 4 at 2.5 M, 8-16 at
+23 M (wloczykij); 1 at 160k, 3 at 640k, 6 at 2.5 M (nighthaven).
+
+**What.** `BatchEngine::call_threads_()`, read by `run_workers_`: min(n_threads,
+round(sqrt(units / 50k))), units = the batch's (m + 1)(n + 1) summed -- once for a
+score-only batch, twice for one that fills tables (grad_mode hard), ten times for soft.
+The sum stops once it passes n_threads^2 x 50k / unit (no clamp from there), so a large
+batch pays a few thousand additions a call and nothing is stored in the engine. A call on
+part of the batch sees the whole batch's cells and keeps more workers, as before. The
+plans' byte budgets keep reading `n_threads` as set, so no route moves; results cannot
+(the same workers drain the same queue; `test_call_threads.py` compares every output with
+the switch on and off, byte for byte). `NWGRAD_CALL_THREADS=0` (or
+`nw_call_threads_mode()`) gives every call n_threads. Not covered: `parallel_for_c_`
+(cigars, `grads_into`) and the streaming `align()`, which keep n_threads.
+
+**The constant is nighthaven's, not wloczykij's.** The first form used 100k cells a
+thread, which fits wloczykij's best counts (it starts threads about four times slower
+than nighthaven; its own constant is 100-150k). On nighthaven a 3 M-cell call then ran on
+5 of 6 threads, and a broad sweep (`p_fi.py`, 108 cells x 4 classes, 6 threads) read
+0.93-0.96 on exactly the score-only and path cells of that size (protein L130-L200),
+1.00 on the hard-gradient cells the rule left at 6. Too many threads by a factor f costs
+about (f + 1 / f) / 2, so 50k gives up 6-15 % of what wloczykij could have at its own
+constant against the 2-5x it gains; nighthaven's protein cells read 1.00 with it.
+
+**Measured** (the start-tree section's 22 hard cells, `p_thr.py`; sized / the start tree
+alone, time per call, geomean; best of 12 calls x 3 processes, alternated; 50k):
+
+| threads | wloczykij | nighthaven |
+|---|---|---|
+| 1 | 1.00 | 0.98 |
+| 4 (nighthaven 2, 3) | 0.97 | 1.00, 0.97 |
+| 8 (nighthaven 6) | 0.84 | 0.98 |
+| 16 (nighthaven 12) | 0.70 | 0.87 |
+| 32 | 0.57 | |
+| 64 | 0.50 | |
+
+(At 100k: wloczykij 0.89 / 0.76 / 0.63 / 0.50 / 0.45 from 4 threads up.) Against main, with
+the tree: about 0.32 of the call time at 64 threads on wloczykij (0.63 x 0.50), 0.45 at 32.
+A second sweep with float32 hard, float32 and double soft and int16 score-only batches
+(`p_thr2.py`: 22 x 50 pairs x 16-8192, L100 x 8-512, L300 x 8-64, L1000 x 8; the same build,
+the switch off / on): sized / off 0.61 at 64 threads, 0.69 at 32, 0.79 at 16 on wloczykij;
+and the sized call at the full 64 threads against the BEST fixed count of the off arm:
+geomean 0.96 -- the rule finds the optimum without being told the host. (nighthaven, at
+100k: 0.99 at 6 threads, 0.88 at 12, sized at 12 / best fixed 1.05.)
+
+**A warning these runs repeated.** nighthaven's broad sweep at 6 threads read DNA L200-L400
+path and gradient cells at 0.93-0.97 for this branch against the tree alone, cells where
+the worker count is the same 6 in both. A second run of the same two builds read 1.00 on
+them -- and in it the branch's own binary with `NWGRAD_CALL_THREADS=0` in the environment
+read 1.06-1.08 on those cells against itself without it, as did a dummy variable of
+nearly the same length (1.05-1.07). That is the process-environment effect of "Code
+placement" above, on 6-thread table fills of ~1 ms: such cells cannot resolve under ~8 %
+here, and an on / off comparison by environment variable is not a clean A/B for them.
+
+**Checks.** nighthaven Python suite 8463 passed (50k).
+
 ### Python bindings (`py_exports.cpp`)
 
 nanobind module `nwgrad_ext`, re-exported from `src/nwgrad/__init__.py`. Exposes:
