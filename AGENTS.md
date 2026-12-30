@@ -3333,11 +3333,37 @@ now does too: "Double at long lengths is DENORMAL-bound", in "The soft path").
    `..._fits_...`: three calls at 8 threads and three at 1, bit-equal within each thread count and
    within float32 tolerance across them (the shared fill's byte budget is larger at one
    thread, `inter_pair_fits`, so the route, not the sums, may differ by thread count); the all-refusing
-   batch bit-equal to `soft_precision="double"`). The marks are cleared by `set_params`,
-   `soft_temperature` and `soft_precision`. The streaming `align()` has nothing stored
-   between calls: each pair tries float32 each call. What is left: a training loop calls
-   `set_params` every step, which clears the marks, so an all-refusing batch pays one
-   float32 attempt per PAIR per step (`TODO.md`).
+   batch bit-equal to `soft_precision="double"`). The marks are cleared by
+   `soft_temperature` and `soft_precision`; `set_params` cleared them too until 2026-12-31
+   and now backs them off (item 7). The streaming `align()` has nothing stored between
+   calls: each pair tries float32 each call.
+7. **A refusal is backed off across `set_params`, and a refused attempt stops early
+   (branch `perf/soft-f32-marks`, 2026-12-31).** A training loop calls `set_params` every
+   step, which cleared the marks, so a batch whose pairs refuse float32 paid a failed
+   attempt per pair per step -- and the attempt was dearer than the double pass it
+   precedes, because a refused pair ran its whole backward pass with the exact recount
+   (`sp_count_*`) on every row once over the count budget. nighthaven (AVX2), protein,
+   cheap linear gaps (BLOSUM62 x 0.3, extend 0.3: diffuse pairs), a 64-step loop of
+   `set_params` + `score_and_grad`, float32 class / the same class at
+   `soft_precision="double"`: L1000 linear 2.28-2.30 (1 thread) / 2.02-2.10 (6), L2000
+   1.49 / 1.35, L500 1.40 / 1.59, affine L1000 (x 0.1) 2.10 / 1.83. Two changes:
+   - **Early exit** (`soft_kernel_impl.inl`, float32 only): the bound only grows, so the
+     backward pass returns at the row where it passes the tolerance. The first step after
+     new params: L1000 linear 2.31 -> 1.36, affine 2.09 -> 1.41, L500 1.39 -> 1.13.
+   - **Backoff** (`BatchEngine::f32_backoff_`, `f32_back_`: one byte a pair, allocated
+     when a pair first refuses): a pair refused at a trial keeps its mark through the next
+     2^fails - 1 calls of `set_params` (1, 3, 7, 15, 31), is tried again under the params
+     after those, and forgets its history the first time float32 holds. The same loop:
+     1.03-1.06 (1 thread), 1.02-1.08 (6 threads) of the double batch; a batch that fits
+     float32 is unchanged (0.62-0.77). Deterministic as before: a pair's precision depends
+     on its own data and the call history. What changes for a user: after parameters move
+     from refusing to fitting, a pair runs up to 31 more steps in double (the more
+     accurate pass) before float32 returns. `NWGRAD_SOFT_F32_BACKOFF=0` forgets at every
+     `set_params` as before (the A/B switch). Test:
+     `test_soft_float32.py::test_refusal_backoff_across_set_params` (the schedule read
+     off the bits: a marked pair's result is the double batch's exactly).
+   Not done: the inter-pair soft pass has no early exit (a lane cannot leave its group),
+   and the streaming `align()` still tries every pair every call.
 
 **Measured** (`tools/bench_soft_f32.py`: float32 / double of the SAME class, one binary,
 control arm 0.95-1.06; `scaled_or_log`; DNA = 22 x 50 miRNA-like pairs, DiscrimAlign's
