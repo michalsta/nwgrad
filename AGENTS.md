@@ -5034,8 +5034,12 @@ per-residue sum bounds it as the product did.  Nothing else in the regime change
 **Reach** (BLOSUM62 11/1): int16 fits to ~L3500 on mixed protein where ~L2300 was the
 limit (a tryptophan run still stops at L2300: the sum is by residue); a guide-banded
 Global step to ~L1150 (was ~L880).  So an int32 / int64 problem of those sizes now
-narrows: its score kernel is int16's D/X one (ahead of the proving tier's scan) and its
-PATH fills run in int16 lanes, which the proving tier never offered.  Linear with a gap
+narrows its PATH fills to int16 lanes, which the proving tier never offered, at every
+level.  Its SCORE takes int16's D/X kernel ahead of the proving tier's scan only where
+that was measured to win: AVX2 Global / Glocal (1.11-1.18), and AArch64 (where the
+proving tier is off).  SSE4 lost (wloczykij, 8 lanes: Global 0.91-0.93 of the scan) and
+AVX2 Local read 0.94-1.00, so those, and AVX-512 (unmeasured), keep the plain product in
+`narrow_score_as_` and so the scan.  Linear with a gap
 of 4 a residue is out of int16's range by its floor at these lengths, and DNA L10000
 (2 / -4, 4 + 2k) by its ramp: both as before.
 
@@ -5052,8 +5056,12 @@ deleted, BLOSUM62 11/1, Mcell/s, the build before -> after):
 | L3400 Local path / hard | 2450 -> 5496 (2.24) | 11783 -> 26833 (2.28) |
 | L2400 / L3000 / L3400 Global score | 9907 -> 11588, 10282 -> 11706, 10409 -> 11603 | 51861 -> 61388, 52243 -> 61625, - |
 
-Local scores (the proving tier's scan before, the D/X kernel now) 0.94-1.00; L1000 and
-every linear cell take the route they took.  The six-thread LINEAR path cells of this
+wloczykij (Piledriver, SSE4; int32, 1 / 8 / 32 threads): L2400-L3400 Global path / hard
+647 -> 1190 ... 673 -> 1237 (1.82-1.85), 4859 -> 8894 ... 5142 -> 9117 (1.77-1.89),
+16785 -> 30413 (1.81); Local 1.78-1.91.  Scores there are back on the scan (the first
+cut, taking the D/X kernel, read 0.91-0.93).
+
+L1000 and every linear cell take the route they took.  The six-thread LINEAR path cells of this
 fixture are two-state from launch to launch in the old build and the new alike (Local
 L3000: 21.7k or 26.5k Mcell/s; an interleaved control, A / B / A / B, three rounds):
 a first A-then-B run read them as 0.82-0.88.  Not this change's; not chased yet.

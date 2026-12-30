@@ -1447,7 +1447,22 @@ struct Aligner {
                 if (seg16 >= kSkipSegLo && seg16 <= kSkipSegHi) return false;
             }
 #endif
-            const int why = int_bound_why_<N, false>(nb);
+            // The per-residue bound only where int16's D/X score kernel beats what such a
+            // problem ran before (the proving tier's scan, score16_kernel_impl.inl, which
+            // needs no a-priori bound).  Protein L2400-L3400, BLOSUM62 11/1, this route /
+            // the scan: nighthaven AVX2 Global 1.11-1.18, Local 0.94-1.00; wloczykij SSE4
+            // (8 lanes) Global 0.91-0.93.  So: AVX2 Global / Glocal; AArch64 every mode (the
+            // proving tier is off there: the alternative is the int32 kernel); SSE and
+            // AVX-512 (unmeasured) keep the plain product and so the scan.  Paths
+            // (narrow_viterbi_) take the per-residue bound at every level: they had no
+            // int16 route at all.
+#if defined(__aarch64__) || defined(_M_ARM64)
+            constexpr bool by_residue = true;
+#else
+            const bool by_residue = AM != AlignMode::Local && backend == static_cast<int>(SimdLevel::Avx2);
+#endif
+            const int why = by_residue ? int_bound_why_<N, false>(nb)
+                                       : nw_int_bound_check<N, AM == AlignMode::Local, false>(nb, m_, n_);
             if (why < 0) return false;
             const auto fn = level_kernels(backend).template of<N>().score;
             if (!fn) return false;
