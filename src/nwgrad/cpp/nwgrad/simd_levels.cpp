@@ -1246,7 +1246,7 @@ int band_run(BandReq& q, double& score) {
     unsigned char la[8]; int nla = 0, nla_all = 0;
     for (std::size_t c = 0; c < N; ++c) if (ca[c]) { if (nla < 8) la[nla++] = static_cast<unsigned char>(c); ++nla_all; }
     const int subk = (two_valued && have_match && have_mis) ? 1 : (nla_all <= 8 ? 2 : 0);
-    if (subk == 0 && mode != 2) max_frac *= kBandLookupPctOfMax / 100.0;
+    if (subk == 0 && mode != 2) max_frac *= band_lookup_pct(q.backend, q.linear != 0, q.hops != nullptr, mn) / 100.0;
     // (Not for a floating T with integral parameters, though its score-only fallback is now
     //  the float route's integer kernel: tried, and on wloczykij (sse4) DNA L1000 affine
     //  Global score fell from 2972 to 2468 Mcell/s, the declined pairs landing on the tier
@@ -1255,8 +1255,10 @@ int band_run(BandReq& q, double& score) {
     if (std::is_integral_v<T> && !q.linear && mn < band_affine_int_long(q.backend, q.hops != nullptr) && mode != 2)
         max_frac *= kBandAffineIntPctOfMax / 100.0;
     // The probe must be cheap against what it can save: at most half the budget, a quarter
-    // when its scores are looked up (that band cell runs 3-5x slower).
-    if (frac(w) > (subk == 0 ? 0.25 : 0.5) * max_frac) return decline();
+    // when its scores are looked up one by one (that band cell runs 3-5x slower; gathered,
+    // ~2x, and the quarter kept every protein L1000 pair off the band: its probe is 7 % of
+    // the table).
+    if (frac(w) > ((subk == 0 && !band_gathers(q.backend)) ? 0.25 : 0.5) * max_frac) return decline();
     // One fill of band ww with kernel type K (K = T, or int16_t saturating); the score as a double.
     auto fill_k = [&]<class K>(int ww, bool codes, bool sat) -> double {
         static thread_local std::vector<K> rows, kblk, kprof;

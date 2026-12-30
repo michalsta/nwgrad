@@ -1062,6 +1062,37 @@ inline constexpr int kBandMaxPctDefault = 50;
 // BandJob::sub 0), this share of it (nighthaven AVX2: the looked-up band cell runs 3-5x
 // slower than the compared one).
 inline constexpr int kBandLookupPctOfMax = 40;
+// Where the level's band kernel GATHERS its looked-up scores (band_kernel_impl.inl: AVX2 and
+// up) that cell runs 1.25-1.67x faster than the scalar lookup's, and the shares are these
+// (of band_max_pct, by output; nighthaven AVX2, protein BLOSUM62 11/1 and 0/4, int32 /
+// float32 / double alike, band forced / off, by the band's share of the table).
+//   Scores, 1 thread: affine L1000 9 % 1.86, 26 % 0.87; L3000 23 % 1.47, 45 % 0.88; L500
+//   10 % 1.32, 28 % 0.62; linear L1000 7 % 2.8, 11 % 2.0, 24 % 0.95; L3000 12 % 1.48, 22 % 0.92.
+//   Paths against traceback "auto", 1 thread: affine L500 17 % 1.5, 28 % 1.14, 49 % 0.83;
+//   L1000 13 % 2.2, 26 % 1.4, 46 % 0.97; L3000 23 % 4.4 (1.55 against int16 Grid, which
+//   long integer problems run since the per-residue bound), 45 % 2.55 (0.9); linear L1000
+//   10 % 2.5, 24 % 1.7; L3000 12 % 4.0, 22 % 2.3-2.8; L500 28 % 0.86.  6 threads: affine
+//   L1000 14 % 1.55-2.08, 26 % 0.93-0.94; L3000 24 % 4.1-4.8; linear L1000 24 % 1.55.
+// So: paths 25 % of the table, scores 20 %, affine scores 35 % from kBandGatherAffineLong
+// residues.  (The band row gets more efficient with its length: ~0.23 + 28 / slots ns a
+// cell against ~0.095 for the full int16 score kernel.)
+inline constexpr int kBandGatherPathPctOfMax = 50;
+inline constexpr int kBandGatherScorePctOfMax = 40;
+inline constexpr int kBandGatherAffineLongPctOfMax = 70;
+inline constexpr int kBandGatherAffineLong = 2500;
+inline bool band_gathers(int level) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    (void)level;
+    return false;
+#else
+    return level == static_cast<int>(SimdLevel::Avx2) || level == static_cast<int>(SimdLevel::Avx512);
+#endif
+}
+inline int band_lookup_pct(int level, bool linear, bool path, long long mn) noexcept {
+    if (!band_gathers(level)) return kBandLookupPctOfMax;
+    if (path) return kBandGatherPathPctOfMax;
+    return (!linear && mn >= kBandGatherAffineLong) ? kBandGatherAffineLongPctOfMax : kBandGatherScorePctOfMax;
+}
 // ... and for affine integer problems under kBandAffineIntLong residues this share: there
 // the full fill runs in int16 lanes itself (the half-width narrowing) and the affine band
 // cell costs about its cell (nighthaven AVX2, DNA int32 affine score, band / full: L300
