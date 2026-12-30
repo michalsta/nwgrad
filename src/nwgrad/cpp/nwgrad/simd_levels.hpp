@@ -1281,10 +1281,26 @@ template <class T> constexpr int kUnitMinLen(bool path, int level) {
     // L80 0.85-0.87, L100 0.98-1.00, L120 1.21-1.23, L140 1.05-1.07 (three blocks: two pairs a
     // pass), L160 1.16-1.18 -> 110; six threads L80 0.82-0.88, L100 1.13-1.24, L120 1.17-1.28
     // -> 90; twelve L64 0.99-1.01, L80 1.13-1.15, L100 1.26-1.40 -> 70.
+    // THOSE SEVERAL-THREAD ROWS WERE WRONG, and so were #114's (130 / 110): the sweep's calls
+    // were 4 M cells, 80-150 us at six threads, and worker start-up decided them.  Again the
+    // same day with 40 M-cell calls, the arms interleaved (p_reg2.py; int16 / int32 / float32
+    // alike), tier / shared fill.  One thread: L100 0.96-0.97, L105 1.00-1.01, L110 1.03-1.05,
+    // L120 1.09-1.11, L128 1.15-1.16, L135 0.93-0.94, L150 1.00-1.02, L160 1.06-1.07, L170
+    // 1.09-1.10, L200 1.25.  Six threads: L100 0.92-0.93, L105 0.94-0.96, L110 1.01-1.02,
+    // L120 1.01-1.02, L128 1.11-1.13, L135 0.89-0.91, L150 0.97-0.98, L160 0.98-1.01, L170
+    // 1.04-1.08, L180 1.11-1.17, L200 1.20.  Twelve (two a core): L80 0.97, L90 1.05, L100
+    // 1.10-1.12, L128 1.34-1.36, L135 1.13-1.14, L160 1.28, L200 3.0.  The dip past 128 ROWS
+    // is the three-block pair: eight lanes hold four pairs of two blocks but two of three.
+    // So: 110 at any thread count, with a hole for pairs of more than 128 rows
+    // (unit_path_hole, below); 90 and no hole when threads share cores.
     return path ? 110 : 140;
 #endif
 }
-inline constexpr int kUnitPathMinLenAvx2Mt = 90, kUnitPathMinLenAvx2Smt = 70;
+inline constexpr int kUnitPathMinLenAvx2Smt = 90;
+// The hole: a pair of more than kUnitHoleRows rows (len A: the bit-parallel blocks are rows)
+// takes the tier's path route only from this min(len A, len B).  0: no hole.
+inline constexpr int kUnitHoleRows = 128;
+inline constexpr int kUnitPathHoleAvx2 = 150, kUnitPathHoleAvx2Mt = 165;
 // The floor for a pair that runs its OWN fill anyway (Aligner::band_call_: a standalone
 // pair, fill "striped", a pair no shared group took).  There the alternative is the
 // striped per-pair fill, and the tier wins nearly from the start: nighthaven AVX2, DNA
@@ -1313,11 +1329,26 @@ template <class T> inline int unit_min_len(bool path, int level, bool several = 
     if (o >= 0) return o > (1 << 30) ? (1 << 30) : static_cast<int>(o);
     const int k = kUnitMinLen<T>(path, level);
 #if !(defined(__aarch64__) || defined(_M_ARM64))
-    if (path && several && level == static_cast<int>(SimdLevel::Avx2) && !std::is_same_v<T, std::int64_t>)
-        return std::min(k, shared_core ? kUnitPathMinLenAvx2Smt : kUnitPathMinLenAvx2Mt);
+    if (path && several && shared_core && level == static_cast<int>(SimdLevel::Avx2) && !std::is_same_v<T, std::int64_t>)
+        return std::min(k, kUnitPathMinLenAvx2Smt);
 #endif
     (void)several; (void)shared_core;
     return k;
+}
+template <class T> inline int unit_path_hole(bool path, int level, bool several = false, bool shared_core = false) noexcept {
+    if (band_gates()[1].load(std::memory_order_relaxed) >= 0) return 0;   // an explicit band_min_len: no hole
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    if (path && level == static_cast<int>(SimdLevel::Avx2) && !std::is_same_v<T, std::int64_t> && !(several && shared_core))
+        return several ? kUnitPathHoleAvx2Mt : kUnitPathHoleAvx2;
+#endif
+    (void)path; (void)level; (void)several; (void)shared_core;
+    return 0;
+}
+// Whether the plan sends a pair to the tier (its own fill): `floor` from unit_min_len (or 1
+// with the band forced), `hole` from unit_path_hole.
+inline bool unit_plan_takes(std::size_t la, std::size_t lb, std::size_t floor, std::size_t hole) noexcept {
+    const std::size_t mn = la < lb ? la : lb;
+    return mn >= floor && (hole == 0 || la <= static_cast<std::size_t>(kUnitHoleRows) || mn >= hole);
 }
 template <class T> inline int unit_own_min_len(bool path, int level) noexcept {
     const int64_t o = band_gates()[1].load(std::memory_order_relaxed);

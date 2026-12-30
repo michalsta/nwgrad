@@ -1161,17 +1161,21 @@ private:
                 }
             }
         // the unit-cost tier's pairs run their own fill (unit_plan_min_, the batch plan's rule)
-        size_t unit_min = 0;
+        size_t unit_min = 0, unit_hole = 0;
         if constexpr (GM == GapModel::Linear && AM == AlignMode::Global && AB == AlignBand::Full)
             if (const int bm = band_mode(); bm != 0 && !soft && !st.any() && params.num_sets() == 1 &&
                 (rows || s_.traceback == TracebackMode::Default || s_.traceback == TracebackMode::Pointers ||
                  s_.traceback == TracebackMode::Grid) &&
                 bitpar_unit_scores(params.matrix.data(), static_cast<std::size_t>(params.matrix.size()),
                                    params.gap_extend_a, params.gap_extend_b))
-                unit_min = bm == 2 ? 1 : static_cast<size_t>(std::max(1, unit_min_len<T>(!rows, backend, s_.n_threads != 1, s_.n_threads != 1 && threads_share_cores(s_.n_threads))));
+            {
+                const bool sev = s_.n_threads != 1, shr = sev && threads_share_cores(s_.n_threads);
+                unit_min = bm == 2 ? 1 : static_cast<size_t>(std::max(1, unit_min_len<T>(!rows, backend, sev, shr)));
+                unit_hole = bm == 2 ? 0 : static_cast<size_t>(unit_path_hole<T>(!rows, backend, sev, shr));
+            }
         for (size_t i = 0; i < N; ++i) {
             const size_t la = problems[i].seq_a.size(), lb = problems[i].seq_b.size();
-            if (unit_min && std::min(la, lb) >= unit_min) { other.push_back(i); continue; }
+            if (unit_min && unit_plan_takes(la, lb, unit_min, unit_hole)) { other.push_back(i); continue; }
             if (la == 0 || lb == 0 || (hb_case && hb_splits(own_tb, s_.traceback == TracebackMode::Default ? FullAl::kAutoPointerCells : 0, s_.hb_cutoff, la, lb)) ||
                 (!rows &&   // the score kernel keeps rows, not tables
                  !inter_pair_fits<T>(la, lb, GM == GapModel::Affine, soft, inter_w_(K), K.d.inter_w, s_.n_threads == 1, backend,
@@ -3127,6 +3131,7 @@ private:
         unsigned gate_epoch = ~0u;                      // ... and under which gate overrides
         int threads = -1;                               // ... and n_threads (rows plans; else 0)
         int unit = -1;                                  // ... and unit_plan_min_ (the unit-cost tier's pairs)
+        int unit_hole = -1;                             // ... and unit_plan_hole_
         NwIntBound<T> ib;                               // ... and bound facts (integer T)
         // ... and, a floating T's narrow plan, the int16 facts it was cut under
         [[no_unique_address]] std::conditional_t<kFloatNarrow, NwIntBound<std::int16_t>, NoFloatPrep> fnib;
@@ -3262,6 +3267,13 @@ private:
     // The tier's own conditions, as far as a plan can see them: Global, linear, untracked,
     // hard or none, the band on, and for a call that keeps tables a traceback of the
     // Pointers class (Aligner::band_viterbi_).
+    // ... and the hole in it (unit_path_hole): pairs of more than kUnitHoleRows rows need this
+    // min(len) instead.  0: none.
+    int unit_plan_hole_(bool rows) const {
+        if (unit_plan_min_(rows) <= 0 || band_mode() == 2) return 0;
+        const int backend = (kernel_ == kBackendAuto) ? global_default_backend() : kernel_;
+        return unit_path_hole<T>(!rows, backend, s_.n_threads != 1, s_.n_threads != 1 && threads_share_cores(s_.n_threads));
+    }
     int unit_plan_min_(bool rows) const {
         if constexpr (GM == GapModel::Linear && AM == AlignMode::Global) {
             const int mode = band_mode();
@@ -3287,7 +3299,8 @@ private:
         const int threads = rows ? s_.n_threads : 0;   // inter_plan_cut's cut (rows plans only)
         const int band_key = rows ? band_plan_key_() : 0;
         const int unit = unit_plan_min_(rows);
-        if (dst.default_backend == def_backend && dst.hb_cutoff == s_.hb_cutoff && dst.unit == unit &&
+        const int unit_hole = unit_plan_hole_(rows);
+        if (dst.default_backend == def_backend && dst.hb_cutoff == s_.hb_cutoff && dst.unit == unit && dst.unit_hole == unit_hole &&
             dst.gate_epoch == epoch && dst.threads == threads && dst.band_key == band_key &&
             (!nw_is_int<T> || same_bound_(dst.ib, ib)) &&
             (!kFloatNarrow || !narrow || same_fnib_(dst.fnib, params_->nib))) return dst;
@@ -3295,10 +3308,10 @@ private:
         InterPlan P;
         P.default_backend = def_backend; P.hb_cutoff = s_.hb_cutoff; P.gate_epoch = epoch; P.threads = threads; P.ib = ib;
         P.band_key = band_key;
-        P.unit = unit;
+        P.unit = unit; P.unit_hole = unit_hole;
         if constexpr (kFloatNarrow) if (narrow) P.fnib = params_->nib;
         const auto unit_pair = [&](size_t i) {
-            return unit > 0 && std::min(len_a(i), len_b(i)) >= static_cast<size_t>(unit);
+            return unit > 0 && unit_plan_takes(len_a(i), len_b(i), static_cast<size_t>(unit), static_cast<size_t>(unit_hole));
         };
         P.backend = inter_backend_();
         P.nbackend = narrow ? narrow_inter_backend_() : -1;
