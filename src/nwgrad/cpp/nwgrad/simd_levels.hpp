@@ -1681,6 +1681,16 @@ inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33
 // affine L60 0.66-0.70, L100 0.85-0.87, L120 0.93-0.94, L150 0.98-0.99, L200 1.03-1.05; Local
 // affine L100 0.80-0.86, L150 0.91, L200 0.87-0.93, L250 0.96-1.00 (41000 with several
 // threads); linear L60 0.76-0.88, L80 0.97-1.03.
+// NEON soft caps, 2026-12-31 (the same host; protein, shared / own time, double and float32
+// alike unless said; they stood at AVX2's first values, 3072 / 8192 KiB and 20000 cells).
+//   linear: the shared pass wins at every length measured, L140-L400: 0.71-0.82 at 1 thread,
+//     0.77-0.89 at 4 -> 165000 cells (L400; nothing longer measured).
+//   affine, 1 thread: 0.65-0.73 flat from L140 to L400 -> 13 MiB (L400).
+//   affine, 4 threads: 0.65-0.75 to L260, L300 0.72-0.85, L350 float32 0.77-0.82 / double
+//     0.91-0.98, L400 0.80-0.85 / 0.97-1.05 -> 7 MiB (L300), short of the 4-thread crossover
+//     because 8 threads (the default count: 4 performance and 4 efficiency cores, the latter
+//     on a smaller L2) are unmeasured.  (A double batch stops near L255 there anyway: the
+//     shared fill's own table budget, group_kb, is asked first.)
 // int32 lanes (an int64 batch's narrow groups; parameters past int16), the same sweep,
 // shared / own: affine L60 0.81-0.84 (1 thread) and 0.79-0.80 (4), L80 0.99-1.02 and
 // 0.85-0.93, L100 0.99-1.08 and 0.95-1.04 (3800 cells alone, 6600 with several threads);
@@ -1705,7 +1715,7 @@ inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8
                                                  {      41000,     6600,       8000,     3072,       5120,      17000,     100000, kGateNoCap,      14700,       6600,      23000,      14700,      17000 },   // int16 (2026-12-17, below; score caps 2026-12-31)
                                                  {       6600,     1700,       8000,     4608,       6144,       4700,       4700, kGateNoCap,       6600,       3800,       3800,       3800 },   // int32 (score caps 2026-12-31)
                                                  {      14700,        0,          0,     4608,      12288,       2800,     450000,          0,      63100,          0,      14700,      63100 },   // int64 (small_glob: 2026-12-17, below)
-                                                 3072, 8192, 20000,
+                                                 7168, 13312, 165000,   // soft caps 2026-12-31, below
                                                  { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 16384, 30000 };
 // int16 on AVX2, and int16's one-thread budget at SSE, re-measured 2026-12-16 on the 0.8.0
 // kernels (nighthaven, 1 / 6 threads; wloczykij sse4; AGENTS.md "The gates after 0.8.0"):
