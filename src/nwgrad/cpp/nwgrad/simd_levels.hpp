@@ -1961,8 +1961,41 @@ inline size_t inter_group_tiles(size_t n_elig, size_t W) noexcept {
 // gathers (the InterScoreGatherCells override applies), up to 8 it blends on masks and
 // loses to the own fill from a length of its own, per mode.  Hard fills are not gated
 // by this: there the shared fill replaces the own LINEAR fill, gated by inter_linear_cap.
+// SHORT A against long B, alphabets <= 8, score only (a miRNA or a primer against a
+// transcript): the cell caps below were measured on pairs about as long as wide, and a
+// pair of few rows is another problem -- its own fill pays a profile and a setup per pair
+// for a handful of rows, the shared kernel nothing.  nighthaven (AVX2), DNA m x L for m =
+// 22 .. 150, L = 1000 / 2000 / 5000, 40 M-cell calls, 1 and 6 threads, shared / own:
+//   linear Global: every type >= 1.0 to 64 rows (own 2850-2900 Mcell/s against 15300 at 22
+//   rows); the caps stopped only int64, whose groups are int32 lanes under int32's 14000
+//   cells: 2.8-2.9 at 22 rows, 2.0-2.1 at 32, 1.4 at 48 (L2000+), 1.0-1.1 at 64.
+//   affine Global: int64 1.32-1.47 at 22 rows, 1.15-1.28 at 32, 1.0-1.13 at 48.
+//   linear Local, int16 lanes (an int16 batch, and the narrow groups of int32, float32 and
+//   double batches with integral parameters) against the per-pair int8 tier that took them
+//   (BatchEngine::int8_own_): 2.0-2.2 at 22 rows (L5000 1.6-1.9), 1.7-1.85 at 32 (1.1-1.5),
+//   1.4-1.5 at 48 (1.14-1.2), 1.2-1.3 at 64 (0.86-0.97), ~1.0 at 100 (0.66-0.86).
+//   affine Local: the int8 tier wins (0.3-0.7) but for 22 x 1000 (1.12-1.16); int64's
+//   linear Local groups (int32 lanes) 0.7-1.17.  Neither changed.
+// So up to these many rows a group shares whatever its cells.  AVX2 only (unmeasured
+// elsewhere).  An inter_score_small_cells override still decides alone.
+inline constexpr int kScoreShortRowsLinear = 48, kScoreShortRowsAffineGlobal = 32;
+inline bool score_short_rows_level(int level) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    (void)level;
+    return false;
+#else
+    return level == static_cast<int>(SimdLevel::Avx2);
+#endif
+}
+template <class T>
+inline bool score_short_rows(int M, bool affine, bool local, int level) noexcept {
+    if (!score_short_rows_level(level)) return false;
+    if (local) return !affine && sizeof(T) == 2 && M <= kScoreShortRowsLinear;
+    return M <= (affine ? kScoreShortRowsAffineGlobal : kScoreShortRowsLinear);
+}
 template <class T>
 inline bool inter_score_ok(size_t nalpha, int M, int n, bool affine, bool local, bool single, int level) noexcept {
+    if (nalpha <= 8 && gate_override(Gate::InterScoreSmallCells) < 0 && score_short_rows<T>(M, affine, local, level)) return true;
     const GateTypeCaps& c = gate_caps(level).of<T>();
     const uint32_t aff = local ? (single ? c.score_affine_1 : c.score_affine)
                                : (single ? c.score_affine_g1 : c.score_affine_g);
