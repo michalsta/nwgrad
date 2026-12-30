@@ -798,3 +798,11 @@ several threads.
 - **Worker placement.** Parked workers wake where the scheduler puts them; nothing pins
   them or keeps a worker's `Work` buffers on its node. wloczykij showed no NUMA effect on
   the unit-cost calls (numactl bindings changed nothing), fills past L2 not measured.
+
+- **Soft gates, left from the 2026-12-30 sweep** (AGENTS.md, "Protein in 16-bit lanes"):
+  (1) AVX2, 12 threads on 6 cores, soft linear from L230 and float32 soft affine L180-L300:
+  the default arm runs 1.11-1.20 behind the own arm though both should be own passes;
+  (2) AVX2, 6 threads, float32 soft linear Local L160-L200: the default is 1.11-1.12 behind
+  the shared arm; (3) the soft caps on SSE were swept to L160 only, and AVX-512 / NEON not
+  at all since the float32 pass; (4) the shared soft budget is one value for double and
+  float32, whose crossovers differ (AVX2, 6 threads: L160 float32 0.92, double 1.2).
