@@ -236,6 +236,8 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   residues, affine 1.07-1.26x at 230-300 residues with one thread and 1.26x at 140
   (float32) with several.
 - Paths of unit-cost (edit distance) Global DNA alignments: 1.1-1.15x from 300 residues.
+- Apple Silicon: protein score-only batches of 60-120 residues take the shared kernel
+  (any type with BLOSUM-class parameters): 1.1-1.5x.
 - Multi-threaded calls run on a persistent pool of parked worker threads instead of
   starting threads per call. Over affine fills and unit-cost calls of 0.25-300 M cells:
   1.09x / 1.16x / 1.37x at 3 / 6 / 12 threads on a 6-core desktop (small calls up to

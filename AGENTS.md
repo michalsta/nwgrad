@@ -7455,6 +7455,46 @@ in the walk. The lever would be an int8 TABLE fill for short pairs with a proof 
 walk's cells are exact (the score-only int8 tier's argument does not cover the walk's
 equality tests against a saturated neighbour): not attempted (TODO.md).
 
+### NEON: protein score caps re-measured (branch `perf/neon-score-caps`, 2026-12-31)
+
+I had spot for two hours and ran `tools/gate_sweep.py` over it mainly to confirm #110's
+gates did no harm on the M1. They did none. The sweep found something else: for protein
+score-only calls the default arm ran the pairs' own fills from L60 on, where the shared
+kernel was faster in *every* type, up to 1.53x. The NEON int16 and int32 rows of
+`kGateCapsNeon` still held 1700 cells (L40) for alphabets over 8, values older than the
+per-lane profile that replaced the gather.
+
+- **Which row decides.** A float32, double or int32 batch with parameters that fit runs
+  its score-only groups in int16 lanes (`float_rows_narrow_ok_`, `narrow_eligible_`), so
+  the int16 row gates all four classes; `_inter_plan(score_only=True)` on spot showed
+  float and double shared at L40 and own from L60 with the float row's cap at 10300. An
+  int64 batch's groups run in int32 lanes: the int32 row.
+- **Measured** (spot, M1, macOS, Homebrew gcc 16; 30 % substituted protein pairs; a light
+  OCR job of the owner's ran beside it, so 1 and 4 threads only, never 8). Mcell/s, one
+  thread, own -> shared, the four classes alike: affine L60 1914-2026 -> 3050-3165, L80
+  2566-2671 -> 3360-3440, L100 2949-3070 -> 3580-3635, L120 3438-3589 -> 3606-3830, L150
+  Local 3905-3953 -> 4050, Global 4040-4092 -> 4026-4032; linear L60 2125-2319 ->
+  2820-2963, L80 2671-2783 -> 2814-2890. Four threads (shared / own time): Global affine
+  L120 0.93-0.94, L150 0.98-0.99; Local affine L150 0.91, L200 0.87-0.93, L250 0.96-1.00.
+  int32 lanes: affine L60 0.79-0.84, L80 0.99-1.02 at one thread and 0.85-0.93 at four;
+  linear Global L60 0.83; linear Local L60 1.04-1.06 (left alone).
+- **Set.** int16 row: affine Local 41000 cells with several threads, 23000 alone; affine
+  Global 14700; linear 6600. int32 row: affine 6600 with several threads, 3800 alone;
+  linear Global 3800.
+- **Checked on a build with the new table** (default arm against the better arm, cells
+  more than 8 % behind): int16 row, score-affine 52 -> 4 of 160 at one thread and 6 of 160
+  at four, score-linear 18 -> 2 and 2, every remaining cell an int64 one. With the int32
+  row too: 0 of 64 at one thread (int64 and int32 only). **Its four-thread sweep was cut
+  off** when the laptop was reclaimed. Python suite on spot with the int16 row: 7285 passed.
+- **Also seen, not changed** (TODO.md): the NEON soft caps are far too low -- the shared
+  soft pass won at every length to L400 for linear gaps (0.71-0.89) and for affine at one
+  thread (0.65-0.73); at four threads affine crosses near L350-L400. Values are on the
+  local branch `perf/neon-soft-caps`, unverified: the validating build was killed
+  mid-compile. And hard affine Local at four threads still wins shared at L300
+  (0.81-0.82), the sweep's last length.
+- The same sweep says #111's lazy-start pool matches the pool as merged on the M1 at 4
+  threads (L30-L300 batches within the rounds' spread; both 1.6-1.9x over no pool at L30).
+
 ### Python bindings (`py_exports.cpp`)
 
 nanobind module `nwgrad_ext`, re-exported from `src/nwgrad/__init__.py`. Exposes:
