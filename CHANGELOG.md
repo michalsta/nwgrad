@@ -227,6 +227,14 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - **Windows** (below), including building from source with MinGW-w64.
 
 ### Performance
+- Multi-threaded calls run on a persistent pool of parked worker threads instead of
+  starting threads per call. Over affine fills and unit-cost calls of 0.25-300 M cells:
+  1.09x / 1.16x / 1.37x at 3 / 6 / 12 threads on a 6-core desktop (small calls up to
+  2.2x), 1.45x / 1.71x / 2.56x at 8 / 32 / 64 threads on a 64-core host. Results are
+  unchanged. The pool holds one malloc arena of address space a worker (not memory);
+  under an address-space limit set `MALLOC_ARENA_MAX` or switch it off with
+  `NWGRAD_THREAD_POOL=0` / `nwgrad._tuning.set_thread_pool(False)`. A second call made
+  while one is running (from another thread, or nested) starts its own threads as before.
 - Short pairs that run their own fills scale with threads again: workers claim a run of
   adjacent pairs instead of one, so neighbours' results are no longer written from
   different cores. 6 threads on a desktop: unit-cost pairs of 30-100 residues 1.1-1.6x;
