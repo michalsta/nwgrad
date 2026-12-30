@@ -1681,6 +1681,10 @@ inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33
 // affine L60 0.66-0.70, L100 0.85-0.87, L120 0.93-0.94, L150 0.98-0.99, L200 1.03-1.05; Local
 // affine L100 0.80-0.86, L150 0.91, L200 0.87-0.93, L250 0.96-1.00 (41000 with several
 // threads); linear L60 0.76-0.88, L80 0.97-1.03.
+// int32 lanes (an int64 batch's narrow groups; parameters past int16), the same sweep,
+// shared / own: affine L60 0.81-0.84 (1 thread) and 0.79-0.80 (4), L80 0.99-1.02 and
+// 0.85-0.93, L100 0.99-1.08 and 0.95-1.04 (3800 cells alone, 6600 with several threads);
+// linear Global L60 0.83, L80 1.5; linear Local L60 1.04-1.06 (stays 1700).
 // int64 small_glob at NEON (spot M1 under macOS, 2026-12-17, the same DNA batches as AVX-512's
 // note above, 1 thread; own fill / shared 2-lane int64 fill): the band off 1.00 at L700-5000
 // (1.12 at L1000 affine); the band on 2.26 at L1000 affine, and at 2 threads 2 of 6 x L5000
@@ -1699,7 +1703,7 @@ inline constexpr GateLevelCaps kGateCapsAvx512 { {     520000,    31000,      33
 inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8000,     5120,      12288,       2800,     100000, kGateNoCap,      14700,      10300,      10300,      14700 },
                                                  {          0,        0,       3000,     3072,      12288,        800,       1900, kGateNoCap,          0,          0,          0,          0 },
                                                  {      41000,     6600,       8000,     3072,       5120,      17000,     100000, kGateNoCap,      14700,       6600,      23000,      14700,      17000 },   // int16 (2026-12-17, below; score caps 2026-12-31)
-                                                 {       1700,     1700,       8000,     4608,       6144,       4700,       4700, kGateNoCap,       1700,       1700,       1700,       1700 },
+                                                 {       6600,     1700,       8000,     4608,       6144,       4700,       4700, kGateNoCap,       6600,       3800,       3800,       3800 },   // int32 (score caps 2026-12-31)
                                                  {      14700,        0,          0,     4608,      12288,       2800,     450000,          0,      63100,          0,      14700,      63100 },   // int64 (small_glob: 2026-12-17, below)
                                                  3072, 8192, 20000,
                                                  { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 16384, 30000 };
