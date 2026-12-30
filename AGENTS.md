@@ -1092,6 +1092,14 @@ on AArch64. `NWGRAD_INTER_ONE_TABLE` = 0 never / 1 the rule / 2 always;
 `inter_one_table_mode()` (C++) and `nwgrad_ext._inter_one_table(mode)` (Python) are the
 tests' switches.
 
+**AArch64 and AVX-512, timed afterwards (2026-12-29).** spot (M1, macOS, int16 and float32,
+DNA L60-L300 and protein L100-L200 affine paths and gradients, one table forced / three,
+best of 2): one thread DNA Global 1.02-1.06 but protein L100 0.95, four threads mixed
+(0.93-1.05); three staggered tables there are main's speed (1.00). Not worth a rule of its
+own: AArch64 keeps three. solace (AVX-512, WSL, the same cells, 1 and 8 threads): the
+host's noise that day (single cells 0.47-1.55 between identical arms) was larger than any
+difference between the layouts; the rule stands there unconfirmed.
+
 **Why: the two-state launches.** On nighthaven (Alder Lake) every short inter-pair path
 or gradient cell ran in one of two states from process to process, the slow one 20-25 %
 slower, in a fifth to a half of all launches. What that was (2026-12-27, each item
@@ -5492,7 +5500,9 @@ unmeasured and unchanged.
     integral parameters) is ON on AArch64 for TABLE fills: paths and hard gradients, DNA
     L30-L800, on / off, results identical: float32 1.4-3.3, double 2.7-7.0 (L800 1.0-1.6), 4
     threads the same.  Score-only stays off there (`nw_float_narrow_rows_on`): L60 2.0-2.9
-    but linear L150-L300 0.75-0.88, unexplained when the laptop left.
+    but linear L150-L300 0.75-0.88, unexplained when the laptop left.  (Explained and
+    switched on 2026-12-29: the narrowed linear score kernel, "Two floors, and the float
+    rows".)
   - Band-first for linear TABLE fills on AArch64 (`band_share_paths_`): the M1's wide int16
     group budget (12 MiB at one thread) kept related Global linear pairs of L300-L850 in
     groups the band never reached.  After (rebuilt and re-timed on spot, new / before):
@@ -6785,6 +6795,90 @@ int64 paths (1.13x; L70 1.13-1.4), from L100 for int16 / int32 paths (1.06-1.23x
 L150 for their scores (2.0-2.5x; L100 0.92-1.04).  AVX-512 and NEON take AVX2's row,
 unmeasured.
 
+**Two floors, and the float rows (branch `perf/short-unitcost`, 2026-12-29).** I went back
+to the floors after the float route (#90, #94) and found them describing a library that no
+longer existed. Two things were wrong on AVX2, both routing:
+- *float32 / double plans.* A unit-cost problem has integral parameters, so a float batch's
+  shared fill is now the int16 one, yet the plan still kept float pairs off it from 60 / 80
+  (double 40 / 45) residues, and the pair then ran the NARROWED int16 aligner, whose
+  `band_call_` asked int16's floor (140 / 180): between the two floors a pair got neither
+  the shared fill nor the tier. nighthaven, DNA 0 / -1 / 1, 10 % substituted + 6 % indel,
+  +-0 lengths, default / the better of tier forced on and off, one thread: float32 score
+  L130 0.44 (8020 Mcell/s against 18170), paths L80 0.68, L100 0.66, L130 0.77, L160 0.88;
+  double paths L60 0.55, L80 0.59, L100 0.66. float32 / double now take int16's row in
+  `kUnitMinLen`: 1.00 +- 0.04 in every one of those cells, and at 6 threads (L60-L160
+  0.96-1.03, one float32 score cell 0.83 that its neighbours and a bimodal shared fill
+  explain).
+- *Pairs on their own fill.* The floor was measured against "the faster of the default
+  route and the own fill", i.e. against the shared fill; a pair that runs its own fill
+  anyway (a standalone `SeqPair`, `fill="striped"`, a pair no group took) was held to it
+  and ran the striped per-pair fill, which the tier beats nearly from the start. Tier /
+  own fill, every type alike: score-only L12 1.33-1.35, L20 1.45, L30 1.43, L45 1.62, L64
+  1.77, L100 2.0; paths L12 1.14-1.20 (int16 0.67), L20 1.62-1.66 (int16 0.98), L30 2.3
+  (int16 1.37), L45 3.4 (int16 2.05), L64 1.6-1.7, L100 1.7-2.0. `kUnitOwnMinLen` /
+  `unit_own_min_len` (score-only 12, paths 24; AVX2 and AVX-512) is what
+  `Aligner::band_call_` asks now; the plan keeps `kUnitMinLen`. An explicit `band_min_len`
+  replaces both.
+**AArch64 has rows of its own** (spot, M1 under macOS, the same sweeps, the same day; it
+had been running AVX2's). Plan floor, tier / shared fill, int16 / int32 / float32 / double
+alike: paths L60 0.72, L100 1.06, L130 1.33, L160 1.58, L200 1.95; scores L60 0.89, L100
+1.55, L130 2.4-2.6, L160 2.3-3.0 -- so 95 (paths) and 75 (scores), where AVX2's 180 / 140
+left L100-L160 pairs at 0.39-0.75 of the tier; int64 30 for scores and 50 for paths
+(scores L40 1.20, L60 1.84; paths L40 0.90, L60 1.23). Own floor 12
+for scores and paths (L12 scores 1.26-1.87, paths 1.07-1.47; L30 1.6-2.5; L100 2.5-3.7).
+With them, default / the better of tier forced on and off at L40-L200, one thread and
+four: 0.97-1.02 in every cell but float32 score L40-L60 (0.44-0.69), which was not a
+floor matter at all -- the next paragraph.
+
+**What float32 score L40-L60 was hiding: the narrowed linear score kernel on AArch64.**
+Float score-only batches were kept off the int16 route on AArch64 (`nw_float_narrow_rows_on`
+behind `NWGRAD_FLOAT_NARROW=1`) for a loss I had left unexplained on 2026-12-27: linear
+L150-L300 at 0.75-0.88. I went back down for it with spot in hand and found it was never
+the route. `narrow_score_as_` chose its linear kernel by `lin && score_linear_env()` on
+AArch64 -- false with the variable unset -- so every narrowed linear score there ran the
+zero-open affine kernel, the same slip x86 lost on 2026-12-26. int32 batches had been
+paying it *all along*. spot (M1, one thread, int32 linear score-only,
+`NWGRAD_SCORE_LINEAR=onerow` / default, best of 2): L125 0.98-1.21, L150 1.19-1.29, L200
+1.21-1.30, L300 1.22-1.34, L500 1.00-1.48 (DNA and protein, every mode), L70-L100
+0.99-1.14. Both are now as on x86: the narrowed run asks int16's own gate
+(`linear_score_one_row`), and float score-only batches take the route. spot, score-only,
+one thread, new / before, 96 cells (DNA and protein, affine and linear, three modes,
+L40-L1000), best of 2: int16 1.000 (untouched: the control), int32 geomean 1.095 (max
+1.55), float32 1.404 (max 3.63: DNA affine Global L40-L200 3.1-3.5), double 1.320 (max
+5.64); none below 0.99 but double DNA Global L1000, 0.85 / 0.91, cells that read 1.16 /
+1.10 the other way in the previous hour's A/B of the same switch (they are bimodal).
+**And so do the SSE levels** (wloczykij, Piledriver sse4, the same sweeps). There the
+float rows were the same trap as AVX2's, sprung harder: double score-only at L40-L100 ran
+at 0.37-0.49 of the better arm. Plan floor, tier / shared fill at one thread (8 threads on
+one node agree within 0.1): paths L60 0.84-0.87, L80 1.01-1.04, L100 1.14-1.26, L130
+1.40-1.43; scores L80 0.87-0.99, L100 0.94-1.22, L130 1.75-2.05 -- 80 and 110 for int16 /
+int32 / float32 / double (int64 keeps 45 / 24; double score-only 70: L60 0.89, L80 1.34,
+L100 1.57). Re-run with the floors in: default / the better arm 0.96-1.04 at L30-L160 but
+for single cells of that host's noise (0.83-0.93, no two adjacent). Own floor 20 (tier / own fill: scores L20
+1.12-1.30, L45 1.4-1.8, L100 2.2-2.8; paths L20 2.0-2.3, int16 1.25, L45 4.9-5.2, L100
+2.7-3.8), where an own-fill pair used to wait for 95 / 125. At 32 threads the tier's
+paths read 0.45-0.62 of the shared fill at L160-L200 there. That is neither the tier nor a
+floor: the sweep's batches are small (4 M cells a call), and such a call costs ~1 ms at 16
+threads and ~3 ms at 32 whatever fills it (every arm: 3700-4600 Mcell/s at 16 threads,
+1200-2200 at 32; the shared arm escapes only where it has fewer groups than threads, and
+so starts fewer). With eight times the pairs the same cells run 13500-21700 Mcell/s at 16
+threads and 10800-14800 at 32, tier / shared 1.03-1.26 at L160. So a call there pays
+60-80 us for each thread it starts; scratch kept across calls (#105) moved it by 1.2-1.4x
+and no further. See TODO.md.
+
+**AVX-512 has a plan row too** (solace under WSL, gcc 15.2, the same sweep, one thread; the
+host was noisy, default / best wandering 0.7-1.4 in single cells, so only what sixteen
+samples agree on is used -- four types, main and the branch). Its 32-lane int16 groups hold
+out longer than AVX2's: tier / shared fill, scores L130 0.66-0.89, L160 0.66-0.76, L200
+0.91-0.96, L250 0.99-1.14; paths L130 0.46-0.83, L160 0.77-0.95, L200 0.92-1.23, L250
+1.01-1.41. With AVX2's 140 a score-only L160 batch ran at 0.67-0.81 of the shared fill.
+So 200 (paths) and 230 (scores); int64 as AVX2 (scores L130 1.21, L160 1.4-1.55; paths
+L130 1.01-1.07). Own fill there, tier / own: scores L12 1.39-1.63, L30 1.5-1.6, L100
+2.2-2.3; paths L12 1.28-1.39 (int16 0.68), L20 1.8-2.05 (int16 1.10), L45 4.3-4.7 (2.5):
+the 12 / 24 it shares with AVX2 stand. Eight threads there: noise (0.5-1.4), not used. Results are unchanged (the tier is exact);
+`test_unit_cost_policy_and_threads` counts the tier's runs against the own floor of the
+level it runs at.
+
 **Measured** (fleet harness, DNA Global linear cells, Mcell/s of the table, one thread
 unless noted; main 7e730dc -> branch, the best competitor arm of the same run beside it;
 release-wheel flags, quiet hosts; 2026-12-24):
@@ -6848,8 +6942,12 @@ Chosen once per problem (`reg`): 256-bit vectors of 16- / 32-bit lanes, at most 
 a row for linear gaps and 10 for affine. Everything else keeps the original loop, because
 the grid rows measured SLOWER there: double lanes at AVX2 (nine vectors a row: linear 1.05,
 affine 1.13) and both SSE levels (128-bit: L1200 1.03-1.19 at sse4, 1.10-1.28 at sse2,
-L5000 1.25-1.30). AVX-512 and NEON were not timed (the laptops were away): the original
-loop. `NWGRAD_BAND_ROWS=1 / 2` forces either form at any level (the A/B switch in one
+L5000 1.25-1.30). AVX-512 and NEON keep the original loop, timed 2026-12-29 (grid rows
+forced / original rows, speed; DNA L1000-L10000 Global, int32 and float32): spot (M1) 0.78-0.95
+at one thread and four; solace (AVX-512) 0.74-0.99 at one thread (int32 affine L1000 0.74,
+linear L3000-L10000 0.80-0.88), 0.79-1.05 at eight. The band itself against no band on the
+M1, the same cells: affine score L1000 1.85x, L3000 2.3x, linear L3000 4-5x, L10000
+5.7-7x. `NWGRAD_BAND_ROWS=1 / 2` forces either form at any level (the A/B switch in one
 binary), `-DNWGRAD_BAND_SHIFT_LOADS` the offset loads on the grid.
 
 **Bit-identical**: the same operations on the same elements; only where a value waits
