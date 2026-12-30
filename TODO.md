@@ -811,3 +811,7 @@ several threads.
   calls on end, pooled processes only) is unexplained; (2) the sized worker count should
   know the number of tasks (L130, 4M cells, ~30 groups: 32 threads 1.67x slower than 8);
   (3) nothing with several cache domains per socket (Zen) has been measured at all.
+- **An int8 table fill for short pairs' paths** (AGENTS.md, "The unit-cost tier's path
+  walk"): DNA L100 paths on AVX2 spend 2.4x the int8 score kernel's time in the int16
+  table fill. Needs the kernel (small alphabets, linear first), a walk over the int8
+  table, and a proof that a saturated neighbour cannot pass the walk's equality test.
