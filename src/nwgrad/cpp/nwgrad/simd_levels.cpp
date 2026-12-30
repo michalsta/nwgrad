@@ -1059,68 +1059,6 @@ bool bitpar_pre_take(const unsigned char* a, int m, const unsigned char* b, int 
     return false;
 }
 }  // namespace
-void bitpar_pre_clear() noexcept {
-    BitparPre& P = bitpar_pre();
-    for (int k = 0; k < P.ne; ++k) P.e[k].a = nullptr;
-    P.ne = 0;
-}
-void bitpar_precompute(int backend, int cnt, const unsigned char* const* a, const int* m,
-                       const unsigned char* const* b, const int* n, int path) noexcept {
-    bitpar_pre_clear();
-    if (cnt < 2 || backend < 0 || !bitpar_multi_on()) return;
-    const LevelKernels& K = level_kernels(backend);
-    const bitpar_multi_fn f = K.bitpar_multi;
-    const int lanes = std::min(K.bitpar_multi_lanes, kBitparMultiLanes);
-    if (!f || lanes < 2) return;
-    BitparPre& P = bitpar_pre();
-    BitparMultiStats& st = bitpar_multi_stats();
-    static const std::size_t kZero = 0;
-    try {
-        int i = 0;
-        while (i < cnt && P.ne < kBitparMultiLanes) {
-            // a group: consecutive pairs while their blocks fit the lanes (a pair that would
-            // fill more than half of them gains nothing here and ends the group)
-            BitparMulti& g = P.g;
-            int id[kBitparMultiLanes];
-            g.np = 0;
-            int used = 0, nmax = 0;
-            while (i < cnt && P.ne + g.np < kBitparMultiLanes) {
-                const int nb = (m[i] + 63) / 64;
-                if (m[i] < 1 || n[i] < 1 || 2 * nb > lanes) { if (g.np == 0) ++i; break; }
-                if (used + nb > lanes) break;
-                g.lane0[g.np] = used; g.m[g.np] = m[i]; g.n[g.np] = n[i]; id[g.np] = i;
-                used += nb; nmax = std::max(nmax, n[i]);
-                ++g.np; ++i;
-            }
-            if (g.np < 2) continue;         // one pair alone: its own pass is the same work
-            double rmax = -1;
-            for (int p = 0; p < g.np; ++p) {
-                const int mm = g.m[p], nn = g.n[p], mn = std::min(mm, nn), wcap = std::max(mm, nn);
-                int w = std::max(32, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(mn)))));
-                if (P.rate >= 0) w = std::max(8, static_cast<int>(std::ceil(P.rate * mn * 0.5625)) + 2);
-                g.w[p] = std::min(w, wcap);
-                bitpar_prepare(g.sc[p], a[id[p]], mm, b[id[p]], nn, nmax - nn + lanes);
-            }
-            f(g, path ? 1 : 0);
-            st.groups.fetch_add(1, std::memory_order_relaxed);
-            st.pairs.fetch_add(g.np, std::memory_order_relaxed);
-            for (int p = 0; p < g.np; ++p) {
-                const int mm = g.m[p], nn = g.n[p];
-                const long long aD = std::abs(static_cast<long long>(nn) - mm);
-                rmax = std::max(rmax, static_cast<double>(g.d[p] - aD) / std::min(mm, nn));
-                if (!(g.d[p] <= aD + 2LL * g.w[p] || g.w[p] >= std::max(mm, nn))) continue;   // not proved: runs alone
-                BitparPreEntry& e = P.e[P.ne];
-                e.hops.clear();
-                if (path && !bitpar_walk(bitpar_multi_trace(g, p, &kZero), a[id[p]], mm, b[id[p]], nn, e.hops)) continue;
-                e.a = a[id[p]]; e.b = b[id[p]]; e.m = mm; e.n = nn; e.w = g.w[p]; e.path = path ? 1 : 0;
-                e.d = g.d[p]; e.blocks = g.steps[p];
-                ++P.ne;
-                st.proved.fetch_add(1, std::memory_order_relaxed);
-            }
-            P.rate = rmax;
-        }
-    } catch (...) { bitpar_pre_clear(); }
-}
 
 template <class T>
 int band_run(BandReq& q, double& score) {
@@ -1522,6 +1460,70 @@ int band_try_impl(BandReq& q, double& score) {
     }
 }
 }   // namespace
+
+// (outside the unnamed namespace: the engine units call these)
+void bitpar_pre_clear() noexcept {
+    BitparPre& P = bitpar_pre();
+    for (int k = 0; k < P.ne; ++k) P.e[k].a = nullptr;
+    P.ne = 0;
+}
+void bitpar_precompute(int backend, int cnt, const unsigned char* const* a, const int* m,
+                       const unsigned char* const* b, const int* n, int path) noexcept {
+    bitpar_pre_clear();
+    if (cnt < 2 || backend < 0 || !bitpar_multi_on()) return;
+    const LevelKernels& K = level_kernels(backend);
+    const bitpar_multi_fn f = K.bitpar_multi;
+    const int lanes = std::min(K.bitpar_multi_lanes, kBitparMultiLanes);
+    if (!f || lanes < 2) return;
+    BitparPre& P = bitpar_pre();
+    BitparMultiStats& st = bitpar_multi_stats();
+    static const std::size_t kZero = 0;
+    try {
+        int i = 0;
+        while (i < cnt && P.ne < kBitparMultiLanes) {
+            // a group: consecutive pairs while their blocks fit the lanes (a pair that would
+            // fill more than half of them gains nothing here and ends the group)
+            BitparMulti& g = P.g;
+            int id[kBitparMultiLanes];
+            g.np = 0;
+            int used = 0, nmax = 0;
+            while (i < cnt && P.ne + g.np < kBitparMultiLanes) {
+                const int nb = (m[i] + 63) / 64;
+                if (m[i] < 1 || n[i] < 1 || 2 * nb > lanes) { if (g.np == 0) ++i; break; }
+                if (used + nb > lanes) break;
+                g.lane0[g.np] = used; g.m[g.np] = m[i]; g.n[g.np] = n[i]; id[g.np] = i;
+                used += nb; nmax = std::max(nmax, n[i]);
+                ++g.np; ++i;
+            }
+            if (g.np < 2) continue;         // one pair alone: its own pass is the same work
+            double rmax = -1;
+            for (int p = 0; p < g.np; ++p) {
+                const int mm = g.m[p], nn = g.n[p], mn = std::min(mm, nn), wcap = std::max(mm, nn);
+                int w = std::max(32, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(mn)))));
+                if (P.rate >= 0) w = std::max(8, static_cast<int>(std::ceil(P.rate * mn * 0.5625)) + 2);
+                g.w[p] = std::min(w, wcap);
+                bitpar_prepare(g.sc[p], a[id[p]], mm, b[id[p]], nn, nmax - nn + lanes);
+            }
+            f(g, path ? 1 : 0);
+            st.groups.fetch_add(1, std::memory_order_relaxed);
+            st.pairs.fetch_add(g.np, std::memory_order_relaxed);
+            for (int p = 0; p < g.np; ++p) {
+                const int mm = g.m[p], nn = g.n[p];
+                const long long aD = std::abs(static_cast<long long>(nn) - mm);
+                rmax = std::max(rmax, static_cast<double>(g.d[p] - aD) / std::min(mm, nn));
+                if (!(g.d[p] <= aD + 2LL * g.w[p] || g.w[p] >= std::max(mm, nn))) continue;   // not proved: runs alone
+                BitparPreEntry& e = P.e[P.ne];
+                e.hops.clear();
+                if (path && !bitpar_walk(bitpar_multi_trace(g, p, &kZero), a[id[p]], mm, b[id[p]], nn, e.hops)) continue;
+                e.a = a[id[p]]; e.b = b[id[p]]; e.m = mm; e.n = nn; e.w = g.w[p]; e.path = path ? 1 : 0;
+                e.d = g.d[p]; e.blocks = g.steps[p];
+                ++P.ne;
+                st.proved.fetch_add(1, std::memory_order_relaxed);
+            }
+            P.rate = rmax;
+        }
+    } catch (...) { bitpar_pre_clear(); }
+}
 
 void band_pred_reset() noexcept {
     BandPred& p = band_pred();
