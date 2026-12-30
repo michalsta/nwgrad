@@ -73,7 +73,9 @@ struct BitparScratch {
     std::vector<long long> tr_t0;
     int tr_B = 1;
     long long tr_lo = 0, tr_hi = 0;     // the traced pass's diagonals
-    int slot[256];                      // slot 0: a letter A lacks
+    int slot[256] = {};                 // slot 0: a letter A lacks (bitpar_prepare zeroes what the last problem set)
+    unsigned char used[256];            // the letters the last problem gave a slot
+    int nused = 0;
     int nb = 0, ns = 1;
     double rate = -1;                   // the last problem's (d - |D|) / min(m, n); < 0: none yet (bitpar_distance)
 };
@@ -82,21 +84,25 @@ using bitpar_pass_fn = long long (*)(BitparScratch&, int m, int n, int w, long l
 
 // `extra`: more zero slots after column n (bitpar_multi: a lane reads its pair's column
 // stream for as many trips as the group's longest pair runs).
-inline void bitpar_prepare(BitparScratch& s, const unsigned char* a, int m, const unsigned char* b, int n, int extra = 0) {
+inline void bitpar_prepare(BitparScratch& s, const unsigned char* a, int m, const unsigned char* b, int n, int extra = 0,
+                           bool pad_rows = true) {
+    // `pad_rows`: zero mask rows after the last block, for the lanes of a vector pass that
+    // lie past it (one problem's pass; a multi-pair pass points idle lanes elsewhere).
     const int nb = (m + 63) / 64;
     s.nb = nb;
     int ns = 1;
-    for (int c = 0; c < 256; ++c) s.slot[c] = 0;
+    for (int k = 0; k < s.nused; ++k) s.slot[s.used[k]] = 0;    // the last problem's letters
+    s.nused = 0;
     for (int i = 0; i < m; ++i)
-        if (!s.slot[a[i]]) s.slot[a[i]] = ns++;
+        if (!s.slot[a[i]]) { s.slot[a[i]] = ns++; s.used[s.nused++] = a[i]; }
     s.ns = ns;
-    const std::size_t rows = static_cast<std::size_t>(nb) + kBitparPad;
+    const std::size_t rows = static_cast<std::size_t>(nb) + (pad_rows ? kBitparPad : 0);
     s.peq.assign(rows * static_cast<std::size_t>(ns), 0);
     for (int i = 0; i < m; ++i)
         s.peq[static_cast<std::size_t>(i >> 6) * static_cast<std::size_t>(ns) + static_cast<std::size_t>(s.slot[a[i]])]
             |= std::uint64_t(1) << (i & 63);
-    s.pv.resize(rows);
-    s.mv.resize(rows);
+    s.pv.resize(static_cast<std::size_t>(nb) + kBitparPad);
+    s.mv.resize(static_cast<std::size_t>(nb) + kBitparPad);
     s.bs.assign(static_cast<std::size_t>(n) + static_cast<std::size_t>(extra) + 2 * kBitparPad + 2, 0);
     for (int j = 0; j < n; ++j) s.bs[static_cast<std::size_t>(kBitparPad + 1 + j)] = static_cast<unsigned char>(s.slot[b[j]]);
 }

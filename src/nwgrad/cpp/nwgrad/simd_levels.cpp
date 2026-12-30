@@ -1053,7 +1053,8 @@ bool bitpar_pre_take(const unsigned char* a, int m, const unsigned char* b, int 
         d = e.d; w = e.w; blocks += e.blocks;
         if (hops) hops->swap(e.hops);
         e.a = nullptr;                      // taken
-        bitpar_multi_stats().hits.fetch_add(1, std::memory_order_relaxed);
+        if (BitparMultiStats& st = bitpar_multi_stats(); st.on.load(std::memory_order_relaxed))
+            st.hits.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
     return false;
@@ -1477,6 +1478,7 @@ void bitpar_precompute(int backend, int cnt, const unsigned char* const* a, cons
     if (!f || lanes < 2) return;
     BitparPre& P = bitpar_pre();
     BitparMultiStats& st = bitpar_multi_stats();
+    const bool count = st.on.load(std::memory_order_relaxed);
     static const std::size_t kZero = 0;
     try {
         int i = 0;
@@ -1502,11 +1504,13 @@ void bitpar_precompute(int backend, int cnt, const unsigned char* const* a, cons
                 int w = std::max(32, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(mn)))));
                 if (P.rate >= 0) w = std::max(8, static_cast<int>(std::ceil(P.rate * mn * 0.5625)) + 2);
                 g.w[p] = std::min(w, wcap);
-                bitpar_prepare(g.sc[p], a[id[p]], mm, b[id[p]], nn, nmax - nn + lanes);
+                bitpar_prepare(g.sc[p], a[id[p]], mm, b[id[p]], nn, nmax - nn + lanes, false);
             }
             f(g, path ? 1 : 0);
-            st.groups.fetch_add(1, std::memory_order_relaxed);
-            st.pairs.fetch_add(g.np, std::memory_order_relaxed);
+            if (count) {
+                st.groups.fetch_add(1, std::memory_order_relaxed);
+                st.pairs.fetch_add(g.np, std::memory_order_relaxed);
+            }
             for (int p = 0; p < g.np; ++p) {
                 const int mm = g.m[p], nn = g.n[p];
                 const long long aD = std::abs(static_cast<long long>(nn) - mm);
@@ -1518,7 +1522,7 @@ void bitpar_precompute(int backend, int cnt, const unsigned char* const* a, cons
                 e.a = a[id[p]]; e.b = b[id[p]]; e.m = mm; e.n = nn; e.w = g.w[p]; e.path = path ? 1 : 0;
                 e.d = g.d[p]; e.blocks = g.steps[p];
                 ++P.ne;
-                st.proved.fetch_add(1, std::memory_order_relaxed);
+                if (count) st.proved.fetch_add(1, std::memory_order_relaxed);
             }
             P.rate = rmax;
         }

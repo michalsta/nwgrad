@@ -1276,10 +1276,15 @@ template <class T> constexpr int kUnitMinLen(bool path, int level) {
     // with 140 the L140 batch stayed on the shared fill, at 0.91-0.94 of the tier).
     // Twelve threads on the six cores: L100 1.01-1.09, L120 1.38-1.40, L140 1.44-1.47, L200
     // 3.0 (two threads a core halve the shared fill's cache) -> 110 (kUnitPathMinLenAvx2Smt).
-    return path ? 160 : 140;
+    // Again 2026-12-31, with several pairs a pass (bitpar_precompute: the tier's short pairs
+    // share a pass's lanes), tier / shared fill, the same sweep: one thread L64 0.84-0.87,
+    // L80 0.85-0.87, L100 0.98-1.00, L120 1.21-1.23, L140 1.05-1.07 (three blocks: two pairs a
+    // pass), L160 1.16-1.18 -> 110; six threads L80 0.82-0.88, L100 1.13-1.24, L120 1.17-1.28
+    // -> 90; twelve L64 0.99-1.01, L80 1.13-1.15, L100 1.26-1.40 -> 70.
+    return path ? 110 : 140;
 #endif
 }
-inline constexpr int kUnitPathMinLenAvx2Mt = 130, kUnitPathMinLenAvx2Smt = 110;
+inline constexpr int kUnitPathMinLenAvx2Mt = 90, kUnitPathMinLenAvx2Smt = 70;
 // The floor for a pair that runs its OWN fill anyway (Aligner::band_call_: a standalone
 // pair, fill "striped", a pair no shared group took).  There the alternative is the
 // striped per-pair fill, and the tier wins nearly from the start: nighthaven AVX2, DNA
@@ -1422,7 +1427,10 @@ inline BandStats& band_stats() noexcept { static BandStats s; return s; }
 // holds every optimal path, so the walk is the same walk.  The caller MUST clear the cache
 // (bitpar_pre_clear) before its pairs' storage can change or go away: entries are matched
 // by address.  bitpar_multi / NWGRAD_BITPAR_MULTI: 0 off (the A/B switch), unset / 1 on.
+// (counted only while `on`: the workers of a call would otherwise all write one cache line,
+// which on wloczykij's four sockets cost the pass 2-4x at 32 threads)
 struct BitparMultiStats {
+    std::atomic<bool> on{false};
     std::atomic<long long> groups{0}, pairs{0}, proved{0}, hits{0};
 };
 inline BitparMultiStats& bitpar_multi_stats() noexcept { static BitparMultiStats s; return s; }

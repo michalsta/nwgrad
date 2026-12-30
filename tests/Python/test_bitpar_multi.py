@@ -26,8 +26,9 @@ DNA, AA, CLASSES = tb.DNA, tb.AA, tb.CLASSES
 def _gates():
     _tuning.reset_gates()
     E._bitpar_multi(-1)
-    E._bitpar_multi_stats(True)
+    E._bitpar_multi_stats(True, True)
     yield
+    E._bitpar_multi_stats(True, False)
     E._bitpar_multi(-1)
     _tuning.reset_gates()
 
