@@ -7568,10 +7568,25 @@ declined after their probe): affine paths L1500 5 % 0.93-1.05 (9-14 of ~20 prove
 scores L1000 7 % 0.95-1.03, affine scores L700-L1500 3.5 % at 6 threads 0.97-1.07.
 
 **A trap in reading these cells.** Protein L500 paths at one thread are TWO-STATE on
-nighthaven from launch to launch, in main and with the band off alike: affine 4170-4250 or
-3460-3540 Mcell/s, linear 7300-7950 or 6150-6330 (12 launches of three builds: five slow).
-The first A/B of this branch read those cells 0.77-0.87 on that coin alone.  Not the band;
-the own fills of the narrowed pair.  Open (the next thing chased).
+nighthaven, in main and with the band off alike: int32 affine 4130-4270 or 3450-3550
+Mcell/s, linear 7250-7950 or 6280-6320.  The state is mostly a launch's (10 launches of 8
+batch objects each: affine 4 slow, 4 fast, 2 changing once between objects; linear 4 slow),
+and the first A/B of this branch read those cells 0.77-0.87 on that coin alone.  Counters
+(`perf stat`, whole launches): instructions equal to four digits (2.104 G affine, 1.863 G
+linear), cycles 0.84-0.86 G fast against 0.955-0.968 G slow, `mem_load_retired.l1_miss`
+0.008 G against 0.015 G (linear 0.007 / 0.009), L2 misses equal, no L3 misses, no page
+walks.  So it is L1 conflicts, not routing and not the L2.  The reading, unproved: the
+narrowed (int16) fill of a 500-residue protein pair sits at the 48 KB L1D's capacity --
+the profile is 24 rows of exactly 1 KB (31 segments of 16 lanes: six lines in every set
+whatever its address), the Pointers kernel's block twelve rows of 17-25 lines (three to
+four a set), then the code row, the sequence codes and the stack on a 12-way cache -- so
+whether a set overflows depends on where the launch put the small things.  L600 read one
+speed in two launches (3880-3925), L400 3705-3900 with two objects at 4908.
+`NWGRAD_TABLE_SPREAD=1` does not settle it (linear: one launch 7850, one 6320).  Explicit
+`traceback="pointers"` read 3545-3590 and `"grid"` 3480-3590 in two launches each, the
+slow state's speed.  Not fixed: a layout change would move the edge to another length;
+the cure is a smaller working set (fewer block rows for int16, or the profile's unused
+letters left out), unattempted.  Compare builds on these lengths over many launches.
 
 **Checks.** nighthaven (AVX2): suite 8669 passed, `test_adaptive_band.py` 306 passed (its
 row-width test now has protein rows: every row width from one vector to several, every
