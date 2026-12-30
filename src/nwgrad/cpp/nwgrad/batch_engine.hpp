@@ -3517,6 +3517,7 @@ private:
         const auto& groups = PL.groups;
         const size_t NG = kNarrowInter ? PL.ngroups.size() : 0;
         const size_t G = groups.size(), tasks = NG + G + other.size();
+        const size_t own_chunk = claim_chunk_(other.size());
         const bool soft = grad_mode_ == GradMode::Soft;
         // A lazy-guide soft group needs no Viterbi at all, nor a posterior-guide one.
         const bool no_viterbi = soft && (s_.soft_guide_lazy || s_.soft_guide_posterior) && !keep;
@@ -3532,9 +3533,8 @@ private:
             std::vector<int> sok, sgp;
             std::vector<double> slogz, scnt, sgap;
             std::vector<int> cM_;   // tracked soft: each lane's chunk M (its row stride)
-            while (true) {
-                size_t t = idx.fetch_add(1, std::memory_order_relaxed);
-                if (t >= tasks) break;
+            Claims cl{idx, tasks, NG + G, own_chunk};
+            for (size_t t; cl.next(t); ) {
                 if constexpr (kNarrowInter) {
                     if (t < NG) { run_narrow_group_(PL, PL.ngroups[t].first, PL.ngroups[t].second, w, keep); continue; }
                     t -= NG;
@@ -3971,6 +3971,7 @@ private:
         const size_t G8 = P8 ? P8->groups8.size() : 0;
         const size_t G = inter ? groups.size() : 0;
         const size_t tasks = inter ? NG + G8 + G + other.size() : N;
+        const size_t own_chunk = claim_chunk_(inter ? other.size() : N);
         std::atomic<size_t> idx{0};
         auto worker = [&]() {
             WorkLease lease(*this);
@@ -4070,7 +4071,8 @@ private:
                 }
                 for (size_t l = 0; l < real; ++l) own(vec[s0 + l]);
             };
-            for (size_t t; (t = idx.fetch_add(1, std::memory_order_relaxed)) < tasks; ) {
+            Claims cl{idx, tasks, inter ? NG + G8 + G : 0, own_chunk};
+            for (size_t t; cl.next(t); ) {
                 if (!inter) { own(t); continue; }
                 // Groups are taken LONGEST FIRST (the plans hold them by rising length): the
                 // workers take tasks as they come, so with the longest group last one worker
@@ -4397,11 +4399,13 @@ private:
 
     void score_and_grad_dynamic_(bool keep) {
         const size_t N = size();
+        const size_t own_chunk = claim_chunk_(N);
         std::atomic<size_t> idx{0};
         auto worker = [&]() {
             WorkLease lease(*this);
             Work& w = *lease;
-            for (size_t i; (i = idx.fetch_add(1, std::memory_order_relaxed)) < N; )
+            Claims cl{idx, N, 0, own_chunk};
+            for (size_t i; cl.next(i); )
                 run_full_(i, w, keep);
         };
         run_workers_(N, worker);
@@ -4558,6 +4562,42 @@ private:
         if (N == 0) return;
         run_workers_guarded(std::min<int>(call_threads_(), static_cast<int>(std::min<size_t>(N, 1u << 30))), worker);
     }
+    // Task claims.  The workers of a call take tasks off one atomic counter.  One pair a
+    // claim is right for long pairs and for groups; for SHORT pairs on their own fills it
+    // made neighbours' results -- scores_ (8 a cache line), flags_ (64 a line), guides --
+    // be written from different cores, and the counter's own line bounce once a pair.
+    // wloczykij (64 cores, 8 nodes), unit-cost L100 score-only pairs on the bit-parallel
+    // tier, 32 threads against one: the same instructions a call (+6 %), 3.6x the cycles;
+    // 5065 Mcell/s on one thread, 16971 on 32.  So a worker claims `chunk` ADJACENT own-fill
+    // tasks at once (claim_chunk_: ~200k cells' worth, at most 64, and never more than an
+    // eighth of a thread's share), and still one at a time below `own_from`, where the
+    // tasks are groups.  A claim that straddles own_from (two workers racing past the last
+    // group) just runs what it took: no result depends on who runs a task.
+    struct Claims {
+        std::atomic<size_t>& idx;
+        const size_t tasks, own_from, chunk;
+        size_t cur = 0, end = 0;
+        bool next(size_t& t) noexcept {
+            if (cur < end) { t = cur++; return true; }
+            const size_t c = chunk > 1 && idx.load(std::memory_order_relaxed) >= own_from ? chunk : 1;
+            const size_t s0 = idx.fetch_add(c, std::memory_order_relaxed);
+            if (s0 >= tasks) return false;
+            t = s0; cur = s0 + 1; end = std::min(tasks, s0 + c);
+            return true;
+        }
+    };
+    static constexpr double kClaimCells = 200000.0;
+    size_t claim_chunk_(size_t own_tasks) const noexcept {
+        const size_t n = size();
+        const int nt = s_.n_threads;
+        if (nt <= 1 || n == 0 || !nw_claim_chunks_on()) return 1;
+        const double unit = grad_mode_ == GradMode::Soft ? 10.0 : grad_mode_ == GradMode::None ? 1.0 : 2.0;
+        const double avg = (static_cast<double>(oa_.back()) / static_cast<double>(n) + 1.0)
+                         * (static_cast<double>(ob_.back()) / static_cast<double>(n) + 1.0) * unit;
+        size_t c = static_cast<size_t>(kClaimCells / avg);
+        c = std::min<size_t>({c, size_t{64}, own_tasks / (8 * static_cast<size_t>(nt))});
+        return std::max<size_t>(c, 1);
+    }
     // The worker count of a call: n_threads, or fewer when the batch is too small to pay for
     // them.  A started thread costs the call a fixed time (creation, wake-up, its Work's
     // lease), so a call of W cells on t threads takes about c t + W / t and is fastest at
@@ -4574,6 +4614,8 @@ private:
     // Too many threads by a factor f costs (f + 1 / f) / 2, so 50k costs wloczykij ~6-15 %
     // of what it could have at its own constant, against 2-5x gained.
     static constexpr double kThreadCells = 50000.0;
+    static constexpr double kTierUnit = 0.25;
+    static constexpr double kTierPow = 8.0;
     int call_threads_() const noexcept {
         const int nt = s_.n_threads;
         if (nt <= 1 || !nw_call_threads_on()) return nt;
@@ -4581,9 +4623,30 @@ private:
         const double limit = static_cast<double>(nt) * nt * kThreadCells / unit;
         double cells = 0;
         const size_t n = size();
-        for (size_t i = 0; i < n; ++i) {
-            cells += static_cast<double>(len_a(i) + 1) * static_cast<double>(len_b(i) + 1);
+        if (unit_plan_min_(grad_mode_ == GradMode::None) > 0) {
+            // A batch with unit-cost parameters is far less work than its cells say, and the
+            // longer the pair the less: the bit-parallel tier's time a pair grows more slowly
+            // than its cells (nighthaven, score-only, one thread: 0.33 us at L100, 2.3 at
+            // L300, 9 at L1000, 34 at L3000), and up to about L100 such pairs cost a quarter
+            // of a fill's cells, tier or shared int8 / int16 kernels alike.  A pair counts
+            // min(kTierUnit c, kTierPow c^(5/8)) cells: the two meet at L100, and the exponent
+            // is the one that put the sized count nearest the best fixed one at L300, L1000
+            // and L3000 on both hosts (AGENTS.md, "Short pairs are claimed in runs").  At
+            // most 1024 pairs are looked at, evenly spaced (three square roots each).
+            const size_t step = n / 1024 + 1;
+            size_t seen = 0;
+            for (size_t i = 0; i < n; i += step, ++seen) {
+                const double c = static_cast<double>(len_a(i) + 1) * static_cast<double>(len_b(i) + 1);
+                const double r = std::sqrt(c);   // c^(5/8) = c^(1/2) c^(1/8)
+                cells += std::min(kTierUnit * c, kTierPow * r * std::sqrt(std::sqrt(r)));
+            }
+            if (seen) cells *= static_cast<double>(n) / static_cast<double>(seen);
             if (cells >= limit) return nt;
+        } else {
+            for (size_t i = 0; i < n; ++i) {
+                cells += static_cast<double>(len_a(i) + 1) * static_cast<double>(len_b(i) + 1);
+                if (cells >= limit) return nt;
+            }
         }
         // Rounded to nearest, not up: at 160k cells (sqrt 1.26) one thread beat two on both
         // hosts (wloczykij score-only 42 us against 74; nighthaven 8 against 17).

@@ -212,6 +212,13 @@ inline bool nw_call_threads_on() noexcept {
     return on;
 }
 
+// BatchEngine::claim_chunk_ (short own-fill pairs claimed several at a time) is on unless
+// NWGRAD_CLAIM_CHUNK=0.
+inline bool nw_claim_chunks_on() noexcept {
+    static const bool on = [] { const char* e = std::getenv("NWGRAD_CLAIM_CHUNK"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
 template<typename Worker>
 inline void run_workers_guarded(int n_threads, Worker&& worker) {
     if (n_threads < 1) n_threads = 1;

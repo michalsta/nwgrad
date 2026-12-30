@@ -7005,6 +7005,98 @@ here, and an on / off comparison by environment variable is not a clean A/B for 
 
 **Checks.** nighthaven Python suite 8463 passed (50k).
 
+### Short pairs are claimed in runs (branch `perf/chunk-claims`, 2026-12-30)
+
+**Why.** With the thread starts out of the way, wloczykij's loss map had not moved on the
+cell I had been chasing all along (unit-cost DNA L100 paths at 32 threads, 2.3x behind
+WFA2). A large batch showed the thing plainly: pairs on their OWN fills stopped scaling at
+about 3 M pairs a second, at L50 and L100 alike, tier or plain fill. `perf stat` on the
+tier at 32 threads against one: the same instructions a call (+6 %), *3.6x the cycles*.
+The workers took tasks off one atomic counter, one pair a claim, so neighbouring pairs
+ran on different cores, and what a pair writes into the batch's flat arrays -- `scores_`
+(8 pairs a cache line), `flags_` (64 a line), its guide -- shares its lines with the
+neighbours'; the counter's own line bounced once a pair besides. The flat arrays that
+made the 0.6 engine fast are exactly what made this possible.
+
+**What.** `BatchEngine::Claims` (batch_engine.hpp): a worker claims `chunk` ADJACENT
+own-fill tasks at once and walks them, and still one task at a time in the part of the
+task list that holds groups. `claim_chunk_()`: about 200k cells' worth of pairs (twice as
+few for table fills, ten times for soft), at most 64, and never more than an eighth of a
+thread's share of the own-fill tasks, so the tail of a call stays balanced; 1 for one
+thread. In the plan-driven call (`score_and_grad_inter_`), the score-only call
+(`score_only_`) and the dynamic schedule. Not in the sorted scheduler (static chunks
+already), the banded calls or the streaming `align()`. No result depends on which worker
+runs a task (`test_call_threads.py`, the switch on and off, byte for byte).
+`NWGRAD_CLAIM_CHUNK=0` claims one at a time.
+
+**Measured** (one build, the switch off -> on; own fills forced with `fill="striped"`;
+Mcell/s, best of 2 processes; batches of 64 M cells for the tier, 256 M for the plain fill):
+
+| wloczykij | 8 thr | 16 thr | 32 thr | 64 thr |
+|---|---|---|---|---|
+| tier score L50 | 7634 -> 14841 | 6674 -> 22240 | 6738 -> 21456 | 6920 -> 20314 |
+| tier score L100 | 25683 -> 30536 | 22479 -> 38049 | 18929 -> 29998 | 18422 -> 27202 |
+| tier path L50 | 3873 -> 7434 | 4660 -> 11290 | 4875 -> 12740 | 5087 -> 12455 |
+| tier path L100 | 12278 -> 15535 | 15485 -> 22129 | 14144 -> 21372 | 13872 -> 20430 |
+| int32 affine score L50 | 6012 -> 7068 | 7430 -> 12900 | 8146 -> 20769 | 9504 -> 25189 |
+| int32 affine path L50 | 2605 -> 3137 | 4312 -> 5763 | 5663 -> 9415 | 6979 -> 12913 |
+| int32 affine score L100 | 1.02 | 1.09 | 1.19 | 1.25 |
+
+L200: 1.00-1.11 everywhere; one thread 0.99-1.04 (the same code path but for the claim).
+nighthaven (6 cores), the tier: 6 threads score L30 1.37, L50 1.20, L100 1.07, L200 1.00;
+paths L30 1.63, L50 1.34, L100 1.13, L200 1.04; 12 threads 1.02-1.44. So this was costing
+every host, in proportion to how short the pairs and how many the threads. What is still
+there on wloczykij: the tier runs FASTER at 16 threads than at 32 from L100 up (38049
+against 29998) -- those calls last 1-2 ms, and the sized worker count's constant (50k) is
+nighthaven's, too eager for that host.
+
+**The tier weighs a quarter in the worker count** (`kTierUnit`, `call_threads_`). The run
+of 32 threads losing to 16 above was not sharing but start-up once more: `perf stat` showed
+the same instructions and 34 % more cycles a call at 32 threads, with twice the page faults
+(fresh thread stacks) and thirty context switches a call. The sized worker count counted
+cells, and the bit-parallel tier does a cell in a quarter of a fill's time, so it started
+four times the threads the work paid for. A batch whose pairs the tier takes (the plan's
+own rule, `unit_plan_min_`; at any length: under the tier's floor such pairs run the
+shared int8 / int16 kernels, as cheap a cell) now counts 0.25 a cell.
+Sized at the host's thread count against the BEST fixed count (wloczykij 4-64, nighthaven
+1-12; calls of 1, 4, 16, 64 M cells at L100 and L300, score and path; geomean, worst cell):
+
+| weight | wloczykij | nighthaven |
+|---|---|---|
+| 1 (before) | 0.73, 0.49 | 0.93, 0.75 |
+| 0.5 | 0.90, 0.64 | 0.96, 0.85 |
+| **0.25** | **1.01, 0.82** | **0.98, 0.85** |
+| 0.125 | 1.02, 0.70 | 0.955, 0.77 |
+
+(wloczykij's ratios pass 1 because its best count for the smallest calls is below 4, the
+least I timed fixed; nighthaven's 0.85 cells are 64 M-cell calls where 12 hyperthreads beat
+its 6 cores, which no weight reaches.) wloczykij, 64 threads asked, 16 M cells at L300
+score-only: 19600 Mcell/s as it was, 33100 now (all 64 threads started: 9239).
+
+**And less the longer the pair** (`kTierPow`). A flat quarter still over-threaded long
+pairs: on wloczykij's loss map DNA L1000 ran *slower* on 32 free threads (4125 us) than on
+8 pinned to one node (3214 us). Not NUMA (numactl bindings changed nothing, and 8 free
+threads beat 8 bound ones): the tier's time a pair grows far more slowly than its cells
+(nighthaven, score-only, one thread: 0.33 us at L100, 2.3 at L300, 9 at L1000, 34 at
+L3000), so 300 pairs of L1000 are 9 ms of work, which 8 threads split perfectly and 32
+cannot start in time. A pair now counts min(0.25 c, 8 c^(5/8)) cells (the two meet at
+L100); at most 1024 pairs are sampled. Sized / best fixed count, calls of 1-300 M cells at
+L100, L300, L1000, L3000, score and path (16 cells a host; geomean, worst):
+
+| model | wloczykij | nighthaven |
+|---|---|---|
+| flat 0.25 | 0.78, 0.52 | 1.007, 0.93 |
+| 3000 a pair + 0.06 a cell | 0.96, 0.77 | 1.005, 0.91 |
+| 1.6 c^0.75 | 0.97, 0.77 | 0.996, 0.93 |
+| **8 c^(5/8)** | **0.98, 0.86** | **0.997, 0.94** |
+
+(3000 + 0.03 c read 0.99 on wloczykij and 0.965, worst 0.73, on nighthaven.) wloczykij,
+64 threads asked: L1000 score 300 M cells 165 -> 279 Gcell/s, L3000 211 -> 365, L1000 path
+140 -> 193.
+
+**Checks.** nighthaven Python suite 8608 passed, cudak 7935 and ctest 19/19 (the claims);
+with the flat weight nighthaven 8609, cudak 7936 and 19/19; the final head: see the PR.
+
 ### Python bindings (`py_exports.cpp`)
 
 nanobind module `nwgrad_ext`, re-exported from `src/nwgrad/__init__.py`. Exposes:
