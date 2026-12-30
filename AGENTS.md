@@ -3471,7 +3471,8 @@ host that decides a table is the one that runs that level by default -- nighthav
 AVX2, solace's AVX-512, the M1's NEON; the SSE table follows nighthaven's and solace's
 SSE4 runs, which agree with each other. Where a second host's run of the same level
 disagrees (solace's avx2 int64 linear fill, the M1's 1-thread configurations that an
-efficiency core caught), the default host wins. **Piledriver (skynet) disagrees with the
+efficiency core caught), the default host wins. (**Retired 2026-12-30**: re-swept on wloczykij, the
+disagreement that follows is gone -- see "Protein in 16-bit lanes".) **Piledriver (skynet) disagrees with the
 SSE table in one way that is not a gate problem**: its shared Local affine fills of
 float32, double and int64 run 1.2-1.8x SLOWER than the own fills at every length (Global
 wins 0.6-0.8 as elsewhere), and its shared int16 score kernel 1.8-3x at 22 x 30-80 (0.4-0.7
@@ -7268,6 +7269,87 @@ with the pool on and off) and `[parallel]` under TSan (gcc, skynet): clean.
 Python threads; fork and multiprocessing; exit during a call; the environment switch).
 Python suite nighthaven 8631 passed, cudak 7958.
 
+### Protein in 16-bit lanes: caps and a Local budget re-measured (branch `perf/gates-protein`, 2026-12-30)
+
+**Why.** I had gone to wloczykij to run down the Piledriver losses this file has carried
+since October ("its shared Local affine fills run 1.2-1.8x slower than the own fills at
+every length"). They were *gone*: `gate_sweep.py` on the current code has the shared Local
+fill at 0.6-0.9 of the own one there, as on Intel. What the sweep showed instead was a
+hole on every x86 host, v3 included: protein score-only pairs of 40-100 residues took
+their own kernel where the shared one is 1.2-1.9x faster. The caps were from before the
+shared kernel had its per-lane profile ("Protein: a per-lane query profile"), when it
+gathered; nobody had re-derived them, and they sat at ~L40 on AVX2 and "never" on SSE.
+
+**Which rows.** All of it is the int16 row: an int16 batch, and the narrowed groups of
+int32 / int64 batches and of float batches with integral parameters, which take that
+row's gates (BLOSUM-class matrices all land here). Caps for parameters that do not
+narrow (the int32 and float rows) were not in the sweep and are unchanged.
+
+**What changed** (`simd_levels.hpp`; shared / own times are in the comments there):
+- Score-only, alphabets over 8, int16: AVX2 affine 1700 -> 10300 cells (L100), linear
+  1700 -> 3800 (L60); SSE4 affine never -> 14700 (L120), linear 1700 -> 3800. SSE2
+  unmeasured, unchanged.
+- Table fills, protein, Local, int16 (`inter_pair_fits`): the shared fill wins much
+  further in Local than in Global, which had set the one budget. SSE4 3072 KiB with
+  several threads (L253 at 8 lanes) and 4608 with one; AVX2 4096 with one thread (L206 at
+  16 lanes). AVX2 with several threads already had `kProteinLocalGroupKbAvx2`.
+
+**Measured** (`gate_sweep.py`, BLOSUM62 pairs, int16 / int32 / float32 batches (all on the
+int16 route), Local and Global; "off" = cells where the default is more than 8 % slower
+than the better of the two arms; before -> after, then the largest gain of the default):
+
+| host, level, threads | score affine (48 cells) | score linear (48) | hard affine (60) |
+|---|---|---|---|
+| nighthaven AVX2, 1 | 9 -> 0, 1.36x | 6 -> 0, 1.49x | 6 -> 0, 1.23x |
+| nighthaven AVX2, 6 | 14 -> 2, 1.35x | 6 -> 0, 1.38x | 11 -> 10 (untouched: see below) |
+| nighthaven SSE4, 1 | 15 -> 0, 1.87x | 6 -> 0, 1.39x | 5 -> 2, 1.25x |
+| nighthaven SSE4, 6 | 20 -> 0, 1.79x | 6 -> 0, 1.40x | 4 -> 1, 1.27x |
+| wloczykij SSE4, 1 | 25 -> 0, 1.65x | 4 -> 0, 1.25x | 6 -> 3 |
+| wloczykij SSE4, 16 (on the pool) | 25 -> 0, 1.97x | 6 -> 0, 1.35x | 7 -> 0, 1.35x |
+
+The AVX2 6-thread hard cells still "off" are L200-L250, where the shared fill is 2-9x
+slower and the default takes the own fill; it reads 1.09-1.17 of the own arm's time
+there, two arms running the same code: that sweep's ~1 ms calls at 6 threads, not a
+route. wloczykij's three one-thread hard cells are Global L250 (1.14-1.16, as before).
+
+**The shared soft pass on AVX2 (same branch, same day).** The soft sections of
+`gate_sweep.py` had not run since the float32 soft pass landed: the tool demanded
+bit-equal scores across its arms and stopped at its first soft cell (the shared and
+per-pair float32 passes agree to rounding only, by decision). With a float32 tolerance it
+runs; on SSE4 (nighthaven, wloczykij; 1, 6 and 16 threads; to L160) the default sits on
+the better arm in every cell. On AVX2 it did not, and the sweep's own last length (L160)
+hid how far: taken to L400 (nighthaven, protein, double and float32 batches, both modes;
+shared / own time in `simd_levels.hpp` beside the constants):
+- affine, one thread a core: `soft_kb` 3072 -> 3584 KiB (L151 at 4 double lanes). The
+  shared pass wins at L140 (0.78-0.93) and the old budget ended just below it (the default
+  ran at 1.26-1.28 for float32); at L160 float32 still wins (0.92) and double loses
+  (1.18-1.21), and the budget is one value for both.
+- affine, one thread: `soft_kb_1` 8192 -> 20480 KiB (L361). It wins to L350 (0.80-0.97);
+  the default ran at 1.19-1.26 (float32) and 1.07-1.12 (double) at L230-L300.
+- linear, one thread a core: `soft_linear_cells` 20000 -> 46000 (between L200 and L230);
+  the default ran at 1.16-1.30 at L160-L180.
+- linear, one thread: 140000 cells (`kSoftLinearCellsAvx2One`, between L350 and L400).
+- linear, more threads than cores: the old 20000 (`kSoftLinearCellsAvx2Smt`). At 12
+  threads on 6 cores the shared pass loses from L160 (L180 1.6-2.3x, L200 2.4-3.2x); the
+  first form of this change raised that case with the rest and the 12-thread re-sweep
+  caught it before it left the machine. Sweep every thread regime a cap applies to.
+After: one thread, 72 cells, default / better arm at most 1.03; six threads at most 1.09
+(float32 affine L160, the shared budget's compromise) but for float32 linear Local
+L160-L200, 1.11-1.12, where the shared pass is at 0.78-0.86 and the default does not
+reach it (not traced). Open, 12 threads only: from L230 the default runs 1.11-1.20 behind
+the own arm in soft linear (and float32 soft affine L180-L300) though both should be
+running own passes there; not traced either, and not known to be new.
+Suite on the build with the first form: nighthaven 8631 passed.
+
+**The old Piledriver note is retired**: the sentence under "The fill gates, per level and
+type" about its shared Local affine fills, and the 1.8-3x of its shared int16 score kernel
+at 22 x 30-80 (the sweep's two arms now read the same there, 1.00, so some route ahead of
+that gate takes those pairs: I did not trace which), no longer describe the code.
+
+**Checks.** Python suite nighthaven 8609 passed, cudak 7936 (before the merge with the
+pool branch; results cannot move with a gate, the routes can, and both suites compare
+fills against each other).
+
 ### The worker pool: threads created at their first wake (branch `perf/pool-lazy-start`, 2026-12-31)
 
 **How it was found.** The first competitor loss map taken on the pool (wloczykij, 64 cores,
@@ -7325,6 +7407,13 @@ gave away what the pool had won: wloczykij, affine hard DNA L300, 150M cells, 32
 threads, 0.95 (a thread start is not small against 0.6 ms). The pool's own ground was
 untouched either way (lazy / no pool, sized calls: wloczykij L50 1M cells 2.4-2.6x, L100
 4M 1.5x, L100 20M at 32 threads 2.0-2.2x; nighthaven 1.15-1.65x).
+
+**Tried and dropped: the caller taking back unconsumed wakes** (branch `perf/pool-retract`,
+local only; `NWGRAD_POOL_RETRACT`). When the caller has run out of work it withdrew the
+wakes no worker had yet picked up, so that a call need not wait for a thread that would
+find nothing to do. wloczykij, on / off in one binary, 8 / 32 / 64 threads, the harness's
+short cells: geomean 0.98-1.00, no cell outside the noise. The wait it aimed at is not where
+the time goes (the L130 4M-cell call is as slow with no pool at all).
 
 **Noted, not done:** the sized worker count looks at cells, not at tasks. wloczykij,
 affine hard L130, 4M cells (about 30 shared groups): 3.5 Gcell/s on 32 threads, 5.9 on 8,

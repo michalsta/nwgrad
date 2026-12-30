@@ -227,6 +227,14 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - **Windows** (below), including building from source with MinGW-w64.
 
 ### Performance
+- Protein score-only batches of 40-100 residues take the shared kernel again (BLOSUM-class
+  parameters, any integer or float type): 1.2-1.5x at 60 residues on AVX2, up to 1.9x at
+  40 residues on SSE4. Protein Local alignments with paths or gradients keep the shared
+  fill further: 1.1-1.2x at 140-160 residues on AVX2 with one thread, 1.2-1.4x at 160-250
+  on SSE4.
+- Soft batches on AVX2 keep the shared pass further: linear gaps 1.16-1.30x at 160-200
+  residues, affine 1.07-1.26x at 230-300 residues with one thread and 1.26x at 140
+  (float32) with several.
 - Multi-threaded calls run on a persistent pool of parked worker threads instead of
   starting threads per call. Over affine fills and unit-cost calls of 0.25-300 M cells:
   1.09x / 1.16x / 1.37x at 3 / 6 / 12 threads on a 6-core desktop (small calls up to
