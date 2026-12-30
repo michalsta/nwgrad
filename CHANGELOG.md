@@ -227,6 +227,11 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - **Windows** (below), including building from source with MinGW-w64.
 
 ### Performance
+- int16's overflow bound counts what each residue can actually gain instead of charging
+  every position the matrix's largest score.  BLOSUM62 pairs fit int16 to about 3500
+  residues (was 2300), so `SeqPairBatchInt16` accepts them, and int32 / int64 problems of
+  those lengths run in int16 lanes: paths and hard gradients 2.2-3.4x faster, Global
+  scores 1.11-1.18x (AVX2).  Results are unchanged.
 - Protein score-only batches of 40-100 residues take the shared kernel again (BLOSUM-class
   parameters, any integer or float type): 1.2-1.5x at 60 residues on AVX2, up to 1.9x at
   40 residues on SSE4. Protein Local alignments with paths or gradients keep the shared
