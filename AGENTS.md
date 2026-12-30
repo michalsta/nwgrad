@@ -189,7 +189,7 @@ ISA selection is a **function-pointer table**, one entry per level, resolved onc
 
 The fix alone made the sse2 hard step 0.65× (nighthaven 0.365 → 0.237 s) and 0.68× (skynet 1.118 → 0.760 s). What is left for sse4, ~10 % on Piledriver and ~20 % on Alder Lake, is the blends and the 64-bit compares, which need SSE4.1. Protein (`bench_simd`, striped `std::simd` kernels, untouched by the fix), throughput sse4 / sse2: global 200 aa 1.18–1.33×, local 200 aa 1.13–1.17×, global 1000 aa 0.97–1.14×, local 1000 aa 1.00–1.10× (nighthaven, skynet; 1 and 12/16 threads). Bit-exact like every level (ctest per level, the Python suite under `NWGRAD_FORCE_KERNEL=sse4` on skynet and wloczykij).
 
-**`parallel.hpp`** — `run_workers_guarded()`: runs a worker on N threads and **captures the first exception to an `exception_ptr`, rethrowing it on the caller's thread after join**. The threads start each other in a 4-ary tree and none starts once a worker has returned ("How a call's workers start"): a worker must drain a shared queue and must not count on its siblings arriving. Without this, a throw escaping a `std::thread`'s callable calls `std::terminate` — the batch workers *can* throw (unmet preconditions, alphabet mismatches), so calling `compute_grad()` before `align_full()` used to abort the interpreter with no traceback. Any new throw site inside a worker is safe only because of this. `default_thread_count()` (what `n_threads=0` means) counts physical cores **among the CPUs in the affinity mask** (`allowed_cpus()`, Linux `sched_getaffinity`; scan fix O2, 2026-10-08), falling back to the allowed logical count: under `taskset -c 0` it is 1, where it used to be the host's 60. Not read: cgroup CPU quotas (`cpu.max`) — see `TODO.md`.
+**`parallel.hpp`** — `run_workers_guarded()`: runs a worker on N threads and **captures the first exception to an `exception_ptr`, rethrowing it on the caller's thread after join**. The workers are parked threads of a process-wide pool ("The worker pool"), woken in a 4-ary tree, or, when the pool is off or busy, threads that start each other in the same tree ("How a call's workers start"); none is woken or started once a worker has returned: a worker must drain a shared queue and must not count on its siblings arriving. Without this, a throw escaping a `std::thread`'s callable calls `std::terminate` — the batch workers *can* throw (unmet preconditions, alphabet mismatches), so calling `compute_grad()` before `align_full()` used to abort the interpreter with no traceback. Any new throw site inside a worker is safe only because of this. `default_thread_count()` (what `n_threads=0` means) counts physical cores **among the CPUs in the affinity mask** (`allowed_cpus()`, Linux `sched_getaffinity`; scan fix O2, 2026-10-08), falling back to the allowed logical count: under `taskset -c 0` it is 1, where it used to be the host's 60. Not read: cgroup CPU quotas (`cpu.max`) — see `TODO.md`.
 
 **`batch_engine.hpp`** — `BatchEngine<T, GapModel, AlignMode>`: the batch layer (0.6 restructure, branch `restructure`, 2026-10-07). A batch holds pairs of **one problem type**, and every pair's state lives in flat arrays the engine owns: codes (`ca_`/`cb_` + offsets), guides (`m+1` ints at `oa_[i] + i`), scores, a flags byte, and gradients (`n²+4` doubles, only when `grad_mode != None`). About 350 B per Manakov pair where a `SeqPair` object was 3,768 B inline (two whole `Aligner`s) and ~4.1 KB resident. The `Aligner`s exist once per **worker** (`Work`: one Full, one GuideBanded, one `DpBuffer`, gradient scratch), reused across pairs — `set_problem()` resets every per-problem field, and the old `BatchAligner` already ran one `Aligner` per thread this way. The pairs are given once, to the constructor (0.8: no appending, no segments), under ONE `AlignParams` and one Viterbi backend (`kernel_`); `set_params()` replaces the params. **The batch owns a COPY of its params** (`params_`, an `OwnedParams` that also holds a tracked batch's once-cast gaps and float32 matrix stack; scan fix B3, 2026-10-08): an in-place change to the caller's object (`__iadd__`, the gap or matrix setters) does not reach a batch or a `SeqPair` — `set_params()` does. (Borrowing had let cached results stay "valid" under params that had changed.) `params_` is shared with `gparams_`, the params pending guides belong to, so a superseded copy lives exactly as long as a guide needs it; the Python side pins nothing. Before 0.8 a batch held SEGMENTS (one per `add_many()` call, each with its own params and backend), with copies deduplicated by value so the inter-pair plan, which grouped by params address, still shared fills across them; 0.8 removed all of it. Every per-pair operation (`run_full_`, `run_banded_`, `run_interleaved_`, `run_soft_lane_`, `resolve_guide_`, ...) is a port of the `SeqPair` method it replaced, the same `Aligner` calls in the same order; the schedulers (dynamic, sorted with reserve, banded LPT) and both interpair paths (plan cached by default ISA / `hb_cutoff`, every group on the batch's one backend; band groups by guide midpoint) are `SeqPairBatch`'s, minus the per-pair gap-model/mode keys. `align_stream()` is the old `BatchAligner::align` (O(threads) memory, sequences encoded per worker, soft = forward-backward only, per-thread gradient merge), ported verbatim minus its 4-way `DISPATCH`.
 - **Stored paths** (`keep_paths`): run-length ops `(type << 30) | len` plus the end cell, per pair, kept only on request; `aligned()` / `coordinates()` / `cigar()` (and the batch `cigars()`) read them. They replace the per-pair DP tables the old `align_full()` retained. Every computation publishes its gradient at once (0.8 removed the 0.7 pair calls that held it back, and the batch `compute_grad()` bridge that released it).
@@ -7194,6 +7194,79 @@ L100, L300, L1000, L3000, score and path (16 cells a host; geomean, worst):
 
 **Checks.** nighthaven Python suite 8608 passed, cudak 7935 and ctest 19/19 (the claims);
 with the flat weight nighthaven 8609, cudak 7936 and 19/19; the final head: see the PR.
+
+### The worker pool (branch `perf/thread-pool`, 2026-12-30; from the November prototype, PR #47)
+
+**Why.** Three PRs in two days had each pared something off the cost of starting threads
+(the start tree, the sized worker count, the tier's cost model), and each time the thing
+underneath was still there: a call pays to *create* its workers. The prototype that would
+remove the cost had lain in PR #47 since November, held back. The owner released it on
+2026-12-30.
+
+**What.** `thread_pool_detail` in `parallel.hpp` (its header comment has the design and
+the reasons): a process-wide set of parked threads, created lazily, grown to the largest
+count a call has asked for, never shrunk; `run_workers_guarded` hands a multi-threaded
+call to it and falls back to starting threads when the pool is off, busy with another
+call, or the call comes from inside a worker. What changed against the prototype:
+- **Woken in the start tree's shape.** The caller wakes four workers and goes to work;
+  worker i wakes 4i + 1 .. 4i + 4 before it works; nobody wakes anyone once a worker of
+  the call has returned. The prototype's caller woke all k - 1 in a row.
+- **The join counter counts woken workers**, each counted by its waker before the wake
+  and counted out after its own work, so it cannot read zero while a wake is still
+  possible.
+- **The sized worker count has a second constant**, `kPoolCells` = 5000 (a tenth of
+  `kThreadCells`): a woken worker costs a tenth of a started one. Sized / best of six
+  constants over 18 calls, geomean: nighthaven 3 / 6 / 12 threads 0.985 / 0.992 / 0.980
+  at 5k (50k: 0.95 / 0.95 / 0.87), wloczykij 8 / 32 / 64 threads 0.945 / 0.885 / 0.947
+  (50k: 0.88 / 0.77 / 0.66; every thread always: 0.97 / 0.86 / 0.79).
+Kept from the prototype: one call at a time (try_lock, no queueing), the caller's
+floating-point environment installed in each worker, the fork handler (a child builds a
+new pool), detached workers and no destructor (nothing joins at exit), workers that block
+and never spin, `NWGRAD_THREAD_POOL=0` / `nwgrad._tuning.set_thread_pool(False)`.
+
+**What it costs.** Address space, not memory: glibc gives each long-lived thread a malloc
+arena (a 64 MB reservation), so a 63-worker pool holds ~4 GB of VmSize where
+start-per-call reused ~31 arenas; RSS +3 MB. It matters only under an address-space limit
+(`ulimit -v`): there `MALLOC_ARENA_MAX` or the switch.
+
+**Measured** (one build, the switch off -> on, each arm with its own worker-count
+constant; 32 cells a thread count: affine hard fills at L130 and L400, 0.25-64 M cells,
+four scalar types; unit-cost calls of 1-300 M cells; best of 2 processes). Geomean,
+least, greatest:
+
+| host | threads asked | pool / start-per-call |
+|---|---|---|
+| nighthaven (AVX2, 6 cores) | 3 | 1.09, 1.00, 1.86 |
+| | 6 | 1.155, 0.97, 2.16 |
+| | 12 | 1.37, 1.02, 2.17 |
+| wloczykij (Piledriver, 64 cores) | 8 | 1.45, 1.07, 4.04 |
+| | 32 | 1.71, 0.90, 3.28 |
+| | 64 | 2.56, 1.15, 3.58 |
+
+Mcell/s, start -> pool:
+
+| call | nighthaven 6 thr | wloczykij 32 thr | wloczykij 64 thr |
+|---|---|---|---|
+| affine hard L130 Local, 1 M cells, double | 10219 -> 14907 | 1536 -> 2057 | 1970 -> 6167 |
+| affine hard L130 Local, 16 M cells, double | 25177 -> 26082 | 7477 -> 13400 | 6414 -> 16892 |
+| affine hard L130 Global, 64 M cells, double | 25841 -> 26358 | 17316 -> 27630 | 13750 -> 26900 |
+| unit-cost score L100, 1 M cells | 32894 -> 70978 | 6142 -> 17261 | 6055 -> 17478 |
+| unit-cost score L100, 64 M cells | 167654 -> 182716 | 43421 -> 94620 | 43042 -> 106385 |
+| unit-cost path L100, 64 M cells | 59544 -> 61714 | 23936 -> 45807 | 23549 -> 59152 |
+| unit-cost score L1000, 64 M cells | 423584 -> 546997 | 129144 -> 424112 | 128927 -> 461646 |
+
+The one cell under 0.97 on either host: wloczykij, 32 threads, int16 hard L130 Local 4 M
+cells, 0.90 (double 1.05). There 32 workers are woken for ~30 group tasks of a 1 ms call
+and 8 threads would do better (5565 Mcell/s against 3164); the constant is a compromise
+between the two hosts (TODO.md). wloczykij's loss-map cell (unit-cost DNA L100 paths, 300 M
+cells, 32 threads) reads 51 Gcell/s with the pool, 42-43 without, WFA2 45.
+
+**Checks.** `tests/cpp/test_thread_pool.cpp` (`[pool]`: every item once at every count,
+overlapping calls from several threads, nested calls, exceptions, batch results equal
+with the pool on and off) and `[parallel]` under TSan (gcc, skynet): clean.
+`tests/Python/test_thread_pool.py` (results equal pool / start / one thread; several
+Python threads; fork and multiprocessing; exit during a call; the environment switch).
+Python suite nighthaven 8631 passed, cudak 7958.
 
 ### Python bindings (`py_exports.cpp`)
 

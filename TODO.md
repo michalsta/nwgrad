@@ -781,3 +781,20 @@ several threads.
   lanes. Each makes a call cheaper than its cells say and so over-threads small calls,
   most on wloczykij, whose thread starts cost twice nighthaven's. A per-host constant
   (time the first call's thread starts) and a per-route weight are the fix.
+
+## After the worker pool (2026-12-30)
+
+- **One constant for two hosts.** `kPoolCells` = 5000 is the best single value, but
+  wloczykij at 32 threads wakes all 32 for a 4 M-cell hard call of ~30 group tasks and
+  runs it at 3164-3609 Mcell/s where 8 threads give 5565-5947. Waking is not free there
+  (remote nodes); a wake cost timed once per process would set the constant per host.
+- **No spinning.** A worker blocks on its condition variable between calls. In a
+  training loop (calls back to back) a short bounded spin before blocking would save the
+  futex wake (~5-50 us a worker); not tried, because a spinning pool takes cores from
+  the caller's other threads.
+- **Concurrent calls do not share the pool.** The second of two overlapping calls starts
+  its own threads. A per-call slice of the pool would serve both; nothing asks for it
+  yet (the bindings hold the GIL through a call).
+- **Worker placement.** Parked workers wake where the scheduler puts them; nothing pins
+  them or keeps a worker's `Work` buffers on its node. wloczykij showed no NUMA effect on
+  the unit-cost calls (numactl bindings changed nothing), fills past L2 not measured.
