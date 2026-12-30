@@ -3463,7 +3463,8 @@ host that decides a table is the one that runs that level by default -- nighthav
 AVX2, solace's AVX-512, the M1's NEON; the SSE table follows nighthaven's and solace's
 SSE4 runs, which agree with each other. Where a second host's run of the same level
 disagrees (solace's avx2 int64 linear fill, the M1's 1-thread configurations that an
-efficiency core caught), the default host wins. **Piledriver (skynet) disagrees with the
+efficiency core caught), the default host wins. (**Retired 2026-12-30**: re-swept on wloczykij, the
+disagreement that follows is gone -- see "Protein in 16-bit lanes".) **Piledriver (skynet) disagrees with the
 SSE table in one way that is not a gate problem**: its shared Local affine fills of
 float32, double and int64 run 1.2-1.8x SLOWER than the own fills at every length (Global
 wins 0.6-0.8 as elsewhere), and its shared int16 score kernel 1.8-3x at 22 x 30-80 (0.4-0.7
@@ -7169,6 +7170,58 @@ with the pool on and off) and `[parallel]` under TSan (gcc, skynet): clean.
 `tests/Python/test_thread_pool.py` (results equal pool / start / one thread; several
 Python threads; fork and multiprocessing; exit during a call; the environment switch).
 Python suite nighthaven 8631 passed, cudak 7958.
+
+### Protein in 16-bit lanes: caps and a Local budget re-measured (branch `perf/gates-protein`, 2026-12-30)
+
+**Why.** I had gone to wloczykij to run down the Piledriver losses this file has carried
+since October ("its shared Local affine fills run 1.2-1.8x slower than the own fills at
+every length"). They were *gone*: `gate_sweep.py` on the current code has the shared Local
+fill at 0.6-0.9 of the own one there, as on Intel. What the sweep showed instead was a
+hole on every x86 host, v3 included: protein score-only pairs of 40-100 residues took
+their own kernel where the shared one is 1.2-1.9x faster. The caps were from before the
+shared kernel had its per-lane profile ("Protein: a per-lane query profile"), when it
+gathered; nobody had re-derived them, and they sat at ~L40 on AVX2 and "never" on SSE.
+
+**Which rows.** All of it is the int16 row: an int16 batch, and the narrowed groups of
+int32 / int64 batches and of float batches with integral parameters, which take that
+row's gates (BLOSUM-class matrices all land here). Caps for parameters that do not
+narrow (the int32 and float rows) were not in the sweep and are unchanged.
+
+**What changed** (`simd_levels.hpp`; shared / own times are in the comments there):
+- Score-only, alphabets over 8, int16: AVX2 affine 1700 -> 10300 cells (L100), linear
+  1700 -> 3800 (L60); SSE4 affine never -> 14700 (L120), linear 1700 -> 3800. SSE2
+  unmeasured, unchanged.
+- Table fills, protein, Local, int16 (`inter_pair_fits`): the shared fill wins much
+  further in Local than in Global, which had set the one budget. SSE4 3072 KiB with
+  several threads (L253 at 8 lanes) and 4608 with one; AVX2 4096 with one thread (L206 at
+  16 lanes). AVX2 with several threads already had `kProteinLocalGroupKbAvx2`.
+
+**Measured** (`gate_sweep.py`, BLOSUM62 pairs, int16 / int32 / float32 batches (all on the
+int16 route), Local and Global; "off" = cells where the default is more than 8 % slower
+than the better of the two arms; before -> after, then the largest gain of the default):
+
+| host, level, threads | score affine (48 cells) | score linear (48) | hard affine (60) |
+|---|---|---|---|
+| nighthaven AVX2, 1 | 9 -> 0, 1.36x | 6 -> 0, 1.49x | 6 -> 0, 1.23x |
+| nighthaven AVX2, 6 | 14 -> 2, 1.35x | 6 -> 0, 1.38x | 11 -> 10 (untouched: see below) |
+| nighthaven SSE4, 1 | 15 -> 0, 1.87x | 6 -> 0, 1.39x | 5 -> 2, 1.25x |
+| nighthaven SSE4, 6 | 20 -> 0, 1.79x | 6 -> 0, 1.40x | 4 -> 1, 1.27x |
+| wloczykij SSE4, 1 | 25 -> 0, 1.65x | 4 -> 0, 1.25x | 6 -> 3 |
+| wloczykij SSE4, 16 (on the pool) | 25 -> 0, 1.97x | 6 -> 0, 1.35x | 7 -> 0, 1.35x |
+
+The AVX2 6-thread hard cells still "off" are L200-L250, where the shared fill is 2-9x
+slower and the default takes the own fill; it reads 1.09-1.17 of the own arm's time
+there, two arms running the same code: that sweep's ~1 ms calls at 6 threads, not a
+route. wloczykij's three one-thread hard cells are Global L250 (1.14-1.16, as before).
+
+**The old Piledriver note is retired**: the sentence under "The fill gates, per level and
+type" about its shared Local affine fills, and the 1.8-3x of its shared int16 score kernel
+at 22 x 30-80 (the sweep's two arms now read the same there, 1.00, so some route ahead of
+that gate takes those pairs: I did not trace which), no longer describe the code.
+
+**Checks.** Python suite nighthaven 8609 passed, cudak 7936 (before the merge with the
+pool branch; results cannot move with a gate, the routes can, and both suites compare
+fills against each other).
 
 ### Python bindings (`py_exports.cpp`)
 
