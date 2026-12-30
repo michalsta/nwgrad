@@ -311,6 +311,11 @@ whether a float batch's parameters are integral):
   1.15-1.45x affine at 22-32 rows.  Wants the batch type, not the lane type, in the gate.
 - int32 affine Global at L5000 past int16's quarter rule: int32 lanes 1.11-1.44x the own fill.
 - The rule that was added is AVX2's; AVX-512, NEON and SSE4 unswept on these shapes.
+- Hard gradients / paths, linear gaps, ONE thread, wide shapes past the 16 MiB one-thread
+  budget (100 x 10000, 200 x 10000): the shared fill is 1.8-3.1x the own fill and the
+  budget refuses it.  A rows term in `inter_pair_fits` (few rows: no one-thread budget for
+  linear) would take it; 200 x 5000 int32 goes the other way (0.66-0.83), so it needs its
+  own sweep in rows.
 
 ## Gate follow-ups from the 2026-12-24 round (AGENTS.md, "Global DNA float score-only and the adaptive band")
 
