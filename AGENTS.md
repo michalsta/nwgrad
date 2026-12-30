@@ -5009,6 +5009,72 @@ SSE4 (wloczykij, Piledriver, 1 thread, the score-only script; band cells apart):
 3829, double 792 -> 3795; linear 4595 -> 10956 / 1840 -> 11302; L400 affine 1072 -> 1860
 / 591 -> 1942.
 
+### int16's a-priori bound, by residue (branch `perf/int16-residue`, 2026-12-30)
+
+**What.** `nw_int_bound_check`'s saturating regime bounds what a path can gain by
+`min(m, n + 64) * smax_pos`: every diagonal move charged the matrix's largest score
+(BLOSUM62: 11, tryptophan against itself).  A path's diagonals take distinct residues of
+A and distinct columns of B, so they gain at most
+`min(sum_i rmax(a_i), sum_j cmax(b_j))`, rmax / cmax the largest non-negative score of a
+letter's row / column (the proving tier's G; BLOSUM62 on a uniform mix ~5.6 a residue).
+Where the plain product refuses a problem for the height of its values (returns -2 or
+-4), the aligner asks again with that sum (`Aligner::int_diag_gain_`, out of line and
+cold: O(K nalpha^2 + m + n), K sets' maxima for a tracked problem; `int_bound_why_`).
+Three callers: the int16 class's own check in `set_problem`, `narrow_score_` and
+`narrow_viterbi_`.  B's sum is charged the 64 padding columns at the largest score, as
+the plain product was (they score 0: a margin).  The engine's plan tests ask only
+whether the QUARTER rule holds (`!= 0`) and are untouched; `int16_sat_bound.hpp` (floats
+with integral parameters scored in int16) keeps the plain product.
+
+**Why it is the same proof.** The regime's argument (above `nw_int_bound_check`) needs
+`Hi` = the most any path, partial paths and sentinel-derived values included, can
+collect; every such value is a path over a subset of A's rows and B's columns, so the
+per-residue sum bounds it as the product did.  Nothing else in the regime changes.
+
+**Reach** (BLOSUM62 11/1): int16 fits to ~L3500 on mixed protein where ~L2300 was the
+limit (a tryptophan run still stops at L2300: the sum is by residue); a guide-banded
+Global step to ~L1150 (was ~L880).  So an int32 / int64 problem of those sizes now
+narrows its PATH fills to int16 lanes, which the proving tier never offered, at every
+level.  Its SCORE takes int16's D/X kernel ahead of the proving tier's scan only where
+that was measured to win: AVX2 Global / Glocal (1.11-1.18), and AArch64 (where the
+proving tier is off).  SSE4 lost (wloczykij, 8 lanes: Global 0.91-0.93 of the scan) and
+AVX2 Local read 0.94-1.00, so those, and AVX-512 (unmeasured), keep the plain product in
+`narrow_score_as_` and so the scan.  Linear with a gap
+of 4 a residue is out of int16's range by its floor at these lengths, and DNA L10000
+(2 / -4, 4 + 2k) by its ramp: both as before.
+
+**Measured** (nighthaven AVX2, `p_long.py`: related protein pairs, 30 % substituted, 3 %
+deleted, BLOSUM62 11/1, Mcell/s, the build before -> after):
+
+| int32 (int64 the same within 2 %) | 1 thread | 6 threads |
+|---|---|---|
+| L2400 Global path / hard | 2419 -> 6990 (2.89) | 11250 -> 36413 (3.24) |
+| L2400 Local path / hard | 2374 -> 5727 (2.41) | 11316 -> 25861 (2.29) |
+| L3000 Global path / hard | 2451 -> 7022 (2.86) | 10751 -> 36468 (3.39) |
+| L3000 Local path / hard | 2410 -> 6033 (2.50) | 11867 -> 27522 (2.32) |
+| L3400 Global path / hard | 2479 -> 5659 (2.28) | 11257 -> 28535 (2.53) |
+| L3400 Local path / hard | 2450 -> 5496 (2.24) | 11783 -> 26833 (2.28) |
+| L2400 / L3000 / L3400 Global score | 9907 -> 11588, 10282 -> 11706, 10409 -> 11603 | 51861 -> 61388, 52243 -> 61625, - |
+
+wloczykij (Piledriver, SSE4; int32, 1 / 8 / 32 threads): L2400-L3400 Global path / hard
+647 -> 1190 ... 673 -> 1237 (1.82-1.85), 4859 -> 8894 ... 5142 -> 9117 (1.77-1.89),
+16785 -> 30413 (1.81); Local 1.78-1.91.  Scores there are back on the scan (the first
+cut, taking the D/X kernel, read 0.91-0.93).
+
+L1000 and every linear cell take the route they took.  The six-thread LINEAR path cells of this
+fixture are two-state from launch to launch in the old build and the new alike (Local
+L3000: 21.7k or 26.5k Mcell/s; an interleaved control, A / B / A / B, three rounds):
+a first A-then-B run read them as 0.82-0.88.  Not this change's; not chased yet.
+
+**Tests.** `tests/Python/test_int16_residue_bound.py` (L3000 against double: every mode,
+both gap models, int16 / int32 / int64, scores, paths, gradients; Hirschberg modes and
+Scores; every level; tracked K = 3; the edges: tryptophan refused where the mix fits, the
+smaller of the two sums counts); `test_int16_long.py`'s two edge tests moved (random
+protein L2600 fits, a banded step at L1000 fits and equals double's, L1500 refused).
+`fuzz_rb.py` (problems sized to land at 0.8-1.1 of the range, random matrices with a
+heavy letter, skewed compositions, every mode, traceback and level, int16 and int32
+against double's score, path and gradient).
+
 ### Narrowing for paths and inter-pair groups (branch `proto/narrow-paths`, 2026-11-10)
 
 Review r2 proposal 1: the half-width lanes of `narrow_score_` extended to every

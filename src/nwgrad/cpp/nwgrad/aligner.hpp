@@ -309,8 +309,11 @@ void nw_int_prepare(const AlignParams& p, int K, std::vector<T>& stack, std::vec
 //   Finally the sentinel, lowest() in this regime (the aligner's NINF(), nw_ninf_s in the
 //   kernels): it climbs by at most Hi + max(ramp, gob_pos) + goneg (it can only come to
 //   rest at lowest() below), and lowest() + that must stay below Lo.
+//   `diag` (>= 0): a tighter bound on what a path's DIAGONAL moves can gain than
+//   min(m, n + 64) * smax_pos -- the aligner's per-residue sum (Aligner::int_diag_gain_),
+//   which the saturating regime takes where the plain product refuses the problem.
 template <class T, bool Local, bool Banded>
-inline int nw_int_bound_check(const NwIntBound<T>& ib, int m, int n) noexcept {
+inline int nw_int_bound_check(const NwIntBound<T>& ib, int m, int n, [[maybe_unused]] long long diag = -1) noexcept {
     if (!ib.prepared() || ib.step_max <= T(0)) return 0;
     const long long M = m, N = n, pad = nw_int_pad_cols;
     if (M + N + 2 + pad <= static_cast<long long>(nw_int_cap<T> / ib.step_max)) return 0;
@@ -319,7 +322,9 @@ inline int nw_int_bound_check(const NwIntBound<T>& ib, int m, int n) noexcept {
     } else {
         const long long top = std::numeric_limits<T>::max();        // 32767
         const long long sent = -static_cast<long long>(std::numeric_limits<T>::lowest());   // 32768: the regime's sentinel, lowest(), is its depth
-        const long long hi = std::min(M, N + pad) * ib.smax_pos + (M + N + 2 + pad) * ib.gain;
+        long long hi_diag = std::min(M, N + pad) * ib.smax_pos;
+        if (diag >= 0 && diag < hi_diag) hi_diag = diag;
+        const long long hi = hi_diag + (M + N + 2 + pad) * ib.gain;
         const long long ramp = (N + pad) * ib.gea_pos;
         const long long hi_top = hi + std::max(ramp, static_cast<long long>(ib.gob_pos)) + ib.goneg;
         long long lo;
@@ -1442,7 +1447,22 @@ struct Aligner {
                 if (seg16 >= kSkipSegLo && seg16 <= kSkipSegHi) return false;
             }
 #endif
-            const int why = nw_int_bound_check<N, AM == AlignMode::Local, false>(nb, m_, n_);
+            // The per-residue bound only where int16's D/X score kernel beats what such a
+            // problem ran before (the proving tier's scan, score16_kernel_impl.inl, which
+            // needs no a-priori bound).  Protein L2400-L3400, BLOSUM62 11/1, this route /
+            // the scan: nighthaven AVX2 Global 1.11-1.18, Local 0.94-1.00; wloczykij SSE4
+            // (8 lanes) Global 0.91-0.93.  So: AVX2 Global / Glocal; AArch64 every mode (the
+            // proving tier is off there: the alternative is the int32 kernel); SSE and
+            // AVX-512 (unmeasured) keep the plain product and so the scan.  Paths
+            // (narrow_viterbi_) take the per-residue bound at every level: they had no
+            // int16 route at all.
+#if defined(__aarch64__) || defined(_M_ARM64)
+            constexpr bool by_residue = true;
+#else
+            const bool by_residue = AM != AlignMode::Local && backend == static_cast<int>(SimdLevel::Avx2);
+#endif
+            const int why = by_residue ? int_bound_why_<N, false>(nb)
+                                       : nw_int_bound_check<N, AM == AlignMode::Local, false>(nb, m_, n_);
             if (why < 0) return false;
             const auto fn = level_kernels(backend).template of<N>().score;
             if (!fn) return false;
@@ -1737,7 +1757,7 @@ struct Aligner {
             } else {
                 if (!nw_int_bound_narrow(ib_, nb)) return false;
             }
-            if (nw_int_bound_check<N, AM == AlignMode::Local, false>(nb, m_, n_) < 0) return false;
+            if (int_bound_why_<N, false>(nb) < 0) return false;
             const int cls = path_class_();
             if (cls < 0) return false;
             if constexpr (kFloatN) {
@@ -2769,8 +2789,45 @@ private:
     NwIntBound<T> ib_;
     bool sat_ = false;   // nw_sat T: this problem runs the saturating regime (past the quarter rule)
     mutable std::vector<T> int_gaps_scratch_;   // nw_int_prepare's gaps, when run here
+    // The most the diagonal moves of any path of this problem can gain, by residue: a
+    // path's diagonals take distinct residues of A and distinct columns of B, so they gain
+    // at most min(sum_i rmax(a_i), sum_j cmax(b_j)), rmax / cmax the largest non-negative
+    // score of a letter's row / column of the block (over every set).  B's sum is charged
+    // the striped kernels' padding columns at the largest score, as the plain product is
+    // (they score 0, nw_pad: a margin, not a need).  BLOSUM62: ~5.6 a residue against
+    // smax_pos = 11.  O(K nalpha^2 + m + n), run only where the product refused.
+    [[gnu::noinline, gnu::cold]] long long int_diag_gain_() const noexcept {
+        const std::size_t na = static_cast<std::size_t>(nalpha_);
+        const std::size_t K = (tr_ && params_) ? static_cast<std::size_t>(params_->num_sets()) : 1;
+        long long rmax[256], cmax[256];
+        for (std::size_t c = 0; c < na && c < 256; ++c) rmax[c] = cmax[c] = 0;
+        long long top = 0;
+        for (std::size_t k = 0; k < K; ++k)
+            for (std::size_t c = 0; c < na; ++c)
+                for (std::size_t d = 0; d < na; ++d) {
+                    const long long v = static_cast<long long>(blkT_[(k * na + c) * na + d]);
+                    if (v > rmax[c]) rmax[c] = v;
+                    if (v > cmax[d]) cmax[d] = v;
+                    if (v > top) top = v;
+                }
+        long long ga = 0, gb = static_cast<long long>(nw_int_pad_cols) * top;
+        for (int i = 0; i < m_; ++i) ga += rmax[a_idx_[static_cast<std::size_t>(i)]];
+        for (int j = 0; j < n_; ++j) gb += cmax[b_idx_[static_cast<std::size_t>(j)]];
+        return std::min(ga, gb);
+    }
+    // nw_int_bound_check for this problem in N's lanes; a refusal for the height of the
+    // values (-2, -4) is asked again with the per-residue gain.
+    template <class N, bool Banded>
+    int int_bound_why_(const NwIntBound<N>& nb) const noexcept {
+        int why = nw_int_bound_check<N, AM == AlignMode::Local, Banded>(nb, m_, n_);
+        if constexpr (nw_sat<N>) {
+            if (why == -2 || why == -4)
+                why = nw_int_bound_check<N, AM == AlignMode::Local, Banded>(nb, m_, n_, int_diag_gain_());
+        }
+        return why;
+    }
     void int_bound_check_() {
-        const int why = nw_int_bound_check<T, AM == AlignMode::Local, AB == AlignBand::GuideBanded>(ib_, m_, n_);
+        const int why = int_bound_why_<T, AB == AlignBand::GuideBanded>(ib_);
         sat_ = why == 1;
         if (why >= 0) return;
         const char* what = why == -1 ? "((m + n + 2 + 64 padding columns) * step exceeds the type's quarter range)"

@@ -116,7 +116,11 @@ def test_bound_is_the_value_range():
     # under the sentinel's depth of 32768: ~L2300 for BLOSUM62 11/1
     sa, sb = related_pairs(rng, alpha, 1, 2000)
     assert nwgrad.nw_score_affine_int16(sa[0], sb[0], p) == nwgrad.nw_score_affine_double(sa[0], sb[0], p)
-    sa, sb = related_pairs(rng, alpha, 1, 2600)      # 14 * 2600 > 32768: refused
+    # past it the bound takes each residue's own best score (tryptophan 11, most others
+    # 4-6: test_int16_residue_bound.py), so random protein fits further ...
+    sa, sb = related_pairs(rng, alpha, 1, 2600)
+    assert nwgrad.nw_score_affine_int16(sa[0], sb[0], p) == nwgrad.nw_score_affine_double(sa[0], sb[0], p)
+    sa, sb = related_pairs(rng, alpha, 1, 6000)      # ... but not this far: refused
     with pytest.raises(OverflowError, match="int16"):
         nwgrad.nw_score_affine_int16(sa[0], sb[0], p)
     # the same pair in int32 is fine
@@ -131,7 +135,7 @@ def test_bound_is_the_value_range():
 
 
 def test_banded_global_within_its_floor():
-    """A guide-banded Global step keeps the move-count floor: fits at L800, refused at L1000."""
+    """A guide-banded Global step keeps the move-count floor: fits at L1000, refused at L1500."""
     rng = np.random.default_rng(11)
     p = blosum_params()
     alpha = matrices.BLOSUM62.alphabet
@@ -145,7 +149,17 @@ def test_banded_global_within_its_floor():
     assert bd.banded_grad(16) == bi.banded_grad(16)
     assert np.array_equal(bd.scores(), bi.scores())
     assert same_params(bd.compute_grad(), bi.compute_grad())
+    # L1000: past the plain bound (11 a residue on top of the floor), inside the per-residue
+    # one (test_int16_residue_bound.py)
     sa, sb = related_pairs(rng, alpha, 2, 1000)
+    bd = nwgrad.SeqPairBatchDouble(sa, sb, p, **kw)
+    bi = nwgrad.SeqPairBatchInt16(sa, sb, p, **kw)
+    bd.score_and_grad(); bi.score_and_grad()
+    bd.set_params(q); bi.set_params(q)
+    assert bd.banded_grad(16) == bi.banded_grad(16)
+    assert np.array_equal(bd.scores(), bi.scores())
+    assert same_params(bd.compute_grad(), bi.compute_grad())
+    sa, sb = related_pairs(rng, alpha, 2, 1500)      # the floor alone: (2 L + 66) * 12 > 32768
     bi = nwgrad.SeqPairBatchInt16(sa, sb, p, **kw)
     bi.score_and_grad()
     with pytest.raises(OverflowError, match="int16"):
