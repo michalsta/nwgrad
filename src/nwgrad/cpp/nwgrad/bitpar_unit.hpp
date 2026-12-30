@@ -55,6 +55,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 inline constexpr int kBitparPad = 32;   // lanes a vector kernel may overrun on either side
@@ -176,38 +177,65 @@ inline long long bitpar_band_scalar(BitparScratch& s, int m, int n, int w, long 
 // The path of the last traced pass, start to end: 0 a diagonal move, 1 a vertical one
 // (a gap in B), 2 a horizontal one (a gap in A) -- band_run's linear hops.  False if the
 // walk leaves the columns a block ran (never, on a band that holds every optimal path).
-inline bool bitpar_walk(const BitparScratch& s, int m, int n, std::vector<unsigned char>& hops) {
+inline bool bitpar_walk(const BitparScratch& s, const unsigned char* a, int m, const unsigned char* b, int n,
+                        std::vector<unsigned char>& hops) {
     // The walk runs end to start and the path is wanted start to end: the moves are
     // written from the back of an m + n buffer, and the unused front is dropped once.
-    // Everything about a cell's trace words but the column is fixed inside a block of 64
-    // rows, so it is worked out a block, not a move (it was: a 64-bit division by tr_B, a
-    // push_back and its capacity test for every move, and a reversal at the end; DNA L100
-    // unit-cost paths spent more on the walk than on the fill).
+    //
+    // A MATCH NEEDS NO TRACE.  DG = Eq | ~D0 (above), so the diagonal bit is set at every
+    // cell where a_i == b_j, and the walk asks DG first: at a match it moves diagonally
+    // whatever the other bits say.  So runs of matches are read off the sequences, eight
+    // residues a step, and the trace only where the residues differ -- the same moves in
+    // the same order.  The buffer is zeroed first (0 = a diagonal move), so a run of
+    // matches writes nothing.
+    //
+    // At a mismatch, everything about the cell's trace words but the column is fixed
+    // inside a block of 64 rows, so it is worked out when the block changes (a 64-bit
+    // division by tr_B), not at every move.
     const std::size_t cap = static_cast<std::size_t>(m) + static_cast<std::size_t>(n);
-    hops.resize(cap);
+    hops.assign(cap, 0);
     unsigned char* const h = hops.data();
     std::size_t pos = cap;
     const std::size_t TB = static_cast<std::size_t>(s.tr_B);
     const std::ptrdiff_t stride = static_cast<std::ptrdiff_t>(2 * TB);
     const std::uint64_t* const tr = s.tr.data();
     int i = m, j = n;
+    long long rc = -1, jlo = 0, jhi = 0;   // the block the cached values belong to
+    std::ptrdiff_t off0 = 0;
     while (i > 0 && j > 0) {
-        const long long r = (i - 1) >> 6;
-        const std::size_t g = static_cast<std::size_t>(r) / TB, l = static_cast<std::size_t>(r) - g * TB;
-        const long long jlo = 64 * r + 1 + s.tr_lo, jhi = 64 * r + 64 + s.tr_hi;   // the columns block r ran
-        // column j's words: DG at tr[off0 + j * stride], UP TB words on (an offset, not a
-        // pointer: before j is added it may lie ahead of the array)
-        const std::ptrdiff_t off0 = static_cast<std::ptrdiff_t>(s.tr_base[g])
-            + (static_cast<std::ptrdiff_t>(l) - static_cast<std::ptrdiff_t>(s.tr_t0[g])) * stride + static_cast<std::ptrdiff_t>(l);
-        const int ilo = static_cast<int>(64 * r);       // the block's rows are ilo + 1 .. ilo + 64
-        while (i > ilo && j > 0) {
-            if (j < jlo || j > jhi) return false;
-            const std::uint64_t* const q = tr + (off0 + static_cast<std::ptrdiff_t>(j) * stride);
-            const int bit = (i - 1) & 63;
-            if ((q[0] >> bit) & 1) { h[--pos] = 0; --i; --j; }
-            else if ((q[TB] >> bit) & 1) { h[--pos] = 1; --i; }
-            else { h[--pos] = 2; --j; }
+        // the run of matches ending at (i, j)
+        while (i >= 8 && j >= 8) {
+            std::uint64_t wa, wb;
+            std::memcpy(&wa, a + i - 8, 8); std::memcpy(&wb, b + j - 8, 8);
+            const std::uint64_t x = wa ^ wb;
+            if (x == 0) { i -= 8; j -= 8; pos -= 8; continue; }
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+            const int k = __builtin_ctzll(x) >> 3;      // the last residue is the lowest byte
+#else
+            const int k = __builtin_clzll(x) >> 3;      // the last residue is the highest byte
+#endif
+            i -= k; j -= k; pos -= static_cast<std::size_t>(k);
+            break;
         }
+        while (i > 0 && j > 0 && a[i - 1] == b[j - 1]) { --i; --j; --pos; }
+        if (i == 0 || j == 0) break;
+        // a mismatch: the trace decides
+        const long long r = (i - 1) >> 6;
+        if (r != rc) {
+            rc = r;
+            const std::size_t g = static_cast<std::size_t>(r) / TB, l = static_cast<std::size_t>(r) - g * TB;
+            jlo = 64 * r + 1 + s.tr_lo; jhi = 64 * r + 64 + s.tr_hi;   // the columns block r ran
+            // column j's words: DG at tr[off0 + j * stride], UP TB words on (an offset, not a
+            // pointer: before j is added it may lie ahead of the array)
+            off0 = static_cast<std::ptrdiff_t>(s.tr_base[g])
+                 + (static_cast<std::ptrdiff_t>(l) - static_cast<std::ptrdiff_t>(s.tr_t0[g])) * stride + static_cast<std::ptrdiff_t>(l);
+        }
+        if (j < jlo || j > jhi) return false;
+        const std::uint64_t* const q = tr + (off0 + static_cast<std::ptrdiff_t>(j) * stride);
+        const int bit = (i - 1) & 63;
+        if ((q[0] >> bit) & 1) { --pos; --i; --j; }
+        else if ((q[TB] >> bit) & 1) { h[--pos] = 1; --i; }
+        else { h[--pos] = 2; --j; }
     }
     for (; i > 0; --i) h[--pos] = 1;
     for (; j > 0; --j) h[--pos] = 2;
@@ -254,7 +282,7 @@ inline long long bitpar_distance(BitparScratch& s, const unsigned char* a, int m
             const int wt = static_cast<int>(std::min<long long>((d - aD + 1) / 2, wcap));
             ok = pass(s, m, n, wt, blocks, 1) == d;
         }
-        ok = ok && bitpar_walk(s, m, n, *hops);
+        ok = ok && bitpar_walk(s, a, m, b, n, *hops);
         if (walked) *walked = ok;
     }
     return d;
