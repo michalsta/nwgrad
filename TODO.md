@@ -819,3 +819,11 @@ several threads.
   (1) soft caps: verify `perf/neon-soft-caps` (7 MiB / 13 MiB / 165000 cells) on spot,
   with an 8-thread sweep (4 efficiency cores, never measured); (2) the int32-row score
   caps' four-thread sweep; (3) hard affine Local with several threads past L300.
+
+## Soft caps after the pooled scratch (2026-12-31)
+
+- Re-sweep the AVX2 soft caps at several threads (`soft_kb`, `soft_linear_cells`,
+  `kSoftLinearCellsAvx2Smt`): they were measured while the shared soft pass faulted its
+  scratch in on every call (AGENTS.md, "The shared soft pass's scratch is pooled"), so
+  their crossovers are probably too low. The other levels' soft caps likewise.
+

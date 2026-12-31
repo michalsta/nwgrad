@@ -6030,6 +6030,52 @@ nothing was folded. Cycles at L300 were within the run-to-run noise (±5 % at lo
   is set by the same guard; the M1's denormal handling is in hardware, so the gain there
   may be small), AVX2/AVX-512 hosts.
 
+### The shared soft pass's scratch is pooled (branch `perf/soft-scratch`, 2026-12-31)
+
+**Found** by asking why the shared soft pass stopped scaling with threads (256 DNA pairs
+L150, double Global affine, nighthaven: 14.6 ms at 1 thread, 6.7 at 3, 9.4 at 6, where
+the own fills went 19.8 / 6.6 / 3.6). `getrusage` around the calls answered: the shared
+arm took ~740 minor page faults a thread a call and 4-8 ms of system time a call at 6
+threads; the own fills none. Each worker's `SoftGroup` (the forward tables of W lanes and
+the rolling rows, `inter_soft_scratch`) was a local of the worker lambda, so it was
+allocated in every call, and from ~L125 a group's scratch is past the allocator's mmap
+threshold: fresh pages each call, first-touched by every worker at once, which
+serializes in the kernel (user time doubled too, 21 -> 47 ms a call: the workers wait
+on each other's faults). At L100 uniform it stayed under the threshold and showed nothing,
+which is why no sweep had seen it; with lengths +-30 % the longest group crosses it.
+The same story as the per-call `Work` of 2026-10-27 ("pooled worker buffers"), which
+had missed this one buffer.
+
+**Fix:** `Work::sgd` / `Work::sgf`, leased with the Work from the pool
+(`score_and_grad_inter_`'s worker takes references). Nothing else changes; results are
+the same bits (the kernel never read the scratch before writing it: one worker already
+reused it from group to group).
+
+**Measured** (nighthaven AVX2, two builds, main `97b31a3` and the branch, alternated;
+256 pairs, affine Global soft, `p_softpf2.py` / `p_softscale2.py`; ms a call):
+
+| batch | threads | main | pooled | | minor faults a call, main -> pooled |
+|---|---|---|---|---|---|
+| DNA L125 double | 1 / 3 / 6 | 9.65 / 3.92 / 2.59 | 9.22 / 3.38 / 1.95 | 1.05 / 1.16 / 1.33 | 519 / 1557 / 3114 -> 0 |
+| DNA L125 +-2 % double | 6 | 4.17 | 2.17 | 1.92 | 3216 -> 0 |
+| DNA L150 +-2 % double | 1 / 3 / 6 | 14.56 / 6.85 / 9.80 | 13.87 / 5.80 / 3.54 | 1.05 / 1.18 / 2.77 | 759 / 2220 / 4436 -> 0 |
+| DNA L100 +-30 % double | 6 | 2.57 | 1.39 | 1.85 | 210-495 -> 0 |
+| DNA L100 double (under the threshold) | 1 / 3 / 6 | 5.74 / 2.37 / 1.37 | 6.15 / 2.50 / 1.24 | noise | 0 -> 0 |
+
+Over the wider table (DNA and protein, L75-L225 and three mixed-length batches, double
+and float32; the cells whose plan shares): geomean main / pooled 1.040 at 1 thread (40
+cells, 0.99-1.22), 1.085 at 3 (28, 0.99-1.31), **1.658 at 6** (28, 0.97-3.48). Shared /
+own at 6 threads went from 0.44-2.69 (16 of 28 cells over 1.3) to 0.42-1.07 (none over
+1.07).
+
+**Follow-up, not done.** The AVX2 soft caps of 2026-12-30 (`soft_kb` 3584 KiB,
+`soft_linear_cells` 46000 at several threads) were measured WITH this defect, whose cost
+grew with the group's size: their crossovers are probably too low now (at L150, the last
+length the affine cap shares at 6 threads, the shared pass now reads 0.77-0.99 of the own
+fills for DNA, 0.90-1.07 protein). Re-sweep. The streaming `align()` keeps every buffer
+per call by design (its soft scratch too). Other levels untimed; the defect is the
+allocator's, not the level's.
+
 ### Glocal mode (branch `feat/glocal`, 2026-11-01)
 
 **What.** `AlignMode::Glocal`, `mode="glocal"`: global in A, local in B -- "A within B".

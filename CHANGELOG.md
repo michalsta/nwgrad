@@ -232,6 +232,11 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   residues (was 2300), so `SeqPairBatchInt16` accepts them, and int32 / int64 problems of
   those lengths run in int16 lanes: paths and hard gradients 2.2-3.4x faster, Global
   scores 1.11-1.18x (AVX2).  Results are unchanged.
+- Soft batches at several threads: the shared soft pass no longer allocates its scratch
+  in every call. From about 125 residues a pair it took fresh pages each call, faulted
+  in by every thread at once: at 6 threads (AVX2) 256 DNA pairs of 150 residues went
+  from 9.8 to 3.5 ms a call, mixed lengths around 100 from 2.6 to 1.4; 1.66x in the
+  geometric mean over 28 kinds of batch, 1.04x at one thread. Results are unchanged.
 - Protein score-only batches of 40-100 residues take the shared kernel again (BLOSUM-class
   parameters, any integer or float type): 1.2-1.5x at 60 residues on AVX2, up to 1.9x at
   40 residues on SSE4. Protein Local alignments with paths or gradients keep the shared
