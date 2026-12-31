@@ -3151,7 +3151,8 @@ private:
         pmax = std::max(pmax, omax);
         const double thr = static_cast<double>(std::min<size_t>(static_cast<size_t>(s_.n_threads), pairs + other.size()));
         return inter_few_groups(gc, gmax, oc, omax, pmax, thr,
-                                inter_few_groups_f(static_cast<size_t>(alpha_->size()), gc / static_cast<double>(pairs), rows));
+                                inter_few_groups_f(static_cast<size_t>(alpha_->size()), gc / static_cast<double>(pairs), rows,
+                                                   GM == GapModel::Linear));
     }
     // InterScoreGate::few: a score-only pass of `pairs` pairs has under two groups a thread.
     bool few_pass_(bool rows, size_t pairs, size_t W) const noexcept {

@@ -146,8 +146,9 @@ def test_hyperthreads_shrink_the_byte_budget():
     # under 9/16) still shares; an override is taken as given.
     rng = np.random.default_rng(7)
 
-    def plan(L, n_threads):
-        A = ["".join(rng.choice(list(AA), L)) for _ in range(64)]
+    def plan(L, n_threads, n=64):
+        one = "".join(rng.choice(list(AA), L))
+        A = [one] * n
         return nwgrad.SeqPairBatch(A, A, _params(), n_threads=n_threads,
                                    traceback="pointers")._inter_plan()[:2]
 
@@ -157,10 +158,14 @@ def test_hyperthreads_shrink_the_byte_budget():
         mid = (lo + hi) // 2
         lo, hi = (mid, hi) if plan(mid, 2) == [64, 0] else (lo, mid)
     many = 4 * (os.cpu_count() or 1)
-    assert plan(lo, many) == [0, 64]
-    assert plan(int(0.7 * lo), many) == [64, 0]
+    # Two groups a thread and more, so that the byte budget alone decides (with fewer
+    # groups than threads the pairs run their own fills whatever the budget:
+    # test_few_groups.py).  float32 lanes: at most 16.
+    n = 2 * many * 16
+    assert plan(lo, many, n) == [0, n]
+    assert plan(int(0.7 * lo), many, n) == [n, 0]
     _tuning.set_gate("inter_group_bytes", 10**9)
-    assert plan(lo, many) == [64, 0]
+    assert plan(lo, many, n) == [n, 0]
 
 
 def test_dna_alone_keeps_a_wider_byte_budget():
