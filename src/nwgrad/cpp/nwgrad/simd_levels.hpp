@@ -1723,10 +1723,10 @@ inline constexpr GateLevelCaps kGateCapsSse    { {       6600,     1700,      20
 // Local affine L60 1.16, L80 0.91.  The caps had all been 1900 cells (L43): the default ran at
 // 0.67-0.80 of the groups at L40-L60, and an int64 batch with narrow parameters at 0.49-0.63
 // at L60-L100 (its groups take the byte-table lookup: 9500 Mcell/s against 6200).
-inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20000,     3072,      12288,       4700,     220000, kGateNoCap,      31000,      10300,      31000,      31000,          0, 600, 300 },   // float32 (band: 2026-12-24, below)
+inline constexpr GateLevelCaps kGateCapsAvx2   { {      75560,     8180,      50450,     3072,      12288,       4700,     220000, kGateNoCap,     110000,      18270,      75560,     110000,          0, 600, 300 },   // float32 (band: 2026-12-24, below; gather caps: 2026-12-31, "profile by letter")
                                                  {       6600,     1700,      20000,     3072,      12288,       1900, kGateNoCap, kGateNoCap,       6600,       6600,       6600,       6600,      30000, 350,   0 },   // double (small_glob_lin, band: 2026-12-24)
-                                                 {      10300,     3800,       4000,     1280,       1536,     262144,    1000000, kGateNoCap,      10300,       3800,      10300,      10300,     600000, 0, 0, 600000 },   // int16 (2026-12-16, below; score_*: 2026-12-30, "protein score-only")
-                                                 {       1700,     3800,       4000,     2560,       2048,       5000,       8000, kGateNoCap,       1700,       3800,       1700,       1700,      14000, 0, 0, 8000 },   // int32 (small_*: 2026-12-27, below)
+                                                 {      30350,    30350,      75560,     1280,       1536,     262144,    1000000, kGateNoCap,      30350,      30350,      30350,      30350,     600000, 0, 0, 600000 },   // int16 (2026-12-16, below; gather caps: 2026-12-31, "profile by letter")
+                                                 {      12220,    12220,      75560,     2560,      12288,       5000,       8000, kGateNoCap,      18270,      30350,      12220,      18270,      14000, 0, 0, 8000 },   // int32 (small_*: 2026-12-27, below; gather caps, group_kb_1: 2026-12-31, "profile by letter")
                                                  {       3800,     1700,       2500,     3072,      12288,       2800,       1900, kGateNoCap,       3800,       1700,       3800,       3800 },
                                                  3584, 20480, 46000,   // soft: 2026-12-30, "kSoftLinearCellsAvx2One" below
                                                  { 1000, 2000, 0, 5000 }, { 0, 0, 0, 0 }, 16384, 125000 };
@@ -1942,11 +1942,24 @@ inline constexpr GateLevelCaps kGateCapsSse4 = [] {
     // 0.93-0.99 at L400-L700 on Piledriver (nighthaven 1.02-1.05) -> linear 130000 (~L360).
     // m x L with m <= 48 loses from 500 columns under either cap (0.81-0.92), as before.
     c.i16.score_small_local_lin = 130000;
-    c.i16.score_affine = c.i16.score_affine_g = c.i16.score_affine_1 = c.i16.score_affine_g1 = 14700;
-    c.i16.score_linear = c.i16.score_linear_g = 3800;
+    // (those two caps, 14700 and 3800, were re-set on 2026-12-31: at the lambda's end)
     // float32 Global over <= 8 letters (2026-12-24, below): the own striped kernels win
     // without the band here, related and unrelated pairs alike.
     c.f32.score_small_global = 70000; c.f32_small_global_lin = 8000;
+    // Alphabets over 8 letters, re-set 2026-12-31 after the shared kernels' profile went
+    // letter by letter ("The per-lane profile, letter by letter" in AGENTS.md has the sweep:
+    // nighthaven forced to sse4 and wloczykij, every cap off / own fill, +-10 % lengths, real
+    // float32, int16 lanes, int32 lanes too wide to narrow).  Each cap sits between the last
+    // length where the shared kernel won by 5 % at both thread counts on BOTH hosts and the
+    // next; where the hosts differ the nearer crossover is taken (Piledriver's own int
+    // kernels cross 1-2 lengths sooner).  linear_gather had never been swept past its old
+    // value: the override could only lower it.
+    c.f32.score_affine = c.f32.score_affine_1 = 50450; c.f32.score_affine_g = c.f32.score_affine_g1 = 110000;
+    c.f32.score_linear = 4330; c.f32.score_linear_g = 12220; c.f32.linear_gather = 50450;
+    c.i16.score_affine = c.i16.score_affine_g = c.i16.score_affine_1 = c.i16.score_affine_g1 = 50450;
+    c.i16.score_linear = c.i16.score_linear_g = 18270; c.i16.linear_gather = 200000;
+    c.i32.score_affine = c.i32.score_affine_g = c.i32.score_affine_1 = c.i32.score_affine_g1 = 30350;
+    c.i32.score_linear = c.i32.score_linear_g = 8180;
     return c;
 }();
 inline constexpr GateLevelCaps kGateCapsSse2 = [] {
