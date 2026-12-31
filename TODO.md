@@ -819,3 +819,12 @@ several threads.
   (1) soft caps: verify `perf/neon-soft-caps` (7 MiB / 13 MiB / 165000 cells) on spot,
   with an 8-thread sweep (4 efficiency cores, never measured); (2) the int32-row score
   caps' four-thread sweep; (3) hard affine Local with several threads past L300.
+
+## Few groups for the threads (2026-12-31)
+
+- The streaming `align()` has no few-groups rule (its groups are built per call in
+  `stream_inter_loop_`): a small streaming batch at several threads still runs as a few
+  shared groups.
+- The rule's f (shared / own speed) is four guessed numbers (`inter_few_groups_f`);
+  AVX-512 and NEON untimed.
+

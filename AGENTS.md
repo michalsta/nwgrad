@@ -3633,6 +3633,68 @@ with stored paths), branch / main at L60 / L100 / L200 / L400 / L1000: int32 Glo
 gate off 0.99-1.01 in every cell.  Without stored paths (5 rounds): 0.59-0.84 Global,
 0.71-0.97 Local.  AVX-512, NEON and the targets' sse4 (skynet / wloczykij): not yet timed.
 
+### Few groups for the threads (branch `perf/few-groups`, 2026-12-31)
+
+**Found** while checking a note that 12 short pairs at six threads had got slower: a shared
+group is ONE task, so a batch with fewer groups than threads leaves cores idle, where
+its pairs' own fills, a task each, use them all. Small batches at several threads (the
+default thread count is the core count) lost 1.4-4x: nighthaven AVX2, 6 threads, default
+routing / own fills, us a call: 16 DNA L100 pairs 27 / 9 (score and hard alike), 16 DNA
+L200 pairs score-only 81 / 20, 16 protein L100 pairs 38-61 / 12-19, 32 pairs 45-68 /
+19-34, 64 pairs 1.2-1.7x. Every gate had been swept with full batches.
+
+**The rule** (`BatchEngine::few_groups_`, `inter_few_groups` in simd_levels.hpp), applied
+when a plan is built (`ensure_plan_`: table and rows plans, narrow groups included) and
+after the int8 regrouping (`ensure_plan8_`, whose 32-64 lanes make fewer groups still):
+compare the two schedules' call times in own-fill cells -- the larger of (work / threads)
+and the largest task, since the workers take tasks dynamically -- with a group's work
+its cells / f, f the shared fill's speed over the own fills'. If the own fills win by
+10 % AND save at least 20000 cells (~10-20 us: waking threads costs a few us, and 16
+miRNA pairs score in 2 us as one group against 6 us as six tasks), every group of the plan
+is dissolved into own fills; in `ensure_plan8_` the int8 groups are dropped and the base
+plan stands. A plan with two groups a thread or more is never touched. f is a guess per
+kind of batch (the numbers and where they come from are at `inter_few_groups_f`): 1.2
+over 8 letters; 1.5 up to 8 letters, 4 / 2.3 (score-only / tables) for pairs of up to
+4000 cells, 6 for score-only linear gaps. Besides: in a score-only pass with under two
+groups a thread, a group the score gate REFUSES is cut into a task a pair
+(`InterScoreGate::few`): whole, it ran its pairs' own fills in a row in one task (64 DNA
+L200 pairs, 4 tasks: 95 us against 65).
+- Results do not change (own and shared fills agree bit for bit on the hard path; the
+  soft path within its tolerance, as between fills always).
+- Off: `NWGRAD_FEW_GROUPS=0`, one thread, and under any `inter_min_fill` override -- the
+  test suite sets that gate to 0 so that its small batches run the shared kernels, and
+  they must keep doing so. `_inter_plan()` shows the outcome.
+- The plan's cache key now holds `n_threads` for the table plans too.
+
+**Measured** (nighthaven AVX2, one binary, the rule on / off by the environment, separate
+processes; `p_small.py`: DNA and protein, L50-L300, 8-512 pairs, int16 and float32,
+score-only and hard, affine Local; `p_small3.py`: soft float32 / double, int16 glocal
+linear score, int32 Global hard, float32 paths, banded; miRNA, DNA L100 / L200, protein
+L60 / L100, a mixed batch). Time off / on, geometric mean over the calls of 15 us and more:
+
+| | cells | geomean | best | calls over 1.3x the better arm: off -> on |
+|---|---|---|---|---|
+| p_small, 6 threads | 167 | 1.166 | 3.86 | 32 -> 6 |
+| p_small3, 6 threads | 178 | 1.083 | 3.18 | 34 -> 14 |
+| p_small3, 12 threads | 182 | 1.059 | 3.22 | 41 -> 20 |
+| p_small3, 3 threads | 184 | 1.039 | 2.20 | 17 -> 9 |
+
+Scores equal in all 840 cells. The cells that read slower with the rule on (to 0.67) had
+the same plan either way: re-run alternately, with the plans printed, they agree to 1-2 us
+(launch-to-launch noise of 20-70 us calls). What is left over 1.3x is mostly the soft
+path, where the shared pass loses to own fills for reasons that are not this rule's
+(below), and protein L100 score-only at 64-128 pairs (the score gather cap's business).
+
+**Not done.**
+- The streaming `align()` builds its groups per call (`stream_inter_loop_`) and has no
+  such rule; neither have the band groups beyond what they inherit from `plan_`.
+- f is four numbers. A wrong f only moves the batch size at which the rule lets go; the
+  call-time comparison would take a measured f per kernel if one were kept.
+- All or nothing: a plan with one huge group and many small ones dissolves all of them
+  or none (the `big` cut handles the huge one in score-only plans).
+- AVX2 only was timed. The rule is not level-keyed; wider lanes (AVX-512: 16-64) make
+  fewer groups, so it should matter more there, and NEON / SSE (2-8 lanes) less.
+
 ### The gates after 0.8.0: stale int16 budgets, serial groups, the Scores fill (branch `perf/gates-catchup`, 2026-12-16)
 
 **Found** by re-running, on 0.8.0 (`2834185`), the fleet cells a competitor still won
