@@ -1933,7 +1933,15 @@ inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8
 // SSE2 keeps "never" (unmeasured).
 inline constexpr GateLevelCaps kGateCapsSse4 = [] {
     GateLevelCaps c = kGateCapsSse;
-    c.i16.score_small_local = 41000; c.i16.score_small_global = 41000;
+    c.i16.score_small_local = 262144; c.i16.score_small_global = 41000;
+    // Local re-set 2026-12-31 with the ragged mask past the shortest lane only (it had cost
+    // the shared kernel 1.14-1.66x on +-10 % lengths here): wloczykij (Piledriver) and
+    // nighthaven forced to sse4, shared / own: affine squares 1.25 / 1.11 / 1.09 / 1.07 and
+    // 1.15 / 1.08 / 1.06 / 1.06 at L200 / 300 / 400 / 500, mixed and L/2..2L batches 1.00-1.18;
+    // linear squares 1.20 / 1.07 / 1.08 / 1.06 and 1.30 / 1.20 / 1.15 / 1.13, but mixed batches
+    // 0.93-0.99 at L400-L700 on Piledriver (nighthaven 1.02-1.05) -> linear 130000 (~L360).
+    // m x L with m <= 48 loses from 500 columns under either cap (0.81-0.92), as before.
+    c.i16.score_small_local_lin = 130000;
     c.i16.score_affine = c.i16.score_affine_g = c.i16.score_affine_1 = c.i16.score_affine_g1 = 14700;
     c.i16.score_linear = c.i16.score_linear_g = 3800;
     // float32 Global over <= 8 letters (2026-12-24, below): the own striped kernels win
