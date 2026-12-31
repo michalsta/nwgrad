@@ -7812,6 +7812,16 @@ TSan (cudak, gcc, `[pool]`: 37 assertions, 5 cases).
 import and all of the above holds there. Declaring it would need the `BatchTouch`
 argument redone (it reads `g_heavy` "under the GIL") and every unguarded member looked at.
 
+**Interpreter exit.** A daemon thread that is inside a released call when the
+interpreter finalizes would ask for the GIL back afterwards, and CPython before 3.14 ends
+such a thread with `pthread_exit`: a forced unwind through our frames, which aborts the
+process (CI, ARM64, Python 3.11: `test_interpreter_exit_does_not_hang[daemon_thread]`,
+child exited -6; not reproduced on x86 under 3.13, 6 runs of 6). So every release in the
+bindings is a `GilRelease` (py_exports.cpp), not `nb::gil_scoped_release`: on CPython
+< 3.14 its destructor checks `Py_IsFinalizing()` and parks the thread for good instead
+of taking the GIL (3.14 itself hangs such a thread). The k-best iterator's four releases
+had the same exposure before this branch and take the same guard.
+
 **Measured** (nighthaven, one binary, the switch, interleaved; `p_gil2.py`):
 - Cost of a released call: **+55 ns** (the GIL out and in, the slot's mutex twice).
   `score_and_grad` on one 22 x 50 pair 942 -> 996 ns (1.06; int16 score-only 617 -> 672,
