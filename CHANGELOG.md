@@ -227,6 +227,14 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - **Windows** (below), including building from source with MinGW-w64.
 
 ### Performance
+- float32 / double score-only batches of DNA-sized alphabets with non-integral parameters,
+  Local and Glocal: whether a pair runs the shared kernel is now decided by the length of
+  B rather than by the cell count, and Glocal no longer borrows Global's thresholds. A
+  short query scanned along long targets (22-200 x 700-3000, Glocal) is 1.2-1.5x faster on
+  AVX2, mid-sized Local pairs (up to 300 columns) 1.1-1.7x; SSE4 / SSE2 likewise.
+- float32 Global score-only batches whose two sequences differ in length by more than 2x
+  (no band can serve them) stay on the shared kernel at any size: 1.15-1.75x faster past
+  220000 cells on AVX2.
 - Long rows in the float score-only kernel, the integer one and the exact (`"grid"`)
   traceback: the kernels keep one set of rolling rows instead of two, so their working set
   leaves the L1 cache at about twice the length. AVX2, one thread: float32 affine

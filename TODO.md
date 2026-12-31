@@ -862,7 +862,11 @@ several threads.
 
 - **Rolling rows in place, the rest** (after `perf/score-rows`, 2026-12-31): the Hirschberg
   sweeps / scans and the three-state score kernel still swap two row sets; the integer D/X
-  rolled form (AArch64) too -- time it on the M1 (128 KB L1D: ledge near L5000). And the
-  Local / Glocal small-alphabet float score caps are stale on AVX2 (sweep of 2026-12-31: 77
-  of 384 cells below 0.93 of the better arm; Glocal borrows Global's caps; a row-length cap
-  fits better than cells): re-derive them against the in-place kernel.
+  rolled form (AArch64) too -- time it on the M1 (128 KB L1D: ledge near L5000). (The float score caps: done,
+  `perf/score-row-caps`.)
+- **Score gate, the integer lanes by shape** (2026-12-31): int16 / int32 small-alphabet
+  score caps were measured on L x L and 22 x L like the float ones were.  One sign that
+  they are stale too: float batches with integral parameters (which run int16 groups),
+  Local, 200 x 500-1000: the shared kernel wins 1.1-1.4x and the default takes the own
+  fill.  Sweep int16 / int32 over 22 / 48 / 100 / 200 x L and fit a row-length rule as for
+  the float lanes (`score_row_cap`).  And AVX-512 / NEON for both.

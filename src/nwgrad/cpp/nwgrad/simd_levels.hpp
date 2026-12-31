@@ -2092,9 +2092,104 @@ template <class T>
 inline bool score_short_rows(int M, bool affine, bool local, int level) noexcept {
     return local && !affine && sizeof(T) == 2 && M <= kScoreShortRowsLinear && score_short_rows_level(level);
 }
+// FLOATING lanes, alphabets <= 8, Local and Glocal, score only: a cap on the ROW LENGTH
+// (len B), not on the cells.  The shared kernel's speed does not depend on the shape
+// (float32 affine Local ~3300-4200 Mcell/s at any m x n on AVX2); the own kernel's is a
+// function of its striped row, len B, alone (per-row costs: the profile row, the carry
+// across lanes, lazy-F) -- 1650 Mcell/s at 50 columns, 5000 at 1500 -- so the crossover is
+// a column count whatever the rows, and a cell cap put 22 x 1000 and 150 x 150 on the same
+// side.  It also gave Glocal Global's caps (the gate knew Local or not), whose own fill is
+// the adaptive band's.  nighthaven (AVX2), 2026-12-31, the in-place own kernels, DNA with
+// non-integral parameters, shapes L x L and 22 / 48 / 100 / 200 x L, L 50-3000, 1 and 6
+// threads, 40 M-cell calls (864 cells): the cell caps ran 199 of them under 0.93 of the
+// better arm (worst 0.57: double affine Glocal, 78 of its 108); with the caps below 4 (worst
+// 0.85, float32 affine Glocal at L x L 500, where the shared kernel still wins).  Shared
+// wins up to (columns): float32 affine Local 300 (L x L: 150), Glocal 300-700; linear Local
+// 100, Glocal 200-300; double affine Local 70, Glocal 100-150; linear Local 50, Glocal
+// 150-200.  The second number is a cell cap beside it, where L x L pairs cross earlier than
+// short-A ones.  AVX2 and SSE (below); AVX-512 and NEON keep their cell caps (unmeasured).  An
+// inter_score_small_cells override decides alone, as everywhere.  Float batches with
+// INTEGRAL parameters do not get here past a few thousand cells (float_rows_own_).
+struct GateRowCap { int n; size_t cells; };   // n 0: no row rule
+// A scoped type, so that a call site still passing `AM == AlignMode::Local` does not compile
+// (as a bool it would read Glocal as Global).
+enum class ScoreGateMode : unsigned char { Global = 0, Local = 1, Glocal = 2 };
 template <class T>
-inline bool inter_score_ok(size_t nalpha, int M, int n, bool affine, bool local, bool single, int level) noexcept {
+inline GateRowCap score_row_cap(ScoreGateMode mode, bool affine, int level) noexcept {
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    if (std::is_floating_point_v<T> && mode != ScoreGateMode::Global && level == static_cast<int>(SimdLevel::Avx2)) {
+        const bool local = mode == ScoreGateMode::Local;
+        if constexpr (sizeof(T) == 4)
+            return local ? (affine ? GateRowCap{400, 80000} : GateRowCap{125, SIZE_MAX})
+                         : (affine ? GateRowCap{400, SIZE_MAX} : GateRowCap{250, SIZE_MAX});
+        else
+            return local ? (affine ? GateRowCap{85, SIZE_MAX} : GateRowCap{60, SIZE_MAX})
+                         : (affine ? GateRowCap{125, SIZE_MAX} : GateRowCap{175, 20000});
+    }
+    // SSE (both levels): one table fitted jointly to nighthaven forced to sse4 and to sse2 and
+    // to wloczykij (Piledriver), which want different caps where noted (704 cells a sweep;
+    // cells under 0.93 of the better arm, before -> with the rule: 51 -> 7, 105 -> 20, 67 ->
+    // 22).  float32 affine Glocal is the one compromise: Piledriver's shared kernel wins there
+    // at every length (7 -> 12 of its 88), nighthaven's loses from 300 columns (18 -> 2; at
+    // sse2 43 -> 6).  double keeps its cell caps but for affine Glocal.
+    if (std::is_floating_point_v<T> && mode != ScoreGateMode::Global &&
+        (level == static_cast<int>(SimdLevel::Baseline) || level == static_cast<int>(SimdLevel::Sse4))) {
+        const bool local = mode == ScoreGateMode::Local;
+        if constexpr (sizeof(T) == 4)
+            return local ? (affine ? GateRowCap{250, 20000} : GateRowCap{85, 6000})
+                         : (affine ? GateRowCap{400, SIZE_MAX} : GateRowCap{250, 30000});
+        else
+            return (!local && affine) ? GateRowCap{125, 6000} : GateRowCap{0, 0};
+    }
+#endif
+    (void)mode; (void)affine; (void)level;
+    return GateRowCap{0, 0};
+}
+// Floating lanes, GLOBAL, small alphabets, a WIDE shape (one side over twice the other):
+// caps of their own.  The Global cell caps are where the pair's own fill starts to win on
+// pairs about as long as wide, and it wins there by the adaptive band; a pair whose length
+// difference is over half its longer side has no band to take (its diagonals would cover
+// over half the table: band_max_pct) and runs its own score kernel, lazy-F crossing every
+// lane on rows far right of the diagonal.  nighthaven (AVX2), 2026-12-31, non-integral
+// parameters, 22 / 48 / 100 / 200 x L, L 50-5000, 1 and 6 threads, own / shared speed:
+//   float32 affine: 0.24-0.86 in EVERY cell (shared 4800-5000 Mcell/s at any size, own
+//     3000-3600) -- shared at any size.  Past the 220000-cell cap these ran their own fill:
+//     48 x 5000 0.57, 100 x 5000 0.64-0.78, 200 x 2000 0.75, 200 x 5000 0.69-0.86.
+//   float32 linear: shared to ~40000 cells (22 x 1000 0.95, 100 x 300 0.92, 200 x 300 0.96;
+//     own from 100 x 500 1.06, 200 x 500 1.11-1.14, 48 x 1000 1.10-1.12); the cap was 200000.
+//   double affine: shared to ~45000 cells (48 x 500 0.99, 200 x 300 0.99; own 100 x 700 1.10,
+//     200 x 1000 1.16-1.20); at 5000 columns the two tie again (0.89-1.01).  Up to 32 rows
+//     shared at any size (22 x 100-5000: 0.68-0.99 at every length).
+//   double linear: shared to ~9000 cells (22 x 300 0.96; own 22 x 500 1.06, 48 x 300 1.08,
+//     48 x 1000 1.30).
+// band_score_own leaves a wide pair of these types to this gate.  AVX2 only.
+// Returns the cells up to which a wide pair shares: SIZE_MAX any size, 0 no rule.
+template <class T>
+inline size_t score_wide_cap(size_t nalpha, int M, int n, bool affine, int level) noexcept {
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    if (std::is_floating_point_v<T> && nalpha <= 8 && level == static_cast<int>(SimdLevel::Avx2) &&
+        2 * static_cast<long long>(std::min(M, n)) < static_cast<long long>(std::max(M, n))) {
+        if constexpr (sizeof(T) == 4) return affine ? SIZE_MAX : size_t(40000);
+        else                          return affine ? (std::min(M, n) <= 32 ? SIZE_MAX : size_t(45000)) : size_t(9000);
+    }
+#endif
+    (void)nalpha; (void)M; (void)n; (void)affine; (void)level;
+    return 0;
+}
+// Glocal takes Global's cell caps, as it did while the mode was a `local` flag, except under
+// the row rule above.
+template <class T>
+inline bool inter_score_ok(size_t nalpha, int M, int n, bool affine, ScoreGateMode mode, bool single, int level) noexcept {
+    const bool local = mode == ScoreGateMode::Local;
     if (nalpha <= 8 && gate_override(Gate::InterScoreSmallCells) < 0 && score_short_rows<T>(M, affine, local, level)) return true;
+    if (mode == ScoreGateMode::Global && gate_override(Gate::InterScoreSmallCells) < 0) {
+        const size_t wc = score_wide_cap<T>(nalpha, M, n, affine, level);
+        if (wc) return static_cast<size_t>(M + 1) * static_cast<size_t>(n + 1) <= wc;
+    }
+    if (nalpha <= 8 && mode != ScoreGateMode::Global && gate_override(Gate::InterScoreSmallCells) < 0) {
+        const GateRowCap rc = score_row_cap<T>(mode, affine, level);
+        if (rc.n) return n <= rc.n && static_cast<size_t>(M + 1) * static_cast<size_t>(n + 1) <= rc.cells;
+    }
     const GateTypeCaps& c = gate_caps(level).of<T>();
     const uint32_t aff = local ? (single ? c.score_affine_1 : c.score_affine)
                                : (single ? c.score_affine_g1 : c.score_affine_g);
@@ -2125,6 +2220,7 @@ inline bool band_score_own(size_t nalpha, size_t la, size_t lb, bool affine, int
     const uint32_t from = affine ? c.score_small_band : c.score_small_band_lin;
     const size_t mn = std::min(la, lb);
     if (from == 0 || mn < from) return false;
+    if (bm != 2 && score_wide_cap<T>(nalpha, static_cast<int>(la), static_cast<int>(lb), affine, level)) return false;   // no band to take
     return bm == 2 || mn >= static_cast<size_t>(band_min_len());
 }
 // The cell cap for a linear hard pair of T: over 8 letters the level's per-type gather

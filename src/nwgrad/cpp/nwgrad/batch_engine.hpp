@@ -222,8 +222,8 @@ struct InterKey { size_t len_b, len_a, i; };
 // The score-only gate of one plan pass (inter_score_ok at the pass's type; ok = nullptr:
 // no gate, the pass's score kernel does not run).
 struct InterScoreGate {
-    bool (*ok)(size_t, int, int, bool, bool, bool, int) noexcept;
-    size_t nalpha; bool affine, local, single; int level;
+    bool (*ok)(size_t, int, int, bool, ScoreGateMode, bool, int) noexcept;
+    size_t nalpha; bool affine; ScoreGateMode mode; bool single; int level;
     bool int8;   // an integer pass: a pair of both lengths <= 127 may join an int8 group
     size_t cut_cells;   // inter_plan_cut cuts a refused group of more cells than this (SIZE_MAX: none)
     size_t big_cells = SIZE_MAX;   // ... and a PASSING group of more cells than this: one thread's share
@@ -302,7 +302,7 @@ inline double inter_big_cut_shares() noexcept {
         for (size_t k = g; k < e; ++k)
             if ((gate.int8 && std::max(v[k].len_a, v[k].len_b) <= 127) ||
                 gate.ok(gate.nalpha, static_cast<int>(v[k].len_a), static_cast<int>(v[k].len_b), gate.affine,
-                        gate.local, gate.single, gate.level))
+                        gate.mode, gate.single, gate.level))
                 return false;
         return true;
     };
@@ -344,7 +344,7 @@ inline double inter_big_cut_shares() noexcept {
             if (!filled) { for (size_t k = g; k < e; ++k) left.push_back(old[k].i); return; }
             size_t M = 0, n = 0;
             for (size_t k = g; k < e; ++k) { M = std::max(M, old[k].len_a); n = std::max(n, old[k].len_b); }
-            if (!gate.ok(gate.nalpha, static_cast<int>(M), static_cast<int>(n), gate.affine, gate.local,
+            if (!gate.ok(gate.nalpha, static_cast<int>(M), static_cast<int>(n), gate.affine, gate.mode,
                          gate.single, gate.level)) {
                 // ... or, whatever its share, from 2^18 cells a pair: there a task a pair is the
                 // faster schedule even with many groups (nighthaven AVX2, 300 pairs of L1000 at
@@ -1425,7 +1425,7 @@ private:
                 for (size_t i = 0; i < N; ++i) cells += (problems[i].seq_a.size() + 1) * (problems[i].seq_b.size() + 1);
                 const size_t na = static_cast<size_t>(params.matrix.size());
                 const bool big_ok = gate_override(na <= 8 ? Gate::InterScoreSmallCells : Gate::InterScoreGatherCells) < 0;
-                gate = InterScoreGate{&inter_score_ok<T>, na, GM == GapModel::Affine, AM == AlignMode::Local, false,
+                gate = InterScoreGate{&inter_score_ok<T>, na, GM == GapModel::Affine, score_gate_mode_(), false,
                                       K.level, false, cells / (2 * static_cast<size_t>(s_.n_threads)),
                                       big_ok ? cells / static_cast<size_t>(s_.n_threads) : SIZE_MAX};
             }
@@ -1544,7 +1544,7 @@ private:
             }
             if constexpr (AB == AlignBand::Full) {
                 if (grad_mode_ == GradMode::None && has_inter_score_(K)) {
-                    if (!inter_score_ok<T>(na, M, n, GM == GapModel::Affine, AM == AlignMode::Local, s_.n_threads == 1, K.level)) {   // short pairs only
+                    if (!inter_score_ok<T>(na, M, n, GM == GapModel::Affine, score_gate_mode_(), s_.n_threads == 1, K.level)) {   // short pairs only
                         for (size_t l = 0; l < real; ++l) own(elig[s + l]);
                         continue;
                     }
@@ -1784,11 +1784,14 @@ private:
     // ... and the plan's two questions about such a pair (rows plans, alphabets over 8): may it
     // join an int16 group (only if NI's score gate would take it alone: a refused group runs
     // its pairs in a row on one worker), and, left out, does it run its own score.
+    static constexpr ScoreGateMode score_gate_mode_() noexcept {   // inter_score_ok's mode
+        return AM == AlignMode::Local ? ScoreGateMode::Local : AM == AlignMode::Glocal ? ScoreGateMode::Glocal : ScoreGateMode::Global;
+    }
     bool float_rows_narrow_ok_(size_t i, int nbackend, bool rows) const noexcept {
         if constexpr (kFloatNarrow) {
             if (!rows || alpha_->size() <= 8) return true;
             return inter_score_ok<NI>(alpha_->size(), static_cast<int>(len_a(i)), static_cast<int>(len_b(i)),
-                                      GM == GapModel::Affine, AM == AlignMode::Local, s_.n_threads == 1, nbackend);
+                                      GM == GapModel::Affine, score_gate_mode_(), s_.n_threads == 1, nbackend);
         } else { (void)i; (void)nbackend; (void)rows; return true; }
     }
     bool float_rows_own_(size_t i, int level, bool rows) const noexcept {
@@ -3755,7 +3758,7 @@ private:
             inter_sort_keys(nkeys);
             inter_plan_cut(nkeys, static_cast<size_t>(KN.template of<NI>().inter_w),
                            InterScoreGate{(rows && KN.template of<NI>().inter_score) ? &inter_score_ok<NI> : nullptr,
-                                          static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
+                                          static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, score_gate_mode_(),
                                           s_.n_threads == 1, P.nbackend, true, cut, big,
                                           few_pass_(rows, nkeys.size(), static_cast<size_t>(KN.template of<NI>().inter_w))},
                            P.nelig, P.ngroups, (own_narrows || (wide_rows_own && wide_from == 0)) ? P.other : rest, P.other);
@@ -3818,7 +3821,7 @@ private:
         inter_sort_keys(keys);
         inter_plan_cut(keys, static_cast<size_t>(inter_w_(K)),
                        InterScoreGate{(rows && has_inter_score_(K) && linear_fill_ok_(K)) ? &inter_score_ok<T> : nullptr,
-                                      static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
+                                      static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, score_gate_mode_(),
                                       s_.n_threads == 1, P.backend, nw_is_int<T>, cut, big,
                                       few_pass_(rows, keys.size(), static_cast<size_t>(inter_w_(K)))},
                        P.elig, P.groups, P.other, P.other);
@@ -4246,7 +4249,7 @@ private:
             NarrowLanes& L = w.nw.nl;
             InterJobT<NI> job;
             narrow_job_ids_(ids, real, W, L, job);
-            if (!inter_score_ok<NI>(alpha_->size(), L.M, L.n, GM == GapModel::Affine, AM == AlignMode::Local,
+            if (!inter_score_ok<NI>(alpha_->size(), L.M, L.n, GM == GapModel::Affine, score_gate_mode_(),
                                     s_.n_threads == 1, nbackend) ||
                 int8_own_(nbackend, L.nb.data(), static_cast<int>(real), L.M, w.full))   // rows the int8 tier takes
                 return false;
@@ -4365,7 +4368,7 @@ private:
                 }
                 // (int8_own_: a group of long rows the per-pair int8 tier would take; the
                 // int8 groups' pairs, <= 127 columns, are never that long)
-                if (!inter_score_ok<T>(alpha_->size(), M, n, GM == GapModel::Affine, AM == AlignMode::Local, s_.n_threads == 1, PL.backend) ||
+                if (!inter_score_ok<T>(alpha_->size(), M, n, GM == GapModel::Affine, score_gate_mode_(), s_.n_threads == 1, PL.backend) ||
                     int8_own_(PL.backend, nb.data(), static_cast<int>(real), M, w.full)) {   // short pairs only
                     for (size_t l = 0; l < real; ++l) own(ids[l]);
                     return;
@@ -4688,7 +4691,7 @@ private:
             ragged |= nb[l] != nb[0];
         }
         // the T kernel's own short-pair gate, at int16's caps (the int8 kernel's are unmeasured)
-        if (!inter_score_ok<int16_t>(alpha_->size(), M, n, GM == GapModel::Affine, AM == AlignMode::Local, s_.n_threads == 1, K.level)) {
+        if (!inter_score_ok<int16_t>(alpha_->size(), M, n, GM == GapModel::Affine, score_gate_mode_(), s_.n_threads == 1, K.level)) {
             for (size_t l = 0; l < real; ++l) own(ids[l]);
             return;
         }
