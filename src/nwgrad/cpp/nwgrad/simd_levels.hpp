@@ -1055,6 +1055,12 @@ inline std::atomic<int64_t>* band_gates() noexcept {
 // 8 threads (a game running beside it): DNA L1000 1.85-3.7x, protein 0.92-1.01 over
 // repeats (the probing worker; to be re-read on a quiet machine).  fuzz_band 500 batches
 // at neon, 0 differences.
+// NWGRAD_SOFT_F32_BACKOFF=0: a float32 soft batch forgets every float32 refusal at
+// set_params(), as before 2026-12-31 (BatchEngine::f32_backoff_; the A/B switch).
+inline bool soft_f32_backoff_on() noexcept {
+    static const bool v = [] { const char* e = std::getenv("NWGRAD_SOFT_F32_BACKOFF"); return !(e && e[0] == '0' && e[1] == 0); }();
+    return v;
+}
 inline constexpr int kBandModeDefault = 1;
 inline constexpr int kBandMinLenDefault = 300;
 inline constexpr int kBandMaxPctDefault = 50;

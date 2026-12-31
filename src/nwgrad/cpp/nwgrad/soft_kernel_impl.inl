@@ -616,6 +616,13 @@ NWGRAD_SP_FMA_FN static void soft_pair_linear_t(SoftPairJobT<SF>& J) noexcept {
         const double gh = sp_post(S[i] + Ti - ze, izr, bad);
         lossu += sp_loss(kSpTermsLinear, n, i > 0 ? S[i] - S[i - 1] : 0, kb, mf[i], mx, gh);
         if constexpr (kSpCountF) loss += lossp;
+        // The bound only grows (every term is >= 0): once it is past the tolerance the pair
+        // is refused whatever the remaining rows hold, so stop here.  float32 only: its
+        // refusals are routine (the pair reruns in double) and a refused pair otherwise paid
+        // the whole backward pass with the exact recount on every row.
+        if constexpr (std::is_same_v<SF, float>) {
+            if (!(loss + lossu * kSpMin<SF> <= SoftRange<SF>::tol)) { J.loss = loss + lossu * kSpMin<SF>; return; }
+        }
         if (i >= kmin) {
             g_ea += sa * ea * gh0;
             if constexpr (Tr) J.grow[4 * i + 1] = -(sa * ea * gh0);
@@ -962,6 +969,13 @@ NWGRAD_SP_FMA_FN static void soft_pair_affine_t(SoftPairJobT<SF>& J) noexcept {
         const double gh = sp_post(S[i] + Ti - ze, izr, bad);
         lossu += sp_loss(kSpTermsAffine, n, i > 0 ? S[i] - S[i - 1] : 0, kb, mf[i], mx, gh);
         if constexpr (kSpCountF) loss += lossp;
+        // The bound only grows (every term is >= 0): once it is past the tolerance the pair
+        // is refused whatever the remaining rows hold, so stop here.  float32 only: its
+        // refusals are routine (the pair reruns in double) and a refused pair otherwise paid
+        // the whole backward pass with the exact recount on every row.
+        if constexpr (std::is_same_v<SF, float>) {
+            if (!(loss + lossu * kSpMin<SF> <= SoftRange<SF>::tol)) { J.loss = loss + lossu * kSpMin<SF>; return; }
+        }
         g_eb += sx * gh0;
         g_ea += sy * gh0;
         if (i >= kmin) g_oa += so * oa * gh0;

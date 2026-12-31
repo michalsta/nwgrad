@@ -17,17 +17,11 @@
 
 The float32 classes run the scaled forward-backward in float32 (AGENTS.md "The float32
 soft path"; `soft_precision` switches a batch back to double). Left open:
-- An all-refusing batch (diffuse long linear pairs: the lost-mass bound rejects float32
-  for every pair) pays one float32 attempt per PAIR before its double pass. A stored
-  batch remembers the refusal per pair (`kF32Refused` beside `kStored`, 2026-11-01; it
-  replaced a batch-wide patience count that made results depend on thread timing,
-  AGENTS.md "The float32 soft path" item 6), so a repeated call pays nothing, but
-  `set_params`, `soft_temperature` and `soft_precision` clear the marks, and a training
-  loop calls `set_params` every step: there the attempt is paid for every refusing pair
-  every step (the old count paid ~n_threads attempts a call: 1.1-1.2x the double class
-  at 8 threads on the M1, 40 L1000 linear pairs). Keeping the marks across small
-  parameter moves (a criterion on how far the params moved, deterministic) would remove
-  it; unmeasured since the change.
+- (Done 2026-12-31, AGENTS.md "The float32 soft path" item 7: a float32 refusal is backed
+  off across `set_params` and a refused attempt stops early; a refusing batch's training
+  step went from 1.4-2.3x the double batch's to 1.02-1.08x.)  Left: the streaming
+  `align()` keeps nothing between calls and tries every pair every call; the inter-pair
+  soft pass has no early exit.
 - The per-pair float32 kernels at protein L100 on AVX2 are only level with double
   (0.9-1.0; the shared pass 0.8-0.9, L300 0.78-0.86): the double kernel is latency-bound
   there and float32's wider lanes buy little until the rows are long. Unprofiled.

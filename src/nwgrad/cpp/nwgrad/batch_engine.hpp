@@ -695,6 +695,7 @@ public:
                 "\" -> \"" + params.matrix.alphabet().symbols() + "\"); construct new pairs instead");
         check_sets_(params);
         params_ = own_params_(params);
+        if (soft_f32_() && soft_f32_backoff_on()) { f32_backoff_(); return; }
         for (auto& f : flags_) f &= static_cast<uint8_t>(~(kScore | kGrad | kStored | kF32Refused));
     }
 
@@ -1426,6 +1427,43 @@ private:
     };
     void forget_f32_refusals_() noexcept {
         for (auto& f : flags_) f &= static_cast<uint8_t>(~kF32Refused);
+        f32_back_.clear();
+    }
+    // set_params() of a float32 soft batch: clears what a params change invalidates, but a
+    // pair's float32 refusal is BACKED OFF, not forgotten.  New params usually refuse the
+    // same pairs (the bound is about how diffuse the pair's mass is), and a refused attempt
+    // costs a good part of a pass: a training loop over a refusing batch paid it for every
+    // pair at every step, 1.3-2.3x the double batch's step (nighthaven, protein L500-L2000,
+    // cheap linear gaps).  Per pair, f32_back_[i] = fails << 5 | rem: a pair refused at a
+    // trial keeps its mark through the next 2^fails - 1 calls of set_params() (1, 3, 7, 15,
+    // 31), is tried again under the params after those, and forgets its history the first
+    // time float32 holds.  Deterministic: a pair's precision depends on its own data and the
+    // call history only.  Results under the mark are the double pass's.
+    void f32_backoff_() {
+        const uint8_t drop = static_cast<uint8_t>(~(kScore | kGrad | kStored));
+        if (f32_back_.empty()) {
+            bool any = false;
+            for (const uint8_t f : flags_) any |= (f & kF32Refused) != 0;
+            if (!any) { for (auto& f : flags_) f &= drop; return; }
+            f32_back_.assign(flags_.size(), 0);
+        }
+        for (size_t i = 0; i < flags_.size(); ++i) {
+            uint8_t f = flags_[i] & drop;
+            uint8_t& b = f32_back_[i];
+            if (f & kF32Refused) {
+                unsigned fails = b >> 5, rem = b & 31u;
+                if (rem > 0) {
+                    if (--rem == 0) f &= static_cast<uint8_t>(~kF32Refused);   // the next call tries float32
+                } else {                                                       // refused at a trial
+                    if (fails < 5) ++fails;
+                    rem = (1u << fails) - 1;
+                }
+                b = static_cast<uint8_t>(fails << 5 | rem);
+            } else {
+                b = 0;
+            }
+            flags_[i] = f;
+        }
     }
     // A stored pair's forward-backward: float32 unless the pair refused it before
     // (kF32Refused), and a refusal remembered.  Deterministic: the pair's path depends on
@@ -1652,6 +1690,7 @@ private:
     std::vector<int>     guide_;            // pair i: m+1 entries at oa_[i] + i
     std::vector<double>  score_;
     std::vector<uint8_t> flags_;
+    std::vector<uint8_t> f32_back_;   // float32 soft batches: each pair's refusal backoff (f32_backoff_); empty until a pair refuses
     std::shared_ptr<const OwnedParams> params_;
     // The params the PENDING guides belong to, except kLazy ones (the params current at
     // resolution): the params the last full call scored -- score_only_(), or a soft call

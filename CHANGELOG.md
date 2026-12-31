@@ -240,6 +240,11 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - Soft batches on AVX2 keep the shared pass further: linear gaps 1.16-1.30x at 160-200
   residues, affine 1.07-1.26x at 230-300 residues with one thread and 1.26x at 140
   (float32) with several.
+- Soft training loops on float32 batches whose pairs do not fit float32 (long pairs with
+  cheap gaps, very low temperatures) no longer pay a failed float32 attempt for every pair
+  at every `set_params()`: a step was 1.4-2.3x the double batch's and is now 1.02-1.08x.
+  A pair that float32 refused is retried after 1, 3, 7, 15, then every 31 parameter
+  updates, and runs in double meanwhile.
 - Paths of unit-cost (edit distance) Global DNA alignments: 1.1-1.15x from 300 residues.
 - Unit-cost (edit distance) Global alignments on AVX2 no longer run 1.37x slower in about
   one process in four: the bit-parallel kernel's state arrays came from malloc at 16-byte

@@ -218,8 +218,9 @@ def test_tracked_float32_matches_double():
 # refusal count stopped trying float32 after three refusals, so which pairs had tried it
 # depended on which thread got there first (test_stress's determinism test caught it at
 # 8e-7).  Now every pair tries float32 on its own, a stored batch remembers per pair that
-# it refused (until the params, temperature or precision change), and a pair's path
-# depends on its own data and the call history only.
+# it refused (until the temperature or precision change; across set_params() the mark is
+# backed off, test_refusal_backoff_across_set_params), and a pair's path depends on its own
+# data and the call history only.
 
 def _det_runs(A, B, p, threads, fill, T, precision=None, calls=3):
     b = nwgrad.SeqPairBatch(A, B, p, n_threads=threads, gap_model="affine", mode="global",
@@ -274,6 +275,77 @@ def test_every_pair_fits_float32_deterministic(fill):
     got, dbl = _det_case(1.0, fill)
     assert np.all(got[0] != dbl[0])
     close(got[0], dbl[0]); close(got[1], dbl[1]); close(got[2], dbl[2])
+
+
+@pytest.mark.parametrize("fill", ["interpair", "striped"])
+@pytest.mark.parametrize("threads", [1, 4])
+def test_refusal_backoff_across_set_params(fill, threads):
+    """set_params() does not forget a float32 refusal at once: a pair refused at a trial
+    runs double through the next 2^fails - 1 calls of set_params() (1, 3, 7, 15, 31), then
+    tries float32 again, and forgets its history when float32 holds.  The precision a call
+    ran in shows in the bits: a marked pair's result is the double batch's exactly."""
+    rng = np.random.default_rng(seed("backoff", fill))
+    fit = protein_params(rng)
+    ref = fit * 50.0            # theta / T at T = 0.02: no L300 random pair fits float32
+    A = [rand_seq(rng, PROT, 300) for _ in range(12)]
+    B = [rand_seq(rng, PROT, 300) for _ in range(12)]
+
+    def make(precision=None):
+        b = nwgrad.SeqPairBatch(A, B, ref, n_threads=threads, gap_model="affine", mode="global", grad_mode="soft")
+        b.fill = fill
+        b.soft_impl = "scaled_or_log"
+        if precision is not None:
+            b.soft_precision = precision
+        return b
+
+    def res(b):
+        b.score_and_grad()
+        mats, gaps = b.grads()
+        return np.array(b.scores()), np.array(mats), np.array(gaps)
+
+    def same(x, y):
+        return all(np.array_equal(u, v) for u, v in zip(x, y))
+
+    d = make("double")
+    d_ref = res(d)
+    d.set_params(fit)
+    d_fit = res(d)
+    f = make()
+    f.set_params(fit)
+    f_fit = res(f)              # a batch that never refused: float32
+    assert not same(f_fit, d_fit)
+    for x, y in zip(f_fit, d_fit):
+        close(x, y)
+
+    b = make()
+    assert same(res(b), d_ref)                  # every pair refuses: the double result
+    b.set_params(fit)                           # refused at a trial: fails 1, one call skipped
+    assert same(res(b), d_fit)                  # ... so this one runs double, though float32 would hold
+    b.set_params(fit)                           # the skip is served: float32 is tried, and holds
+    assert same(res(b), f_fit)
+    b.set_params(ref)
+    assert same(res(b), d_ref)                  # refused again, history forgotten in between
+    # A training loop over refusing params: always the double result, and the trials thin
+    # out (1, 3, 7, 15 calls skipped): after 30 steps the next trial is far off.
+    for _ in range(30):
+        b.set_params(ref)
+        assert same(res(b), d_ref)
+    steps = 0
+    while True:
+        b.set_params(fit)
+        r = res(b)
+        steps += 1
+        if same(r, f_fit):
+            break
+        assert same(r, d_fit)
+        assert steps <= 32
+    assert steps >= 2
+    # The temperature and the precision setters still forget everything at once.
+    b.set_params(ref)
+    assert same(res(b), d_ref)
+    b.set_params(fit)
+    b.soft_precision = "float32"
+    assert same(res(b), f_fit)
 
 
 @pytest.mark.parametrize("gm,mode", MODES)
