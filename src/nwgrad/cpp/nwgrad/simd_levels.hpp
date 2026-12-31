@@ -2145,7 +2145,8 @@ inline GateRowCap score_row_cap(ScoreGateMode mode, bool affine, int level) noex
 //   float32 linear: shared to ~40000 cells (22 x 1000 0.95, 100 x 300 0.92, 200 x 300 0.96;
 //     own from 100 x 500 1.06, 200 x 500 1.11-1.14, 48 x 1000 1.10-1.12); the cap was 200000.
 //   double affine: shared to ~45000 cells (48 x 500 0.99, 200 x 300 0.99; own 100 x 700 1.10,
-//     200 x 1000 1.16-1.20); at 5000 columns the two tie again (0.89-1.01).
+//     200 x 1000 1.16-1.20); at 5000 columns the two tie again (0.89-1.01).  Up to 32 rows
+//     shared at any size (22 x 100-5000: 0.68-0.99 at every length).
 //   double linear: shared to ~9000 cells (22 x 300 0.96; own 22 x 500 1.06, 48 x 300 1.08,
 //     48 x 1000 1.30).
 // band_score_own leaves a wide pair of these types to this gate.  AVX2 only.
@@ -2156,7 +2157,7 @@ inline size_t score_wide_cap(size_t nalpha, int M, int n, bool affine, int level
     if (std::is_floating_point_v<T> && nalpha <= 8 && level == static_cast<int>(SimdLevel::Avx2) &&
         2 * static_cast<long long>(std::min(M, n)) < static_cast<long long>(std::max(M, n))) {
         if constexpr (sizeof(T) == 4) return affine ? SIZE_MAX : size_t(40000);
-        else                          return affine ? size_t(45000) : size_t(9000);
+        else                          return affine ? (std::min(M, n) <= 32 ? SIZE_MAX : size_t(45000)) : size_t(9000);
     }
 #endif
     (void)nalpha; (void)M; (void)n; (void)affine; (void)level;

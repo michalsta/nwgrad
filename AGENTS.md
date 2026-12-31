@@ -4548,6 +4548,72 @@ tables dominate the traffic), the integer rolled form on AArch64, the integer li
 The small-alphabet float score caps (`score_small_*`) were measured against the six-row
 kernel: re-derive them (TODO.md).
 
+### The float score gate by row length, and wide Global shapes (branch `perf/score-row-caps`, 2026-12-31)
+
+**Found** while looking at the own score kernel by length: for float lanes over small
+alphabets with non-integral parameters, the shared-or-own choice of a score-only call was
+wrong in a quarter of a shape sweep.  nighthaven (AVX2), `gate_sweep_dna.py`, float32 and
+double, Local and Glocal, affine and linear, shapes L x L and 22 / 48 / 100 / 200 x L, L
+50-3000, 1 and 6 threads, 40 M-cell calls: the default ran under 0.93 of the better arm in
+**199 of 864 cells** (worst 0.57; double affine Glocal in 78 of its 108).  Two causes:
+- **The caps were cells** (`score_small_local` etc., measured on L x L and 22 x L).  The
+  shared kernel's speed does not depend on the shape (float32 affine Local 3300-4200 Mcell/s
+  at any m x n); the own kernel's depends on its striped row, len B, alone (1650 Mcell/s at
+  50 columns, 5000 at 1500: the profile row, the carry across lanes, lazy-F are per row).
+  So the crossover is a COLUMN count whatever the rows; a cell cap puts 22 x 1000 and 150 x
+  150 on one side.
+- **Glocal had Global's caps**: the gate took `local` as a bool.  Global's caps are set
+  against the adaptive band, which Glocal's own fill does not run.
+
+**Now** (`simd_levels.hpp`: `score_row_cap`, `score_wide_cap`, `ScoreGateMode`):
+- `inter_score_ok` takes the mode as a scoped type (a call site still passing
+  `AM == AlignMode::Local` does not compile; one such site arrived with the merge of main).
+- Floating lanes, alphabets <= 8, Local and Glocal: shared iff len B <= a cap (and, where L
+  x L pairs cross earlier than short-A ones, cells <= a second cap).  AVX2: float32 affine
+  Local 400 columns and 80000 cells, linear Local 125; affine Glocal 400, linear Glocal 250;
+  double affine Local 85, linear Local 60, affine Glocal 125, linear Glocal 175 and 20000
+  cells.  SSE (both levels, one table fitted jointly to nighthaven forced to sse4, to sse2,
+  and wloczykij): float32 affine Local 250 / 20000, linear Local 85 / 6000, affine Glocal
+  400, linear Glocal 250 / 30000; double affine Glocal 125 / 6000; the other double cases
+  keep their cell caps (already right).  AVX-512 and NEON: unchanged (unmeasured).
+- Floating lanes, Global, a WIDE pair (one side over twice the other): such a pair has no
+  band to take and runs the plain own kernel, so it gets caps of its own (AVX2): float32
+  affine shared at ANY size (own / shared 0.24-0.86 in every cell of 22-200 x 50-5000; the
+  220000-cell cap had sent 48 x 5000, 100 x 5000, 200 x 2000-5000 to an own fill at 0.57-0.86
+  of the shared speed: the "still open" case of the short-rows note), float32 linear 40000
+  cells, double affine 45000 (any size up to 32 rows), double linear 9000.
+  `band_score_own` leaves a wide float pair to this gate.
+- Integer lanes, alphabets over 8, and float batches with INTEGRAL parameters (which leave
+  for the integer kernels by `float_rows_own_` past a few thousand cells) are untouched; an
+  `inter_score_small_cells` override decides alone, as before.
+
+**Measured after** (the same sweeps, default / better arm under 0.93):
+
+| sweep | before | after |
+|---|---|---|
+| AVX2 Local + Glocal (nighthaven) | 199 of 864 (worst 0.57) | 4 of 704 (worst 0.87: float32 affine Glocal at 500 columns, L x L and 200 x L, where the shared kernel still wins) |
+| AVX2 Global (non-integral) | 47 of 336, 39 of the 264 rerun | 5 of 264, 3 with the 32-row rule (double affine: L x L 300 at 0.87-0.89, 48 x 5000 at 0.90) |
+| sse4 forced (nighthaven) | 51 of 704 | 7 (predicted from the arms; a 288-cell rerun with the rule compiled: 7) |
+| sse2 forced (nighthaven) | 105 of 704 | 20 (predicted from the arms) |
+| wloczykij (Piledriver, sse4) | 67 of 704 | 22 (predicted from the arms) |
+
+Piledriver and nighthaven-at-sse4 want different caps in one case, float32 affine Glocal:
+Piledriver's shared kernel wins at every length there (the rule costs it 7 -> 12 of 88
+cells, geomean 0.988 -> 0.983), nighthaven's loses from 300 columns (18 -> 2).  Typical
+gains where the route changed (AVX2, own / shared or shared / own speed): float32 affine
+Local 22-200 x 100-300 0.59-0.89 -> shared; double affine Glocal x 300-1500 0.63-0.82 ->
+own; float32 Glocal 22-100 x 700-3000 0.69-0.86 -> own.  Float Global batches with integral
+parameters: 0 of 120 cells under 0.93 after.
+
+**Tests.** `tests/cpp/test_score_gate.cpp` calls the predicates at each level on both sides
+of every cap (the batch plan does not show a gate that acts in the worker at one thread);
+`tests/Python/test_score_row_caps.py`: the scores under every route, shapes on both sides.
+Python suite on nighthaven 9095 passed.
+
+**Left.** The 4 float32 affine Glocal cells; double affine Global at 5000 columns on 48-200
+rows (the own kernel leaves the L1 again: 0.90-0.96); AVX-512 and NEON; the INTEGER lanes'
+caps come from L x L and 22 x L too (a shape sweep of int16 / int32 is in TODO.md).
+
 ### The int8 score tier (branch `proto/int8`, 2026-11-07)
 
 Integer score-only (int16 / int32 / int64, untracked, simd backend) first tries a score

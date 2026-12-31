@@ -77,7 +77,8 @@ TEST_CASE("score gate: what the row rule leaves alone", "[gate]") {
     CHECK(ok<float>(5000, 700, true, N));
     // the other floating cases: a wide pair's own cell cap
     CHECK(ok<float>(100, 300, false, N));   CHECK(no<float>(100, 500, false, N));   CHECK(no<float>(100, 5000, false, N));
-    CHECK(ok<double>(48, 500, true, N));    CHECK(no<double>(100, 700, true, N));
+    CHECK(ok<double>(48, 500, true, N));    CHECK(no<double>(100, 700, true, N));   CHECK(ok<double>(22, 5000, true, N));
+    CHECK(ok<double>(5000, 32, true, N));   CHECK(no<double>(33, 5000, true, N));
     CHECK(ok<double>(22, 300, false, N));   CHECK(no<double>(22, 500, false, N));
     CHECK(no<float>(100, 5000, true, N, SimdLevel::Sse4));
     CHECK(no<float>(100, 5000, true, N, SimdLevel::Avx2, 20));
