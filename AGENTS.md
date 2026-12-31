@@ -4682,7 +4682,10 @@ the padding's, so an unmasked padded column extends the match and the score exce
 closed form (match x min(len A, len B)); B lengths stepping by 1, 2, 3 so that the first
 masked column is exercised; every type, both gap models, the int8 tier and past it,
 4- and 20-letter alphabets (the mask blends and the profile), shared / own / default
-routes.  Identity old against new build: 91824 score values of ragged batches (150 random
+routes; FIVE pairs a length (with sixteen, every group of up to 16 lanes held one length
+and the first form of this test passed a planted bug at SSE and for the floats).  The
+mutant `j > nmin + 1` (one column late, both kernel files): 96 of its 96 padded-column
+cases fail at avx2, sse4 and sse2; the true build passes.  Identity old against new build: 91824 score values of ragged batches (150 random
 configurations: lengths 8-260, spreads 0-40 %, both alphabets, all types, three modes), 32544
 float and 13928 integer values of the long-row probes: 0 differ.
 

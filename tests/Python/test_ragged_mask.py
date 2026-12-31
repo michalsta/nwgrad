@@ -37,8 +37,11 @@ def params(match, letters):
 @pytest.mark.parametrize("step", [1, 2, 3])
 def test_padded_columns_do_not_score(cls, gap, match, letters, step):
     la = 40
-    lens = [22 + step * (i % 6) for i in range(96)]          # B: 22 .. 22 + 5 step, all shorter than A
-    lens += [la + 4, la + 5, la + 6, la + 7] * 8              # and some past A (nothing to pad into)
+    # B: 22 .. 22 + 5 step, all shorter than A.  FIVE pairs a length: groups are cut from the
+    # pairs sorted by length, so with a multiple of the lane count a length every group would
+    # hold one length and never run the ragged kernels (2 to 64 lanes, by type and level).
+    lens = [22 + step * (i % 6) for i in range(30)]
+    lens += [la + 4, la + 5, la + 6, la + 7] * 3              # and some past A (nothing to pad into)
     A = [letters[0] * la] * len(lens)
     B = [letters[0] * n for n in lens]
     want = np.array([match * min(la, n) for n in lens], dtype=np.float64)
