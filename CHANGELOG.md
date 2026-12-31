@@ -242,6 +242,10 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   plan sorts the pairs by length with two counting passes. 100k miRNA pairs, construction
   plus first call: score only 27.0 -> 19.3 ms at one thread and 20.8 -> 13.1 at six; hard
   gradients 49.4 -> 42.5 and 28.9 -> 19.0. Later calls are unchanged.
+- Protein Global alignments of related sequences run on the adaptive band far more often
+  on AVX2 and AVX-512: the band's score lookups are gathered there, and its budget was
+  re-set to match. 700-3000 residues at 2-7 % divergence: paths 1.5-5x, scores 1.3-2.9x
+  (linear gaps gain most). Results are bit for bit the same.
 - Soft batches on AVX2 keep the shared pass further: linear gaps 1.16-1.30x at 160-200
   residues, affine 1.07-1.26x at 230-300 residues with one thread and 1.26x at 140
   (float32) with several.
