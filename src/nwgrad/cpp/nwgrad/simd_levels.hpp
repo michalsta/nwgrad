@@ -1934,6 +1934,37 @@ inline bool inter_group_filled(size_t real, size_t W) noexcept {
                      : o == kGateOff ? 0 : static_cast<size_t>(std::min<int64_t>(o, 100));
     return real * 100 >= W * pct;
 }
+// Few groups, several threads (BatchEngine::few_groups_).  A group is ONE task, so a batch
+// with fewer groups than threads leaves cores idle where its pairs' own fills, a task
+// each, would use them all: 16 DNA pairs of L100 at 6 threads ran 27 us shared (one
+// group, one core) against 9 us on their own fills, 16 protein L100 pairs 38-61 against
+// 12-19 (nighthaven AVX2, 2026-12-31).  The rule compares the two schedules' call times
+// in own-fill cells -- the larger of (work / threads) and the largest task, the workers
+// taking tasks dynamically -- with a group's work its cells / f, f the shared fill's
+// speed over the own fills', and dissolves every group when the own fills win by 10 %.
+// f is a guess per kind of batch, from full batches of 512 pairs at 6 threads (own /
+// shared time): alphabets over 8 letters 1.2 (protein L50 1.4-1.6, L100 0.9-1.3); up to
+// 8 letters 1.5 (DNA L100 1.5-1.7), and for pairs of up to 4000 cells 4 score-only / 2.3
+// with tables (DNA L50 4.1 / 2.2-2.5).
+// Off: NWGRAD_FEW_GROUPS=0, and under any inter_min_fill override (the tests set it to 0
+// so that their small batches run the shared kernels: they must here too).
+inline bool inter_few_groups_on() noexcept {
+    if (gate_override(Gate::InterMinFill) >= 0) return false;
+    static const bool on = [] { const char* e = std::getenv("NWGRAD_FEW_GROUPS"); return !(e && e[0] == '0'); }();
+    return on;
+}
+inline double inter_few_groups_f(size_t nalpha, double cells_a_pair, bool rows) noexcept {
+    if (nalpha > 8) return 1.2;
+    return cells_a_pair > 4000.0 ? 1.5 : rows ? 4.0 : 2.3;
+}
+// group_cells / max_group: the groups' cells in all and the largest group's; other_cells /
+// max_other: the same for the pairs already on their own fills; max_pair: the largest pair.
+inline bool inter_few_groups(double group_cells, double max_group, double other_cells, double max_other,
+                             double max_pair, double threads, double f) noexcept {
+    const double shared = std::max((group_cells / f + other_cells) / threads, std::max(max_group / f, max_other));
+    const double own = std::max((group_cells + other_cells) / threads, max_pair);
+    return own * 1.1 < shared;
+}
 // Inter-pair grouping (BatchEngine::ensure_plan_).  A group computes W x max(len A) x
 // max(len B) cells, so the pairs of a group should agree in BOTH lengths.  Sorting by
 // (len B, len A) and cutting every W gives groups of one len B but, when the lengths are

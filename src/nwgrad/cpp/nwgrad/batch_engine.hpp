@@ -3126,6 +3126,28 @@ public:
         return g;
     }
 private:
+    // Whether a plan's groups should all run their pairs' own fills instead: too few of
+    // them for the threads (inter_few_groups, simd_levels.hpp).  sets: the plan's (elig,
+    // groups) lists; other: its own-fill pairs.
+    struct GroupSet { const std::vector<size_t>* elig; const std::vector<std::pair<size_t, size_t>>* groups; };
+    [[gnu::noinline]] bool few_groups_(bool rows, std::initializer_list<GroupSet> sets, const std::vector<size_t>& other) const {
+        if (s_.n_threads <= 1 || !inter_few_groups_on()) return false;
+        auto cells = [&](size_t i) { return static_cast<double>(len_a(i) + 1) * static_cast<double>(len_b(i) + 1); };
+        double gc = 0, gmax = 0, oc = 0, omax = 0, pmax = 0;
+        size_t pairs = 0, ng = 0;
+        for (const GroupSet& gs : sets)
+            for (const auto& [b, e] : *gs.groups) {
+                double c = 0;
+                for (size_t k = b; k < e; ++k) { const double x = cells((*gs.elig)[k]); c += x; pmax = std::max(pmax, x); }
+                gc += c; gmax = std::max(gmax, c); pairs += e - b; ++ng;
+            }
+        if (ng == 0 || ng >= 2 * static_cast<size_t>(s_.n_threads)) return false;
+        for (size_t i : other) { const double x = cells(i); oc += x; omax = std::max(omax, x); }
+        pmax = std::max(pmax, omax);
+        const double thr = static_cast<double>(std::min<size_t>(static_cast<size_t>(s_.n_threads), pairs + other.size()));
+        return inter_few_groups(gc, gmax, oc, omax, pmax, thr,
+                                inter_few_groups_f(static_cast<size_t>(alpha_->size()), gc / static_cast<double>(pairs), rows));
+    }
     struct InterPlan {
         int default_backend = -1000, hb_cutoff = -1;   // what it was built for
         unsigned gate_epoch = ~0u;                      // ... and under which gate overrides
@@ -3296,7 +3318,7 @@ private:
         const unsigned epoch = gate_epoch();
         // (floating T: never prepared, so the key compares constants; skipped at compile time)
         const NwIntBound<T> ib = (nw_is_int<T> && params_) ? params_->ib : NwIntBound<T>{};
-        const int threads = rows ? s_.n_threads : 0;   // inter_plan_cut's cut (rows plans only)
+        const int threads = s_.n_threads;   // inter_plan_cut's cut (rows plans only) and few_groups_
         const int band_key = rows ? band_plan_key_() : 0;
         const int unit = unit_plan_min_(rows);
         const int unit_hole = unit_plan_hole_(rows);
@@ -3324,7 +3346,7 @@ private:
         // inter_plan_cut: a refused group past half a thread's share of the batch's cells is cut
         // ... and a passing one past one thread's share.
         size_t cut = SIZE_MAX, big = SIZE_MAX;
-        if (threads > 1) {
+        if (rows && threads > 1) {
             size_t cells = 0;
             for (size_t i = 0; i < N; ++i) cells += (len_a(i) + 1) * (len_b(i) + 1);
             cut = cells / (2 * static_cast<size_t>(threads));
@@ -3513,6 +3535,11 @@ private:
                                       static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
                                       s_.n_threads == 1, P.backend, nw_is_int<T>, cut, big},
                        P.elig, P.groups, P.other, P.other);
+        if (few_groups_(rows, {{&P.elig, &P.groups}, {&P.nelig, &P.ngroups}}, P.other)) {
+            P.other.insert(P.other.end(), P.elig.begin(), P.elig.end());
+            P.other.insert(P.other.end(), P.nelig.begin(), P.nelig.end());
+            P.elig.clear(); P.groups.clear(); P.nelig.clear(); P.ngroups.clear();
+        }
         dst = std::move(P);
         return dst;
     }
@@ -4309,6 +4336,13 @@ private:
         inter8_plan_cut(k8, W8, 0, P.elig8, P.groups8, R.nelig, R.ngroups, R.other);
         P.narrow_from = P.groups8.size();
         inter8_plan_cut(k8n, W8, WN, P.elig8, P.groups8, R.nelig, R.ngroups, R.other);
+        // Too few groups for the threads once the int8 lanes (the widest) have packed them:
+        // no int8 groups, the rest is the base plan as it stands (which passed the same
+        // test with its own, narrower groups, or has none).
+        if (few_groups_(true, {{&P.elig8, &P.groups8}, {&R.elig, &R.groups}, {&R.nelig, &R.ngroups}}, R.other)) {
+            P.elig8.clear(); P.groups8.clear(); P.narrow_from = 0;
+            R.elig = PL.elig; R.groups = PL.groups; R.nelig = PL.nelig; R.ngroups = PL.ngroups; R.other = PL.other;
+        }
         return &P;
     }
     // The fail fraction above which a group skips its int8 run, per int8 lane count.  An
