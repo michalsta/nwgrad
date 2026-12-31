@@ -474,6 +474,11 @@ static void score_affine_striped_pos(ScoreJob<T>& job) {
 
     T* pD = rows + (kRolling - 2) * rs; T* pX = rows + (kRolling - 1) * rs;   // row i-1
     T* cD = rows;          T* cX = rows + rs;                              // row i
+    // The two-segments-a-trip pass loads a trip's row i-1 vectors before it stores row i's
+    // and carries the diagonal in a register, so there row i is written over row i-1 (one
+    // set of rows: the working set leaves the L1 a third later).  The rolled form reloads
+    // its diagonal from row i-1 and keeps the two sets.
+    if constexpr (nw_is_int<T> && W >= 4 && U2) { pD = cD; pX = cX; }
     [[maybe_unused]] T* cY = (kIntCarry && !SQ) ? nullptr : rows + 2 * rs;   // row i (lazy-F / SQ form)
 
     // row 0: D = max(M, X, Y) of the three-state row 0, X = -inf; padding -inf
@@ -1581,7 +1586,9 @@ static void score_linear_striped_fp(ScoreJob<T>& job) {
 
     striped_profile_build<T, Tr>(buf.sprof, job.blk, nalpha, b, n, seg, W, tr);
 
-    T* pH = rows + rs; T* cH = rows;
+    // one row, updated in place: a segment's H(i-1) is read before its H(i) is stored, the
+    // diagonal rides in a register (dH), lazy-F and the ends read row i only
+    T* pH = rows; T* cH = rows;
 
     // The semi-global ends (Glocal: job.sg; see score_affine_striped).
     constexpr bool SGX = Glocal && SG < 0;   // SG: kSgGlocal glocal's ends (main's code), -1 runtime

@@ -385,7 +385,7 @@ static void grid_linear_fwd_fp(GridFwdJob<T>& J) {
     DpBufferT<T>& buf = *J.buf;
 
     std::size_t rs; T* const rb = spread_rows<T>(buf.grows, sw, 2, rs);
-    T* pH = rb + rs; T* cH = rb;
+    T* pH = rb; T* cH = rb;   // one row in place (as score_linear_striped_fp)
     if (buf.gprof.size() < (std::size_t)nalpha * sw) buf.gprof.resize((std::size_t)nalpha * sw);
     buf.gbuilt.assign((std::size_t)nalpha, 0);
     const unsigned char* bb = J.b + J.c0;
