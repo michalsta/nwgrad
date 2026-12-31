@@ -139,6 +139,41 @@ void inter_cut_groups(std::vector<Key>& keys, size_t W, size_t tile, LenA la, Le
 
 // The batch plan's key: one pair by its lengths (ensure_plan_).
 struct InterKey { size_t len_b, len_a, i; };
+// Sort plan keys by (len B, len A, index): what std::sort with that comparison gives (the
+// order is total, the indices distinct).  Keys arrive in index order in every plan, so two
+// stable counting passes do it, by len A and then by len B.  std::sort was a sixth of a
+// stored batch's first score-only call on short pairs (perf, nighthaven, 2026-12-31): 100k
+// miRNA pairs, construction + first call, 27.0 -> 22.2 ms at one thread and 20.8 -> 15.3
+// at six (the plan is built on one).  Few keys over a wide range of lengths, or keys out
+// of index order: std::sort.
+// Out of line and not a template, as inter_plan_cut (below) is, and for its reason.
+[[gnu::noinline]] inline void inter_sort_keys(std::vector<InterKey>& keys) {
+    const size_t n = keys.size();
+    size_t ma = 0, mb = 0;
+    bool ordered = true;
+    for (size_t k = 0; k < n; ++k) {
+        ma = std::max(ma, keys[k].len_a); mb = std::max(mb, keys[k].len_b);
+        if (k && keys[k].i <= keys[k - 1].i) ordered = false;
+    }
+    if (n < 64 || !ordered || ma >= 4 * n || mb >= 4 * n) {
+        std::sort(keys.begin(), keys.end(), [](const InterKey& x, const InterKey& y) {
+            if (x.len_b != y.len_b) return x.len_b < y.len_b;
+            if (x.len_a != y.len_a) return x.len_a < y.len_a;
+            return x.i < y.i;
+        });
+        return;
+    }
+    std::vector<InterKey> tmp(n);
+    std::vector<size_t> cnt;
+    auto pass = [&](const std::vector<InterKey>& from, std::vector<InterKey>& to, size_t InterKey::*f, size_t mx) {
+        cnt.assign(mx + 2, 0);
+        for (const InterKey& k : from) ++cnt[k.*f + 1];
+        for (size_t v = 1; v <= mx; ++v) cnt[v] += cnt[v - 1];
+        for (const InterKey& k : from) to[cnt[k.*f]++] = k;
+    };
+    pass(keys, tmp, &InterKey::len_a, ma);
+    pass(tmp, keys, &InterKey::len_b, mb);
+}
 // The score-only gate of one plan pass (inter_score_ok at the pass's type; ok = nullptr:
 // no gate, the pass's score kernel does not run).
 struct InterScoreGate {
@@ -307,11 +342,7 @@ inline double inter_big_cut_shares() noexcept {
                                               std::vector<size_t>& elig8, std::vector<std::pair<size_t, size_t>>& groups8,
                                               std::vector<size_t>& nelig,
                                               std::vector<std::pair<size_t, size_t>>& ngroups, std::vector<size_t>& other) {
-    std::sort(keys.begin(), keys.end(), [](const InterKey& x, const InterKey& y) {
-        if (x.len_b != y.len_b) return x.len_b < y.len_b;
-        if (x.len_a != y.len_a) return x.len_a < y.len_a;
-        return x.i < y.i;
-    });
+    inter_sort_keys(keys);
     for (size_t s0 = 0; s0 < keys.size();) {
         size_t e = s0 + 1;
         while (e < keys.size() && e - s0 < W8 && keys[e].len_b * 4 <= keys[s0].len_b * 5 + 16) ++e;   // BatchEngine::ragged_ok
@@ -920,20 +951,16 @@ private:
     // the aligner's own message could only name a position in an anonymous string.
     static void stream_encode_(const Alphabet& alpha, std::string_view s, std::vector<uint8_t>& out,
                                size_t pair_idx, char which) {
-        out.clear();
-        out.reserve(s.size());
-        for (size_t k = 0; k < s.size(); ++k) {
-            const int i = alpha.index_of(s[k]);
-            if (i < 0) {
-                std::string msg = "nwgrad: pair " + std::to_string(pair_idx) + ", sequence ";
-                msg += which;
-                msg += ": character '";
-                msg += s[k];
-                msg += "' at position " + std::to_string(k) + " is not in alphabet \"" +
-                       alpha.symbols() + "\"";
-                throw std::invalid_argument(msg);
-            }
-            out.push_back(static_cast<uint8_t>(i));
+        out.resize(s.size());
+        const size_t bad = alpha.encode_find_bad(s, out.data());
+        if (bad != s.size()) {
+            std::string msg = "nwgrad: pair " + std::to_string(pair_idx) + ", sequence ";
+            msg += which;
+            msg += ": character '";
+            msg += s[bad];
+            msg += "' at position " + std::to_string(bad) + " is not in alphabet \"" +
+                   alpha.symbols() + "\"";
+            throw std::invalid_argument(msg);
         }
     }
     template<AlignBand AB>
@@ -3484,7 +3511,7 @@ private:
                 else if (wide_own(i)) P.other.push_back(i);
                 else rest.push_back(i);
             }
-            std::sort(nkeys.begin(), nkeys.end(), by_len);
+            inter_sort_keys(nkeys);
             inter_plan_cut(nkeys, static_cast<size_t>(KN.template of<NI>().inter_w),
                            InterScoreGate{(rows && KN.template of<NI>().inter_score) ? &inter_score_ok<NI> : nullptr,
                                           static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
@@ -3546,7 +3573,7 @@ private:
             if (unit_pair(i) || !inter_eligible_(i, K, rows, band_take) || (iband && band_share_pair_(i))) { P.other.push_back(i); continue; }
             keys.push_back({len_b(i), len_a(i), i});
         }
-        std::sort(keys.begin(), keys.end(), by_len);
+        inter_sort_keys(keys);
         inter_plan_cut(keys, static_cast<size_t>(inter_w_(K)),
                        InterScoreGate{(rows && has_inter_score_(K) && linear_fill_ok_(K)) ? &inter_score_ok<T> : nullptr,
                                       static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
