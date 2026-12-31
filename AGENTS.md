@@ -4846,6 +4846,42 @@ Python suite on nighthaven 9095 passed.
 rows (the own kernel leaves the L1 again: 0.90-0.96); AVX-512 and NEON; the INTEGER lanes'
 caps come from L x L and 22 x L too (a shape sweep of int16 / int32 is in TODO.md).
 
+### Linear Grid: 32 x 32 base blocks (branch `perf/grid-base`, 2026-12-31)
+
+**Found** in a length sweep of every main route (`p_ledge.py`-style: Mcell/s by length, a
+drop flagged): linear paths of integer pairs ran 7200-7500 Mcell/s at 1000-2000 rows and
+10300-11400 from 2500 (int16 Glocal, nighthaven), with `auto` already on Grid throughout.
+Grid keeps 32 lines a dimension a level, so a top-level block is (m / 32) x (n / 32): under
+2048 rows it is below the 64 x 64 base size and is re-filled directly, and the LINEAR base
+fill is the scalar one (`grid_base_linear`).  The blocks on the path hold 2 / 32 of a
+level's cells whatever its size, so 6 % of the table was filled scalar, a third of the
+run.  From 2048 rows the same blocks are gridded once more (a striped forward over each,
+8 x 8 scalar blocks under it).
+
+**Now** `kGridBase` is 32 x 32 for linear gaps (affine keeps 64 x 64: its base block is
+striped, and smaller blocks LOSE there, int16 0.85-0.92 at 1500-2000 rows, floats
+0.96-0.98).  A block of 1024 cells or fewer is the base, so pairs from ~1030 rows take the
+second level.  Bit-identical (the block size never changes a value: `test_grid.cpp` runs
+1-4096-cell blocks; 3744 path configurations of 520-2600 residue pairs, half of them
+linear, 64 x 64 against 32 x 32: scores, CIGARs, guides and gradients, 0 differ).
+
+**Measured** (nighthaven AVX2, `traceback="grid"`, own fills, 1 thread, Mcell/s, 4096 ->
+1024 cells; DNA and protein alike):
+
+| linear | 1000 rows | 1500 | 2000 | 2500 | 3200+ |
+|---|---|---|---|---|---|
+| int16 / int32 Local | 1.01 | 5449 -> 7066 (1.21-1.30) | 5700 -> 7979 (1.31-1.41) | 1.05-1.07 | 1.00 |
+| int16 / int32 Global, Glocal | 1.00-1.02 | 7179 -> 9003 (1.15-1.25) | 7562 -> 10273 (1.26-1.36) | 1.03-1.06 | 1.00 |
+| float32 | 0.99-1.00 | 1.06-1.18 (Global 0.98-1.06) | 1.03-1.24 | 0.97-1.02 | 0.98-1.00 |
+| double | 1.00-1.01 | 1.00-1.11 | 1.03-1.14 | 0.99-1.02 | 0.99-1.00 |
+
+Not adopted, measured the same day: 16 x 16 (256 cells) adds 1.00-1.16 for integers at 1000
+rows but costs float32 0.84-0.94 at 520-1000; more lines a level (`NWGRAD_GRID_K` 48 / 64 /
+96 against 32): linear integers 1.06-1.19 at 520-1000 rows and 0.87-0.98 at 1500-3200,
+affine 0.75-0.99 everywhere.  Both knobs stay (`NWGRAD_GRID_BASE_CELLS`, `NWGRAD_GRID_K`:
+measuring only).  A striped linear base block would remove the scalar share at every
+size (TODO.md).
+
 ### The int8 score tier (branch `proto/int8`, 2026-11-07)
 
 Integer score-only (int16 / int32 / int64, untracked, simd backend) first tries a score
