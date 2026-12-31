@@ -39,13 +39,17 @@ def _matrix(t, rng):
     return m
 
 
-def _run(t, gm, mode, grad, level, forms, nb=(28, 36), seed=0):
+def _run(t, gm, mode, grad, level, forms, nb=(28, 36), seed=0, letters=None):
     rng = np.random.default_rng(seed + len(t) * 7 + len(mode) + len(gm))
     m = _matrix(t, rng)
     go = 0.0 if gm == "linear" else 3.0
     p = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet=AA), go, 1.0, go + 1.0, 2.0)
     n = 90
-    A = ["".join(rng.choice(list(AA), int(k))) for k in rng.integers(0, 25, n)]
+    if letters is None:
+        A = ["".join(rng.choice(list(AA), int(k))) for k in rng.integers(0, 25, n)]
+    else:   # pair i draws its A from letters[i % len(letters)]
+        A = ["".join(rng.choice(list(letters[i % len(letters)]), int(k)))
+             for i, k in enumerate(rng.integers(0, 25, n))]
     B = ["".join(rng.choice(list(AA), int(k))) for k in rng.integers(nb[0], nb[1], n)]
     out = []
     gates = {g: None for g in _tuning.GATES if g not in ("soft_f32_min_cells", "linear_striped_min_n")}
@@ -88,6 +92,19 @@ def test_profile_b_lengths(t, nb, level):
     """B of one or two letters (a single profile block), and one fixed length on either
     side of a multiple of every W (no ragged pad: only the block tail past n)."""
     own, prof, gather = _run(t, "affine", "local", "hard", level, _three, nb=nb, seed=3)
+    assert prof == own and gather == own
+
+
+@pytest.mark.parametrize("level", LEVELS)
+@pytest.mark.parametrize("t", list(CLS))
+@pytest.mark.parametrize("mode", ["global", "local"])
+def test_profile_lanes_with_different_letters(t, mode, level):
+    """Lanes whose A's share no letter, none of them the alphabet's first (the rows past a
+    shorter A read letter 0, which then no A uses), and a one-letter A.  Where the build
+    goes letter by letter (one lookup over every lane's B codes), a lane also gets rows for
+    the other lanes' letters: they must change nothing."""
+    letters = [AA[1:5], AA[5:11], AA[11:20], AA[19]]
+    own, prof, gather = _run(t, "affine", mode, "hard", level, _three, seed=5, letters=letters)
     assert prof == own and gather == own
 
 
