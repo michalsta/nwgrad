@@ -3328,7 +3328,7 @@ private:
         const unsigned epoch = gate_epoch();
         // (floating T: never prepared, so the key compares constants; skipped at compile time)
         const NwIntBound<T> ib = (nw_is_int<T> && params_) ? params_->ib : NwIntBound<T>{};
-        const int threads = s_.n_threads;   // inter_plan_cut's cut (rows plans only) and few_groups_
+        const int threads = s_.n_threads;   // every plan depends on the thread count (cuts, budgets, groups a thread)
         const int band_key = rows ? band_plan_key_() : 0;
         const int unit = unit_plan_min_(rows);
         const int unit_hole = unit_plan_hole_(rows);
