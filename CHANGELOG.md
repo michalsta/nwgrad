@@ -227,6 +227,12 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - **Windows** (below), including building from source with MinGW-w64.
 
 ### Performance
+- Long rows in the float score-only kernel, the integer one and the exact (`"grid"`)
+  traceback: the kernels keep one set of rolling rows instead of two, so their working set
+  leaves the L1 cache at about twice the length. AVX2, one thread: float32 affine
+  score-only from 2000 residues and double from 1000 1.5-1.9x; int32 problems too large for
+  16-bit lanes 1.5-1.8x from 2500; Glocal and Local paths of long pairs 1.05-1.8x. Results
+  are unchanged bit for bit.
 - int16's overflow bound counts what each residue can actually gain instead of charging
   every position the matrix's largest score.  BLOSUM62 pairs fit int16 to about 3500
   residues (was 2300), so `SeqPairBatchInt16` accepts them, and int32 / int64 problems of
