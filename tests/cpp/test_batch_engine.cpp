@@ -433,3 +433,38 @@ TEST_CASE("BatchEngine::align_stream matches direct Aligners", "[batch_engine]")
     stream_sweep<float, GapModel::Linear, AlignMode::Global>(30);
     stream_sweep<float, GapModel::Linear, AlignMode::Local>(30);
 }
+
+// inter_sort_keys: the order std::sort gives under (len B, len A, index), on its counting
+// path (keys in index order, lengths small against the count) and on both fallbacks.
+TEST_CASE("inter_sort_keys == std::sort by (len B, len A, index)", "[batch_engine][plan]") {
+    std::mt19937_64 rng(20261231);
+    auto ref = [](std::vector<InterKey> v) {
+        std::sort(v.begin(), v.end(), [](const InterKey& x, const InterKey& y) {
+            if (x.len_b != y.len_b) return x.len_b < y.len_b;
+            if (x.len_a != y.len_a) return x.len_a < y.len_a;
+            return x.i < y.i;
+        });
+        return v;
+    };
+    auto same = [](const std::vector<InterKey>& x, const std::vector<InterKey>& y) {
+        if (x.size() != y.size()) return false;
+        for (size_t k = 0; k < x.size(); ++k)
+            if (x[k].len_b != y[k].len_b || x[k].len_a != y[k].len_a || x[k].i != y[k].i) return false;
+        return true;
+    };
+    for (int round = 0; round < 400; ++round) {
+        const size_t n = std::uniform_int_distribution<size_t>(0, round % 4 == 0 ? 3000 : 300)(rng);
+        const size_t maxlen = round % 5 == 0 ? 100000 : std::uniform_int_distribution<size_t>(0, 60)(rng);   // wide: std::sort
+        std::vector<InterKey> keys;
+        size_t idx = 0;
+        for (size_t k = 0; k < n; ++k) {
+            idx += std::uniform_int_distribution<size_t>(1, 3)(rng);   // index order, with holes
+            keys.push_back({std::uniform_int_distribution<size_t>(0, maxlen)(rng),
+                            std::uniform_int_distribution<size_t>(0, maxlen)(rng), idx});
+        }
+        if (round % 7 == 0) std::shuffle(keys.begin(), keys.end(), rng);   // out of index order: std::sort
+        const auto want = ref(keys);
+        inter_sort_keys(keys);
+        REQUIRE(same(keys, want));
+    }
+}

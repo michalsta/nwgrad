@@ -252,6 +252,11 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   40 residues on SSE4. Protein Local alignments with paths or gradients keep the shared
   fill further: 1.1-1.2x at 140-160 residues on AVX2 with one thread, 1.2-1.4x at 160-250
   on SSE4.
+- Building a batch and the first call on it are faster for many short pairs: the batch's
+  arrays are no longer zero-filled on one thread at construction, and the first call's
+  plan sorts the pairs by length with two counting passes. 100k miRNA pairs, construction
+  plus first call: score only 27.0 -> 19.3 ms at one thread and 20.8 -> 13.1 at six; hard
+  gradients 49.4 -> 42.5 and 28.9 -> 19.0. Later calls are unchanged.
 - Protein Global alignments of related sequences run on the adaptive band far more often
   on AVX2 and AVX-512: the band's score lookups are gathered there, and its budget was
   re-set to match. 700-3000 residues at 2-7 % divergence: paths 1.5-5x, scores 1.3-2.9x
