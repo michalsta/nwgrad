@@ -1068,6 +1068,44 @@ inline constexpr int kBandMaxPctDefault = 50;
 // BandJob::sub 0), this share of it (nighthaven AVX2: the looked-up band cell runs 3-5x
 // slower than the compared one).
 inline constexpr int kBandLookupPctOfMax = 40;
+// Where the level's band kernel GATHERS its looked-up scores (band_kernel_impl.inl: AVX2 and
+// up) that cell runs 1.25-1.67x faster than the scalar lookup's (nighthaven AVX2, band forced,
+// L1000-L3000; L500 at 10-17 % of the table 0.91-0.98: short rows are mostly the tail), and
+// the band gets these shares of band_max_pct instead, by output.  Set from the forced band
+// against the full fill and checked under the policy with 40 M-cell calls (protein, BLOSUM62
+// 11/1 and 0/4, int32 and float32 alike, 1 and 6 threads, new / old policy, by divergence):
+//   paths (against traceback "auto"), 25 % of the table: affine L500 2 % 1.43-1.48, L700-L1500
+//   2-3.5 % 1.45-2.13, L3000 1.25-1.34 (2 %: the old policy took it too), 3.4-5.9 (3.5 %);
+//   linear L700 2-7 % 1.72-1.98, L1000 1.9-2.6, L1500 2.5-4.7, L3000 to 10 % 2.2-4.8.
+//   Linear paths under kBandGatherLinearFrom residues keep the scalar rule (off, in effect):
+//   L500 read 0.88-1.06, nothing to win.
+//   scores, 20 %: affine L700 2 % 1.3-1.4, L1000 1.8-1.9, L1500 1.4-1.5; linear L700-L1500
+//   to 5 % 1.4-2.9; from kBandGatherAffineLong residues affine scores get 26 %: L3000 to 5 %
+//   (23-24 % of the table) 1.29-1.79; at 29 % it lost 0.90 with 6 threads (the first cut's 35 %).
+// A batch whose pairs straddle the budget (some proved, some declined) gains little or
+// loses a few percent: affine L1500 5 % paths 0.93-1.05, linear L1000 7 % scores 0.95-1.03.
+inline constexpr int kBandGatherPathPctOfMax = 50;
+inline constexpr int kBandGatherScorePctOfMax = 40;
+inline constexpr int kBandGatherAffineLongPctOfMax = 52;
+inline constexpr int kBandGatherAffineLong = 2500;
+inline constexpr int kBandGatherLinearFrom = 600;
+inline bool band_gathers(int level) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    (void)level;
+    return false;
+#else
+    return level == static_cast<int>(SimdLevel::Avx2) || level == static_cast<int>(SimdLevel::Avx512);
+#endif
+}
+// Whether a looked-up problem takes the gathered rules (else the scalar lookup's).
+inline bool band_gather_rules(int level, bool linear, bool path, long long mn) noexcept {
+    return band_gathers(level) && !(linear && path && mn < kBandGatherLinearFrom);
+}
+inline int band_lookup_pct(int level, bool linear, bool path, long long mn) noexcept {
+    if (!band_gather_rules(level, linear, path, mn)) return kBandLookupPctOfMax;
+    if (path) return kBandGatherPathPctOfMax;
+    return (!linear && mn >= kBandGatherAffineLong) ? kBandGatherAffineLongPctOfMax : kBandGatherScorePctOfMax;
+}
 // ... and for affine integer problems under kBandAffineIntLong residues this share: there
 // the full fill runs in int16 lanes itself (the half-width narrowing) and the affine band
 // cell costs about its cell (nighthaven AVX2, DNA int32 affine score, band / full: L300

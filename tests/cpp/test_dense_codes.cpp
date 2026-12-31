@@ -141,6 +141,13 @@ void sweep(uint64_t seed) {
 
 template <GapModel GM>
 bool gate_writes(Rng& rng, int len, int backend) {
+    // The full Pointers fill is what is under test: the adaptive band would take this
+    // self-pair (protein pairs too, since the band gathers its looked-up scores) and no
+    // fill would run.
+    struct BandOff {
+        int64_t was = band_gates()[0].exchange(0, std::memory_order_relaxed);
+        ~BandOff() { band_gates()[0].store(was, std::memory_order_relaxed); }
+    } band_off;
     const Alphabet& alpha = Alphabet::protein();
     Aligner<GM, AlignMode::Global, AlignBand::Full, int32_t> al;
     al.set_kernel(backend);
