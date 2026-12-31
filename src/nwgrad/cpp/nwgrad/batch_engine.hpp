@@ -142,8 +142,8 @@ struct InterKey { size_t len_b, len_a, i; };
 // The score-only gate of one plan pass (inter_score_ok at the pass's type; ok = nullptr:
 // no gate, the pass's score kernel does not run).
 struct InterScoreGate {
-    bool (*ok)(size_t, int, int, bool, int, bool, int) noexcept;
-    size_t nalpha; bool affine; int local /* 0 Global, 1 Local, 2 Glocal */; bool single; int level;
+    bool (*ok)(size_t, int, int, bool, ScoreGateMode, bool, int) noexcept;
+    size_t nalpha; bool affine; ScoreGateMode mode; bool single; int level;
     bool int8;   // an integer pass: a pair of both lengths <= 127 may join an int8 group
     size_t cut_cells;   // inter_plan_cut cuts a refused group of more cells than this (SIZE_MAX: none)
     size_t big_cells = SIZE_MAX;   // ... and a PASSING group of more cells than this: one thread's share
@@ -222,7 +222,7 @@ inline double inter_big_cut_shares() noexcept {
         for (size_t k = g; k < e; ++k)
             if ((gate.int8 && std::max(v[k].len_a, v[k].len_b) <= 127) ||
                 gate.ok(gate.nalpha, static_cast<int>(v[k].len_a), static_cast<int>(v[k].len_b), gate.affine,
-                        gate.local, gate.single, gate.level))
+                        gate.mode, gate.single, gate.level))
                 return false;
         return true;
     };
@@ -264,7 +264,7 @@ inline double inter_big_cut_shares() noexcept {
             if (!filled) { for (size_t k = g; k < e; ++k) left.push_back(old[k].i); return; }
             size_t M = 0, n = 0;
             for (size_t k = g; k < e; ++k) { M = std::max(M, old[k].len_a); n = std::max(n, old[k].len_b); }
-            if (!gate.ok(gate.nalpha, static_cast<int>(M), static_cast<int>(n), gate.affine, gate.local,
+            if (!gate.ok(gate.nalpha, static_cast<int>(M), static_cast<int>(n), gate.affine, gate.mode,
                          gate.single, gate.level)) {
                 // ... or, whatever its share, from 2^18 cells a pair: there a task a pair is the
                 // faster schedule even with many groups (nighthaven AVX2, 300 pairs of L1000 at
@@ -1237,7 +1237,7 @@ private:
                 for (size_t i = 0; i < N; ++i) cells += (problems[i].seq_a.size() + 1) * (problems[i].seq_b.size() + 1);
                 const size_t na = static_cast<size_t>(params.matrix.size());
                 const bool big_ok = gate_override(na <= 8 ? Gate::InterScoreSmallCells : Gate::InterScoreGatherCells) < 0;
-                gate = InterScoreGate{&inter_score_ok<T>, na, GM == GapModel::Affine, AM == AlignMode::Local, false,
+                gate = InterScoreGate{&inter_score_ok<T>, na, GM == GapModel::Affine, score_gate_mode_(), false,
                                       K.level, false, cells / (2 * static_cast<size_t>(s_.n_threads)),
                                       big_ok ? cells / static_cast<size_t>(s_.n_threads) : SIZE_MAX};
             }
@@ -1596,9 +1596,8 @@ private:
     // ... and the plan's two questions about such a pair (rows plans, alphabets over 8): may it
     // join an int16 group (only if NI's score gate would take it alone: a refused group runs
     // its pairs in a row on one worker), and, left out, does it run its own score.
-    // inter_score_ok's mode: 0 Global, 1 Local, 2 Glocal
-    static constexpr int score_gate_mode_() noexcept {
-        return AM == AlignMode::Local ? 1 : AM == AlignMode::Glocal ? 2 : 0;
+    static constexpr ScoreGateMode score_gate_mode_() noexcept {   // inter_score_ok's mode
+        return AM == AlignMode::Local ? ScoreGateMode::Local : AM == AlignMode::Glocal ? ScoreGateMode::Glocal : ScoreGateMode::Global;
     }
     bool float_rows_narrow_ok_(size_t i, int nbackend, bool rows) const noexcept {
         if constexpr (kFloatNarrow) {

@@ -2098,11 +2098,14 @@ inline bool score_short_rows(int M, bool affine, bool local, int level) noexcept
 // inter_score_small_cells override decides alone, as everywhere.  Float batches with
 // INTEGRAL parameters do not get here past a few thousand cells (float_rows_own_).
 struct GateRowCap { int n; size_t cells; };   // n 0: no row rule
+// A scoped type, so that a call site still passing `AM == AlignMode::Local` does not compile
+// (as a bool it would read Glocal as Global).
+enum class ScoreGateMode : unsigned char { Global = 0, Local = 1, Glocal = 2 };
 template <class T>
-inline GateRowCap score_row_cap(int mode, bool affine, int level) noexcept {
+inline GateRowCap score_row_cap(ScoreGateMode mode, bool affine, int level) noexcept {
 #if !(defined(__aarch64__) || defined(_M_ARM64))
-    if (std::is_floating_point_v<T> && mode != 0 && level == static_cast<int>(SimdLevel::Avx2)) {
-        const bool local = mode == 1;
+    if (std::is_floating_point_v<T> && mode != ScoreGateMode::Global && level == static_cast<int>(SimdLevel::Avx2)) {
+        const bool local = mode == ScoreGateMode::Local;
         if constexpr (sizeof(T) == 4)
             return local ? (affine ? GateRowCap{400, 80000} : GateRowCap{125, SIZE_MAX})
                          : (affine ? GateRowCap{400, SIZE_MAX} : GateRowCap{250, SIZE_MAX});
@@ -2114,13 +2117,13 @@ inline GateRowCap score_row_cap(int mode, bool affine, int level) noexcept {
     (void)mode; (void)affine; (void)level;
     return GateRowCap{0, 0};
 }
-// mode: 0 Global, 1 Local, 2 Glocal (nw_gate_mode).  Glocal takes Global's cell caps, as it
-// did while this was a `local` flag, except under the row rule above.
+// Glocal takes Global's cell caps, as it did while the mode was a `local` flag, except under
+// the row rule above.
 template <class T>
-inline bool inter_score_ok(size_t nalpha, int M, int n, bool affine, int mode, bool single, int level) noexcept {
-    const bool local = mode == 1;
+inline bool inter_score_ok(size_t nalpha, int M, int n, bool affine, ScoreGateMode mode, bool single, int level) noexcept {
+    const bool local = mode == ScoreGateMode::Local;
     if (nalpha <= 8 && gate_override(Gate::InterScoreSmallCells) < 0 && score_short_rows<T>(M, affine, local, level)) return true;
-    if (nalpha <= 8 && mode != 0 && gate_override(Gate::InterScoreSmallCells) < 0) {
+    if (nalpha <= 8 && mode != ScoreGateMode::Global && gate_override(Gate::InterScoreSmallCells) < 0) {
         const GateRowCap rc = score_row_cap<T>(mode, affine, level);
         if (rc.n) return n <= rc.n && static_cast<size_t>(M + 1) * static_cast<size_t>(n + 1) <= rc.cells;
     }
