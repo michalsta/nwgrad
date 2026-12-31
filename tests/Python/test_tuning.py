@@ -264,10 +264,13 @@ def test_soft_budget_follows_cores_over_threads():
         return lo
 
     t = 4 * (os.cpu_count() or 1)
-    for gap in ("affine", "linear"):
-        a, b = longest(t, gap), longest(2 * t, gap)
-        ratio = ((a + 1) / (b + 1)) ** 2
-        assert 1.7 < ratio < 2.3, (gap, t, a, b)
-        # an override is taken as given, whatever the thread count
-        with _tuning.override(inter_soft_bytes=10**9, inter_group_bytes=10**9):
-            assert shares(a + 50, 2 * t, gap)
+    # (inter_min_fill 0: 64 pairs are few groups for this many threads, and a rule that
+    # sends such batches to their own fills must not decide here)
+    with _tuning.override(inter_min_fill=0):
+        for gap in ("affine", "linear"):
+            a, b = longest(t, gap), longest(2 * t, gap)
+            ratio = ((a + 1) / (b + 1)) ** 2
+            assert 1.7 < ratio < 2.3, (gap, t, a, b)
+            # an override is taken as given, whatever the thread count
+            with _tuning.override(inter_soft_bytes=10**9, inter_group_bytes=10**9):
+                assert shares(a + 50, 2 * t, gap)
