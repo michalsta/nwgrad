@@ -6209,6 +6209,115 @@ nothing was folded. Cycles at L300 were within the run-to-run noise (±5 % at lo
   is set by the same guard; the M1's denormal handling is in hardware, so the gain there
   may be small), AVX2/AVX-512 hosts.
 
+### The shared soft pass's scratch is pooled (branch `perf/soft-scratch`, 2026-12-31)
+
+**Found** by asking why the shared soft pass stopped scaling with threads (256 DNA pairs
+L150, double Global affine, nighthaven: 14.6 ms at 1 thread, 6.7 at 3, 9.4 at 6, where
+the own fills went 19.8 / 6.6 / 3.6). `getrusage` around the calls answered: the shared
+arm took ~740 minor page faults a thread a call and 4-8 ms of system time a call at 6
+threads; the own fills none. Each worker's `SoftGroup` (the forward tables of W lanes and
+the rolling rows, `inter_soft_scratch`) was a local of the worker lambda, so it was
+allocated in every call, and from ~L125 a group's scratch is past the allocator's mmap
+threshold: fresh pages each call, first-touched by every worker at once, which
+serializes in the kernel (user time doubled too, 21 -> 47 ms a call: the workers wait
+on each other's faults). At L100 uniform it stayed under the threshold and showed nothing,
+which is why no sweep had seen it; with lengths +-30 % the longest group crosses it.
+The same story as the per-call `Work` of 2026-10-27 ("pooled worker buffers"), which
+had missed this one buffer.
+
+**Fix:** `Work::sgd` / `Work::sgf`, leased with the Work from the pool
+(`score_and_grad_inter_`'s worker takes references). Nothing else changes; results are
+the same bits (the kernel never read the scratch before writing it: one worker already
+reused it from group to group).
+
+**Measured** (nighthaven AVX2, two builds, main `97b31a3` and the branch, alternated;
+256 pairs, affine Global soft, `p_softpf2.py` / `p_softscale2.py`; ms a call):
+
+| batch | threads | main | pooled | | minor faults a call, main -> pooled |
+|---|---|---|---|---|---|
+| DNA L125 double | 1 / 3 / 6 | 9.65 / 3.92 / 2.59 | 9.22 / 3.38 / 1.95 | 1.05 / 1.16 / 1.33 | 519 / 1557 / 3114 -> 0 |
+| DNA L125 +-2 % double | 6 | 4.17 | 2.17 | 1.92 | 3216 -> 0 |
+| DNA L150 +-2 % double | 1 / 3 / 6 | 14.56 / 6.85 / 9.80 | 13.87 / 5.80 / 3.54 | 1.05 / 1.18 / 2.77 | 759 / 2220 / 4436 -> 0 |
+| DNA L100 +-30 % double | 6 | 2.57 | 1.39 | 1.85 | 210-495 -> 0 |
+| DNA L100 double (under the threshold) | 1 / 3 / 6 | 5.74 / 2.37 / 1.37 | 6.15 / 2.50 / 1.24 | noise | 0 -> 0 |
+
+Over the wider table (DNA and protein, L75-L225 and three mixed-length batches, double
+and float32; the cells whose plan shares): geomean main / pooled 1.040 at 1 thread (40
+cells, 0.99-1.22), 1.085 at 3 (28, 0.99-1.31), **1.658 at 6** (28, 0.97-3.48). Shared /
+own at 6 threads went from 0.44-2.69 (16 of 28 cells over 1.3) to 0.42-1.07 (none over
+1.07).
+
+**The soft caps, re-swept with the scratch pooled: a budget per core, times cores /
+threads** (AVX2; `p_softcap.py`: shared with every cap off against the own fills, 3e7
+cells a call, lengths +-10 %, protein and DNA, double and float32, Global and Local, 3 /
+6 / 12 threads). I had expected the 6-thread caps of 2026-12-30 to prove too low, since
+they were measured with the defect. They are not: past its crossover the shared pass
+does not lose gradually, it falls 2-7x within 40 residues (6 threads affine: L140
+0.57-0.96, L160 0.75-1.36, L180 1.33-2.25, L200 2.1-3.2, L300 3.9-7.0), because the
+threads' scratch TOGETHER leaves the cache. So the crossover is a byte total, and what was
+wrong was every other thread count:
+- 3 threads: the shared pass wins to L200 affine (0.80-1.01; DNA float32 0.56) and L300
+  linear (DNA 0.56-0.84, protein 1.00-1.13), where the per-thread cap (L151 / L213) sent
+  pairs to their own fills: default / best 1.14-1.79 affine at L160-L200, 1.5-2.1 linear
+  DNA at L230-L260.
+- 12 threads on 6 cores: it loses from L120 affine (1.04-1.72; L140 1.75-2.75) and the
+  default still shared there: 1.25-1.79.
+- Affine shares at 19.4 MB (3 threads x L200), 19.1 (6 x L140-160), 19.6 (12 x L100) of
+  scratch and not at 25-28 MB: one total, ~21 MiB here (18 MiB of L3 and 6 x 1.25 of L2).
+The rule (`inter_pair_fits`, `soft_threads` / `cores`; AVX2, soft, 2 threads or more, no
+override, topology known): a thread's budget is the all-cores one (`soft_kb` 3584 KiB,
+`soft_linear_cells` 46000, both measured at 6 threads on 6 cores) times cores / threads,
+at most the one-thread caps. Per core rather than this host's total, so that a host with
+more cores keeps the measured per-core budget when all are busy. The type's hard budget
+is not asked for these pairs (the soft scratch is the larger). Every plan is now keyed on
+the thread count (table plans were not: `set_n_threads` after a call could leave a stale
+one, since `single` already depended on it).
+
+Validated (the build with the rule, default arm against the better of shared / own;
+Global, 68 cells a thread count):
+
+| threads | default / best, geomean | max | cells over 1.15 | before (same cells) |
+|---|---|---|---|---|
+| 2 | 1.014 | 1.35 | 3 | not measured |
+| 3 | 1.012 | 1.30 | 1 | 1.074, max 1.96, 12 over |
+| 4 | 1.003 | 1.25 | 1 | not measured |
+| 6 | 1.017 | 1.23 | 3 | 1.043, max 1.27, 4 over (the rule changes nothing at 6) |
+| 12 | 1.044 | 1.19 | 6 | 1.199, max 1.79, 53 over |
+
+(Of the 12-thread "before", about 1.1-1.2 in the no-group cells was the sweep's own arm
+order: default and `fill="striped"` with no groups agree in separate processes, 5.8 vs
+6.0 ms.) What is left over 1.15 is DNA float32 one length past the cap (affine L160 at 6
+threads 0.75 shared / own, linear L230 0.73, L260 at 4 threads 0.61, L300 at 3 0.61): the
+small-alphabet float32 pass crosses later than the rest. Not taken: one cap for the four.
+
+**Not done.** SSE4, AVX-512 and NEON keep their per-thread soft caps (the cliff should
+exist there too; unmeasured). The streaming `align()` keeps every buffer per call by
+design (its soft scratch too).
+
+**A Work goes back to the thread that used it last** (`WorkLease`, `Work::owner`). Found
+on wloczykij (SSE4, 64 cores on 8 NUMA nodes), where pooling alone made one cell SLOWER:
+256 DNA pairs L100 at 32 threads, 1.38 -> 1.65-1.77 ms a call. The pool handed any Work
+to any worker, so a scratch first touched on one node was used from another the next
+call; the per-call allocation it replaced had come from each thread's own arena. (The
+hard path's buffers have been pooled this way since 2026-10-27.) Now the lease looks for
+the Work this thread released last and takes any other only when there is none; the
+worker pool's threads persist, so in a steady loop each thread keeps its own. Measured,
+main / pooled / pooled + own Work, ms a call, best of 3 rounds:
+
+| wloczykij, soft double, 256 DNA pairs | 8 threads | 32 threads |
+|---|---|---|
+| L100 | 3.56 / 3.66 / 3.47 | 1.38 / 1.65 / 1.34 |
+| L125 +-2 % | 6.71 / 6.66 / 6.37 | 2.89 / 2.95 / 2.44 |
+| L150 +-2 % | 8.79 / 7.97 / 7.53 | 6.46 / 3.61 / 3.19 |
+| L100 +-30 % | 4.33 / 4.40 / 4.08 | 2.46 / 2.22 / 1.83 |
+| L200 +-2 % | 21.62 / 19.91 / 19.40 | 7.57 / 8.50 / 7.05 |
+
+So against main 1.03-1.17 at 8 threads and 1.03-2.03 at 32. (THP is [always] there: the
+faults are few and large, 11.7 ms of system time a call at L150 / 32 threads before.)
+The hard path did not move on either host (wloczykij float32 L300 / L1000, 8 and 32
+threads: 0.98-1.02; nighthaven, 6 and 12 threads, L100-L1000: 0.98-1.04), nor the soft
+path on nighthaven, a single node (0.95-1.09, inside the rounds' scatter).
+
 ### Glocal mode (branch `feat/glocal`, 2026-11-01)
 
 **What.** `AlignMode::Glocal`, `mode="glocal"`: global in A, local in B -- "A within B".

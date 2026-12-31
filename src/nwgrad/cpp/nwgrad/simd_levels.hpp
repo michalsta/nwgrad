@@ -2486,13 +2486,51 @@ inline size_t inter_one_table_max_bytes(int n_threads, bool shared_core, int lev
 //     ran at 1.6-3.3x of the own pass at L180-L200.  Affine there loses from L140 (1.56-2.0)
 //     and never gets that far: the hard budget, scaled for shared cores, is asked first.
 inline constexpr std::size_t kSoftLinearCellsAvx2One = 140000, kSoftLinearCellsAvx2Smt = 20000;
+// The shared soft pass on AVX2 with several threads: one TOTAL budget, divided by the
+// thread count (2026-12-31, nighthaven, after its scratch was pooled; p_softcap.py, caps
+// off, 3e7 cells a call, lengths +-10 %, protein and DNA, double and float32, Global and
+// Local; shared / own time).  Past its crossover the shared pass does not lose gradually,
+// it falls 2-7x within 40 residues: the threads' scratch together leaves the cache (18 MiB
+// of L3 + 6 x 1.25 MiB of L2), so the crossover is a byte total, not a size a thread:
+//   affine (160 B a cell: 5 tables of 4 double / 8 float lanes)
+//      3 threads: L200 0.80-1.01 (DNA float32 0.56), L230 1.03-1.32 (DNA float32 0.85),
+//                 L260 1.33-2.07                                  -> 19.4 MB shares, 25.6 not
+//      6 threads: L140 0.57-0.96, L160 0.75 (DNA float32) - 1.36, L180 1.33-2.25
+//                                                                -> 19.1 MB shares, 24.9 not
+//     12 threads: L100 0.58-0.90, L120 1.04-1.72, L140 1.75-2.75 -> 19.6 MB shares, 28.1 not
+//   linear (64 B a cell)
+//      3 threads: L260 0.48-1.02, L300 0.56-1.13 (protein 1.00-1.13, DNA 0.56-0.84), L350
+//                 0.97-1.70                                       -> 276000 cells / threads
+//      6 threads: L200 0.49-0.92, L230 0.72-1.28, L260 1.32-2.32
+//     12 threads: L140 0.52-0.98, L160 0.73-1.42, L200 2.04-4.24
+// So the budget a thread is the all-cores one (soft_kb 3584 KiB, soft_linear_cells 46000:
+// measured with one thread a core, 6 of 6) times cores / threads, and no more than the
+// one-thread caps: on this host 21504 KiB / threads -- 7168 at 3 threads (L213: the old
+// cap stopped at L151 there, default / best 1.14-1.79 at L160-L200), 1792 at 12 (L106: it
+// shared L120-L140 at 1.25-1.79 of the own fills), 10752 at 2 (by the model, unmeasured);
+// linear 92000 cells at 3 (the old cap lost 1.5-2.1x on DNA at L230-L260), 23000 at 12.
+// Written per core, not as this host's total, so that a host with more cores (and cache
+// with them) keeps the measured per-core budget when every core is busy.  The type's hard
+// budget (the guide fill's tables, 96 B a cell affine) is not asked for these pairs: the
+// soft scratch is the larger and decides.  Unknown topology (cores 0): the old caps.
 inline constexpr std::size_t kI16ProteinLocalKbSse4 = 3072, kI16ProteinLocalKbSse4One = 4608, kI16ProteinLocalKbAvx2One = 4096;
 template <class T>
 inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W, int Ws,
                             bool single, int level, bool small_alpha = false,
                             bool shared_core = false, bool grid_own = false,
-                            bool global_mode = false) noexcept {
+                            bool global_mode = false, int soft_threads = 0, int cores = 0) noexcept {
     const size_t cells = (la + 1) * (lb + 1);
+    // soft, AVX2, several threads, no override: the all-cores budget times cores / threads
+    // (the comment above kSoftLinearCellsAvx2One's block)
+    if (soft && soft_threads >= 2 && cores > 0 && level_is_avx2(level) &&
+        gate_override(Gate::InterSoftBytes) < 0 && gate_override(Gate::InterGroupBytes) < 0) {
+        const GateLevelCaps& sc = gate_caps(level);
+        const size_t th = static_cast<size_t>(soft_threads), co = static_cast<size_t>(cores);
+        if (affine)
+            return cells * static_cast<size_t>(Ws) * 5 * sizeof(double) <=
+                   std::min((size_t(sc.soft_kb) << 10) * co / th, size_t(sc.soft_kb_1) << 10);
+        return cells <= std::min(size_t(sc.soft_linear_cells) * co / th, kSoftLinearCellsAvx2One);
+    }
     if (!affine && !soft && small_alpha && gate_override(Gate::InterGroupBytes) < 0) {
         size_t c = 0;
         if (linear_small_caps_level(level)) c = linear_small_cells<T>(global_mode, single, shared_core && !single, grid_own);

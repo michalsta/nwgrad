@@ -1186,7 +1186,8 @@ private:
                 (!rows &&   // the score kernel keeps rows, not tables
                  !inter_pair_fits<T>(la, lb, GM == GapModel::Affine, soft, inter_w_(K), K.d.inter_w, s_.n_threads == 1, backend,
                                     params.matrix.size() <= 8, threads_share_cores(s_.n_threads),
-                                    grid_own_(la, lb, params, st.any(), soft, K.level), AM != AlignMode::Local))) {
+                                    grid_own_(la, lb, params, st.any(), soft, K.level), AM != AlignMode::Local,
+                                    s_.n_threads, physical_cores_once()))) {
                 other.push_back(i); continue;
             }
             if constexpr (nw_sat<T>)
@@ -2377,6 +2378,15 @@ private:
         // groups run on the call's own Works, never on the persistent solo_).
         const AlignParams* swp = nullptr;
         std::vector<double> sw;
+        // The shared soft pass's scratch (forward tables of W lanes, rolling rows), kept
+        // with the Work between calls.  As locals of the worker they were allocated in
+        // every call, and from ~L125 a group's scratch is past the allocator's mmap
+        // threshold: fresh pages every call, first-touched by all workers at once
+        // (nighthaven, 256 DNA pairs L150, double: 740 minor faults a thread a call,
+        // 4-6 ms of system time a call at 6 threads; the own fills, on buf, none).
+        SoftGroup<double> sgd;
+        SoftGroup<float>  sgf;
+        std::thread::id owner;   // the thread that used this Work last (WorkLease)
         // tracked hard, counts: this Work's writer buffer (BatchEngine::tc_writer_) and its scratch
         std::vector<uint32_t>* tcbuf = nullptr;
         uint32_t tcw = 0, tcgen = 0;
@@ -2418,13 +2428,27 @@ private:
         explicit WorkLease(const BatchEngine& eng) : e(eng) {
             {
                 std::lock_guard<std::mutex> lock(*e.pool_mu_);
-                if (!e.pool_.empty()) { w = std::move(e.pool_.back()); e.pool_.pop_back(); }
+                // The Work this thread used last, if it is here: its buffers were first
+                // touched by this thread (its NUMA node, and warm in its core's cache).  Any
+                // other one otherwise.  wloczykij (8 nodes), 32 threads, shared soft pass,
+                // 256 DNA pairs L100: any Work 1.73-1.77 ms a call, the thread's own 1.38.
+                auto& P = e.pool_;
+                if (!P.empty()) {
+                    const std::thread::id me = std::this_thread::get_id();
+                    size_t k = P.size() - 1;
+                    for (size_t j = P.size(); j-- > 0; )
+                        if (P[j]->owner == me) { k = j; break; }
+                    w = std::move(P[k]);
+                    if (k + 1 != P.size()) P[k] = std::move(P.back());
+                    P.pop_back();
+                }
             }
             if (w) { w->configure(e); w->new_call(); }
             else   w = std::make_unique<Work>(e);
         }
         ~WorkLease() {
             try {
+                w->owner = std::this_thread::get_id();
                 std::lock_guard<std::mutex> lock(*e.pool_mu_);
                 e.pool_.push_back(std::move(w));
             } catch (...) {}   // a failed push frees the Work; the next call builds one
@@ -2993,7 +3017,7 @@ private:
                                 grad_mode_ == GradMode::Soft, inter_w_(K), K.d.inter_w, s_.n_threads == 1, K.level,
                                 alpha_->size() <= 8, threads_share_cores(s_.n_threads),
                                 grid_own_(len_a(i), len_b(i), params_->p, tracked_, grad_mode_ == GradMode::Soft, K.level),
-                                AM != AlignMode::Local))
+                                AM != AlignMode::Local, s_.n_threads, physical_cores_once()))
             return false;
         // Linear hard fill: the shared fill gathers per lane-cell over 8 letters (the own
         // striped kernel reads a profile row) and blends on masks up to 8; its cell cap per
@@ -3620,7 +3644,7 @@ private:
             std::vector<const unsigned char*> a, b;
             std::vector<int> m, bi, bj, nb;
             std::vector<T> best, blkT;
-            SoftGroup<double> sgd; SoftGroup<float> sgf;
+            SoftGroup<double>& sgd = w.sgd; SoftGroup<float>& sgf = w.sgf;   // pooled: see Work
             std::vector<int> sok, sgp;
             std::vector<double> slogz, scnt, sgap;
             std::vector<int> cM_;   // tracked soft: each lane's chunk M (its row stride)

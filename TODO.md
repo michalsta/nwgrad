@@ -779,6 +779,15 @@ several threads.
 - **The `Work` lease of a fresh worker**: what a started thread does before its first cell
   (lease, buffers) was not separated from the start cost here.
 
+## Soft caps after the pooled scratch (2026-12-31)
+
+- AVX2's soft caps now scale with cores / threads (AGENTS.md, "The shared soft pass's
+  scratch is pooled"). SSE4, AVX-512 and NEON keep per-thread caps: sweep them with
+  `p_softcap.py`'s method (caps off, 3e7 cells a call, 3 thread counts) and see whether
+  the same total-budget cliff is there.
+- DNA float32 soft crosses one length later than the cap (shared / own 0.6-0.75 one step
+  past it at 3-6 threads): a small-alphabet float32 soft cap would take it.
+
 ## After the chunked claims (2026-12-30)
 
 - **False sharing elsewhere in the flat arrays.** The claims fix own-fill pairs in three

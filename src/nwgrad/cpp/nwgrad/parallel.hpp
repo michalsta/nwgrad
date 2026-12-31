@@ -189,8 +189,14 @@ inline int default_thread_count() noexcept {
 
 // Whether n_threads threads must share physical cores (hyperthreads): more threads than
 // physical_cores(), computed once.  False where the topology is unknown.
-inline bool threads_share_cores(int n_threads) noexcept {
+// physical_cores(), computed once: it reads a /sys file or two for every CPU (about a
+// millisecond on a 64-core host), so nothing on a per-pair or per-call path may call it.
+inline int physical_cores_once() noexcept {
     static const int p = physical_cores();
+    return p;
+}
+inline bool threads_share_cores(int n_threads) noexcept {
+    const int p = physical_cores_once();
     return p > 0 && n_threads > p;
 }
 
