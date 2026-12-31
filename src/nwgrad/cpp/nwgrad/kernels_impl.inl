@@ -749,11 +749,35 @@ static inline std::size_t striped_lookup_i16(std::int16_t* dst, const std::int16
 #endif
     if (nalpha > 32) return 0;
     // the byte planes, 32 entries each (symbols past nalpha are never indexed)
+    // Split in registers: written byte by byte and then loaded 16 at a time, no store
+    // could forward to the plane loads below, and that stall, four times a row, was 20 %
+    // of the build's samples (nighthaven, perf, protein L100 int16, 2026-12-31).
     alignas(32) unsigned char lo[32], hi[32];
-    for (int c = 0; c < 32; ++c) {
-        const std::uint16_t v = c < nalpha ? static_cast<std::uint16_t>(row[c]) : 0;
-        lo[c] = static_cast<unsigned char>(v & 0xFF);
-        hi[c] = static_cast<unsigned char>(v >> 8);
+    {
+        alignas(32) std::int16_t tab[32] = {};
+        std::memcpy(tab, row, (std::size_t)nalpha * sizeof(std::int16_t));
+#if defined(__SSE2__)
+        const __m128i m = _mm_set1_epi16(0x00FF);
+        for (int h = 0; h < 2; ++h) {
+            const __m128i a = _mm_load_si128((const __m128i*)(tab + 16 * h));
+            const __m128i b = _mm_load_si128((const __m128i*)(tab + 16 * h + 8));
+            _mm_store_si128((__m128i*)(lo + 16 * h), _mm_packus_epi16(_mm_and_si128(a, m), _mm_and_si128(b, m)));
+            _mm_store_si128((__m128i*)(hi + 16 * h), _mm_packus_epi16(_mm_srli_epi16(a, 8), _mm_srli_epi16(b, 8)));
+        }
+#elif defined(__ARM_NEON)
+        for (int h = 0; h < 2; ++h) {
+            const uint16x8_t a = vreinterpretq_u16_s16(vld1q_s16(tab + 16 * h));
+            const uint16x8_t b = vreinterpretq_u16_s16(vld1q_s16(tab + 16 * h + 8));
+            vst1q_u8(lo + 16 * h, vcombine_u8(vmovn_u16(a), vmovn_u16(b)));
+            vst1q_u8(hi + 16 * h, vcombine_u8(vshrn_n_u16(a, 8), vshrn_n_u16(b, 8)));
+        }
+#else
+        for (int c = 0; c < 32; ++c) {
+            const std::uint16_t v = static_cast<std::uint16_t>(tab[c]);
+            lo[c] = static_cast<unsigned char>(v & 0xFF);
+            hi[c] = static_cast<unsigned char>(v >> 8);
+        }
+#endif
     }
 #if defined(__AVX2__)
     {
