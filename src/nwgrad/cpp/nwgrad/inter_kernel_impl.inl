@@ -684,6 +684,9 @@ static void inter_fill_linear(InterJobT<T>& J) noexcept {
     const C cm(J);
     const auto sub = cm.sub();
     const int n = J.n, M = J.M, st = n + 1;
+    // Ragged: the Local best's column mask only past the shortest lane's end (as the score kernels).
+    [[maybe_unused]] int nmin = n;
+    if constexpr (Ragged) for (int l = 0; l < C::IW; ++l) nmin = std::min(nmin, J.nb[l]);
     ivd* H = reinterpret_cast<ivd*>(J.VM);
     const ivd z = {}, ninf = z + nw_ninf<T>, one = z + T(1);
 
@@ -736,7 +739,7 @@ static void inter_fill_linear(InterJobT<T>& J) noexcept {
             lh = v;
             if constexpr (Local) {
                 ivl upd = rb < v;
-                if constexpr (Ragged) upd &= jc <= cm.nbv;
+                if constexpr (Ragged) { if (j > nmin) upd &= jc <= cm.nbv; }
                 rb = ivsel(upd, v, rb);
                 rj = ivsel(upd, jc, rj);
             }
@@ -774,6 +777,9 @@ NWGRAD_PAGE_ALIGNED_FN static void inter_fill_affine(InterJobT<T>& J) noexcept {
     const C cm(J);
     const auto sub = cm.sub();
     const int n = J.n, M = J.M, st = n + 1;
+    // Ragged: the Local best's column mask only past the shortest lane's end (as the score kernels).
+    [[maybe_unused]] int nmin = n;
+    if constexpr (Ragged) for (int l = 0; l < C::IW; ++l) nmin = std::min(nmin, J.nb[l]);
     // Vectors a cell: one table holds M, X, Y (VX = VM + 1, VY = VM + 2).  The SSE levels have
     // the three-table layout only (inter_one_table_max_bytes never asks them for one), so
     // their kernels keep the constant: as a run-time value it cost a Piledriver 3-6 %.
@@ -857,7 +863,7 @@ NWGRAD_PAGE_ALIGNED_FN static void inter_fill_affine(InterJobT<T>& J) noexcept {
             if constexpr (Local) {
                 const ivd cur = ivmax(mv, ivmax(x, y));
                 ivl upd = rb < cur;                // first strict improvement in the row
-                if constexpr (Ragged) upd &= jc <= cm.nbv;
+                if constexpr (Ragged) { if (j > nmin) upd &= jc <= cm.nbv; }
                 rb = ivsel(upd, cur, rb);
                 rj = ivsel(upd, jc, rj);
             }
