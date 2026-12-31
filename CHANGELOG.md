@@ -227,6 +227,10 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - **Windows** (below), including building from source with MinGW-w64.
 
 ### Performance
+- Linear-gap paths and hard gradients of pairs of about 1000-2500 residues (`traceback`
+  `"auto"` / `"grid"`): 1.15-1.4x faster for the integer types and 1.03-1.24x for float32
+  on AVX2 (the exact traceback's blocks are split once more instead of being re-filled by
+  the scalar fill). Results are unchanged bit for bit.
 - float32 / double score-only batches of DNA-sized alphabets with non-integral parameters,
   Local and Glocal: whether a pair runs the shared kernel is now decided by the length of
   B rather than by the cell count, and Glocal no longer borrows Global's thresholds. A
