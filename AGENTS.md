@@ -4522,6 +4522,185 @@ arrays, and the last against main):
 | int16 score only, 1 thread: streaming `align()` | 24.53 | 23.53 | 23.54 | 0.96 |
 | later calls (plan cached): int16 score 1 thr / float32 hard 1 thr / 6 thr | 7.54 / 26.79 / 6.33 | 7.51 / 26.97 / 6.35 | 7.54 / 26.78 / 6.30 | 1.00 |
 
+**Streaming against a stored batch on short pairs** (same pairs, one thread, ms per
+100k; the stored batch's later call is 7.5 for every type): streaming int16 23.5, int32
+32.2, float32 35.0, int64 93.5; at six threads int16 10.7 against 1.5. The next section
+is what was done about it.
+
+### Score-only streaming of short pairs through stored batches (branch `perf/stream-chunks`, 2026-12-31)
+
+**Why.** The streaming loops run each type's own inter-pair score kernel and nothing
+narrower, and they convert, plan and encode on the calling thread ("The first call",
+above, has the profile). A stored batch has int8 groups, narrowed int32 / int64 / float
+groups and the per-pair tiers. Per 100k miRNA pairs at one thread streaming took 20.5 ms
+(int16), 29 (int32), 32 (float32), 55 (double) and 90 (int64); a stored batch's later
+call is 7.5 for every one of them.
+
+**What** (`BatchEngine::stream_chunked_`, called first by `align_stream`). A Full,
+untracked, `grad_mode="none"` call whose pairs average under 2^16 cells
+(`kStreamLongCells`) is cut, in input order, into chunks of N / (4 threads) pairs, at
+least 256 and at most 4096 (`kStreamChunkMin` / `Max`). Each worker scores chunks as
+private stored batches that plan for one thread. So encoding, the plan and the kernels
+all run on the workers, on a chunk that fits the cache; the memory in flight is one
+chunk a thread (streaming's promise); a worker hands its buffer pool from one chunk's
+batch to the next. `NWGRAD_STREAM_CHUNKS=0` turns it off (the A/B switch).
+- **Scores**: the stored batch's, which are the loops' (both are the exact score-only
+  kernels' values). 568 probe cells a host, on and off: no score differs from a stored
+  batch's. `tests/Python/test_stream_chunks.py` (one chunk, many chunks, long and short
+  mixed, empty sides; five types, DNA and protein, 1 and 3 threads).
+- **Errors**: anything thrown on the way (a character outside the alphabet, a pair past
+  an integer type's bound) abandons the chunks, and the loops run as before and raise
+  their own error, naming the pair. Tested.
+- **Not taken** (the loops, as before): tracks given; fewer chunks than threads, i.e.
+  under 256 pairs a thread (a stored batch costs ~10 us to set up, which small calls
+  would only lose); long pairs; int16 over more than 8 letters (no narrower shared
+  kernel exists for it: protein int16 read 0.93-0.96 at 100k pairs but 1.03-1.05 at 4096,
+  1.2 in one cell at 12 threads).
+
+**Two forms tried first and dropped**, both measured on nighthaven:
+- Chunks by cells (an eighth of a thread's share): 256 pairs of 300 residues became
+  chunks of five, too few to fill a shared group: up to 1.85x the loops.
+- Long pairs as ONE stored batch on all threads: 0.65-0.72 of the loops for a dozen long
+  pairs, but that is the task cut PR #124 gives the loops themselves, and 1.2-1.8x where
+  the fixed cost or the plan's band probe is paid per call (Global linear; DNA L3000 x 40
+  int32 2.59 -> 3.59 ms).
+
+**Measured** (one binary, `NWGRAD_STREAM_CHUNKS` 0 / 1 in alternating processes, best of
+2 x 4 s; ms a call, loops -> chunks):
+
+| 100k pairs, score only | nighthaven AVX2, 1 thr | 6 thr | wloczykij SSE4, 1 thr | 16 thr |
+|---|---|---|---|---|
+| miRNA int16 | 20.5 -> 16.4 (0.80) | 7.6 -> 5.7 (0.74) | 104.6 -> 70.1 (0.67) | 29.4 -> 14.4 (0.49) |
+| miRNA float32 | 32.0 -> 16.2 (0.51) | 9.7 -> 5.7 (0.58) | 186.8 -> 68.8 (0.37) | 34.2 -> 13.9 (0.41) |
+| miRNA int64 | 90.3 -> 16.1 (0.18) | 20.7 -> 5.7 (0.28) | 221.1 -> 70.0 (0.32) | 37.9 -> 13.7 (0.36) |
+| protein 30-60 x 50, float32 | 118.0 -> 74.5 (0.63) | 25.4 -> 17.5 (0.69) | | |
+| protein, int32 | 121.8 -> 74.6 (0.61) | 26.8 -> 17.4 (0.65) | | |
+| protein, int64 | 224.5 -> 118.1 (0.53) | | | |
+
+(The first rule, before the narrowing, also read int32 29.1 -> 16.1 and double 55.2 -> 16.3
+at one thread on nighthaven for miRNA; the short-pair route is the same in both.)
+The probe's 4096 x L50 cells (64 a thread count: two kinds, four types, modes, gap
+models), chunks / loops in the geometric mean: nighthaven 0.58 at 6 threads (0.26-1.07)
+and 0.66 at 12 (0.28-1.23, before protein int16 was excluded: its four cells were the
+ones above 1.05); wloczykij 0.52 at 16 threads (0.37-0.78), not chunked at 32 (16 chunks
+for 32 threads). Every other probe cell runs the loops either way: 0.95-1.05.
+Smaller calls: 2000 miRNA pairs 0.67-1.00 where chunked (six threads; at one thread
+1.00 on nighthaven, 0.83 on wloczykij); 200 and 20 pairs are not chunked (0.89-1.03, the
+loops both ways).
+
+**Second round, the same day: the caller's thread, hard gradients, a header-only hole.**
+- **The views route** (`BatchEngine::stream_views`, `SeqPairBatchT::align_views`; the
+  binding tries it first for plain pairs: no band, guides or tracks). The profile of a
+  chunked call at six threads had the kernels at 35 % and the rest on the calling thread:
+  the binding built two track-length vectors and a `ProblemInstance` list (56 bytes a
+  pair) that the chunk route only read the two views out of, and `stream_chunked_` read
+  every string once to average the cells. Now the chunks are cut straight from the two
+  lists of views (`stream_chunked_` takes accessors; `align_stream` passes the problem
+  list's), and the average comes from every (N / 1024)-th pair. Returns false with nothing
+  done where the chunks do not apply; the binding then goes on as before. 100k miRNA
+  pairs, score only, nighthaven, ms a call, before -> after: 1 thread 16.2 -> 14.7, 6
+  threads 5.7 -> 4.0, 12 threads 5.2 -> 3.4; protein float32 6 threads 17.4 -> 16.3.
+- **Hard gradients take the chunks too, for small alphabets** (`stream_chunk_mode_ok_`):
+  up to 8 letters, one parameter set, not int16. The gradient is a sum of integer counts,
+  exact in any order, so the result is the loops' bytes
+  (`test_chunks_give_the_loops_bytes`: 120 configurations, a child process with
+  `NWGRAD_STREAM_CHUNKS=0` against this one, scores and gradients hashed). nighthaven, 100k
+  miRNA pairs, loops -> chunks, ms: float32 52.3 -> 32.7 (1 thread), 13.7 -> 8.0 (6);
+  double 21.1 -> 8.0 (6); int32 12.3 -> 8.0 (6); 4096 pairs float32 0.48 -> 0.31 (6).
+  **Excluded, measured**: int16 (its loop already runs the narrow fill: chunks 0.96-1.14
+  of the loops) and alphabets over 8 letters, which LOSE: a stored batch keeps a dense
+  gradient a pair (3.2 KB for 20 letters) that the loops never store; protein, 100k pairs,
+  chunks / loops 1.06-1.73 at one thread and 2.4-4.3 at 6-12. A chunk route that summed
+  without storing would lift that; not built.
+- **`bitpar_precompute` through pointers** (`g_bitpar_pre_hooks`, simd_levels.hpp, set by
+  simd_levels.cpp). The engine called it directly, and it is defined only in
+  simd_levels.cpp, so a header-only consumer's `score_and_grad()` did not link; main had
+  the hole since the unit-cost tier's several-pairs pass, and nothing header-only called
+  `score_and_grad()` until `stress_batch`'s `align()` reached it through the chunks (CI's
+  ARM64 job, which builds the benchmarks). `test_header_only.cpp` now runs a batch and a
+  stream with no level unit linked.
+- **`inter_sort_keys`** takes a third counting pass, by index, for keys that arrive out
+  of index order (the int8 plan's: they had fallen back to `std::sort`).
+- **Tried, not kept: prefetching the strings** (the caster's `str` objects eight ahead,
+  the constructor's sequence bytes eight pairs ahead). nighthaven, with / without:
+  construction and first call 1.00, streaming 1.00 at one thread and 0.96-0.97 at 6-12
+  threads in two of four cells, on a freshly built list (objects adjacent on the heap).
+- **wloczykij (Piledriver, SSE4), the same tree**, 100k miRNA pairs, ms a call. Hard,
+  loops -> chunks: float32 303.5 -> 165.3 (1 thread), 44.4 -> 15.3 (16), 36.2 -> 11.9
+  (32); double 62.7 -> 15.3 (16); int32 40.6 -> 15.5 (16); int64 60.4 -> 22.1 (16); 4096
+  pairs float32 1.54 -> 0.61 (16). Score only, chunks before -> with the views route:
+  int16 70.1 -> 65.6 (1), 13.9 -> 8.8 (16); float32 14.1 -> 8.6 (16), 12.6 -> 7.6 (32).
+  Hard chunks against the loops there: 128 arrays (scores and gradients; four types,
+  DNA and protein, modes, gap models, 1 and 5 threads), none differs; the same on
+  nighthaven.
+
+**What is left.** A chunked score-only call of 100k miRNA pairs at six threads is 4.0 ms
+where a stored batch's later call is 1.5: the caller's thread still walks 200k Python
+strings (the caster), and each chunk builds a batch. Calls under 256 pairs a thread run
+the loops without the narrower kernels. Hard streaming over large alphabets, int16 hard
+and soft streaming are untouched.
+
+### Stored paths at their own size; parallel-for claims in runs (branch `perf/path-store`, 2026-12-31)
+
+**Found** while timing what it costs to read paths out (`cigars()`, `aligned()`,
+`coordinates()` against the call that stored them). On 100k miRNA pairs `cigars()` took
+LONGER at six threads than at one (7.7 against 5.8 ms), and longer than the six-thread
+alignment itself (7.1).
+- **`with_path_`** sized each pair's op vector to `len_a + len_b` words (zero-filled),
+  let the walk write its runs from the back, and erased the unused front (a memmove). The
+  vector kept that capacity: 288 bytes a 22 x 50 pair for a path of a few words. Now the
+  walk writes into scratch (512 words on the stack, `kPathScratch`; the heap for longer
+  pairs) and the pair is assigned exactly its runs. The stored words are the same.
+- **`parallel_for_` / `parallel_for_c_`** (the constructor's encoder, `cigars()`,
+  `grads_into()`, the tracks' copy) claimed ONE index at a time: the counter's cache line
+  bounced once an item, which for a pair's cigar cost more than the cigar. A worker now
+  claims a run of adjacent indices, a 64th of a thread's share and at most 1024
+  (`for_chunk_`), so a few expensive items still spread evenly.
+
+**Measured** (nighthaven, AVX2, 100k miRNA pairs A 18-25 x B ~50, affine, alternating
+processes, best of 3 x 5 s; ms a call, before -> after; the parent build is #126's head):
+
+| | 1 thread | 6 threads | 12 threads |
+|---|---|---|---|
+| `score_and_grad(keep_paths=True)`, int16 Local | 30.58 -> 28.85 (0.94) | 7.03 -> 5.92 (0.84) | |
+| same, int16 Global | 32.91 -> 31.77 (0.97) | 7.19 -> 6.32 (0.88) | |
+| same, float32 (Local at 1 thread, Global at 6) | 29.75 -> 29.02 (0.98) | 6.94 -> 5.88 (0.85) | |
+| `cigars()` | 5.65 -> 4.04 (0.72) | 7.46 -> 3.35 (0.45) | 6.44 -> 3.35 (0.52) |
+| construction | 5.52 -> 4.89 (0.89) | 5.51 -> 4.86 (0.88) | 5.53 -> 4.86 (0.88) |
+| score only (int16) / hard gradient (float32), no paths | 1.00 / 0.99 | - / 0.99 | |
+
+Peak RSS of the process with paths kept: 109 -> 85 MB (24 MB per 100k pairs). Longer
+pairs (4000 pairs, DNA L300 and protein L200, one thread): the path call 62.3 -> 62.1
+and 41.7 -> 41.7 ms (unchanged), `cigars()` 0.21 -> 0.15 and 0.19 -> 0.14. Python suite
+on nighthaven: 9024 passed.
+
+**The constructor's encoder ran on ONE thread** (found from the table above: construction
+did not move with the thread count). `parallel_for_` took its thread count from
+`call_threads_()`, which sizes a call by the batch's cells through `size()`, i.e.
+`score_.size()`, and the constructor sizes `score_` after it encodes: zero pairs, one
+thread, since calls were sized by their cells (`40ad28d`, this cycle: no release had
+it, so the changelog does not list it). The encoder now takes its count from the
+bytes it has (`bytes_threads_`: `call_threads_`'s rule with a byte for a cell).
+nighthaven, 100k miRNA pairs, ms, before -> after (both with the two changes above):
+
+| | 1 thread | 2 | 6 | 12 |
+|---|---|---|---|---|
+| construction, score-only batch | 4.90 -> 4.87 | 4.89 -> 3.77 | 4.87 -> 3.55 (0.73) | 4.87 -> 3.66 |
+| construction, hard-gradient batch | | | 5.93 -> 3.16 (0.53) | |
+| construction + first call, score only | | | 13.04 -> 10.76 (0.83) | 12.91 -> 10.55 |
+| construction + first call, hard | | | 18.46 -> 16.32 (0.88) | |
+
+Protein (30-60 x 50, 100k pairs, 6 threads): construction 5.53 -> 3.95, with the first
+call 21.4 -> 19.9. 2000 pairs: 0.07 -> 0.04 ms; 200 and 20 pairs unchanged (one thread
+either way). Later calls on the batch 1.00. What is left of construction at six threads
+is the caller's thread again: the string caster and the offsets.
+
+**What the probe also showed, untouched.** Reading alignments pair by pair from Python
+costs more than computing them: per 100k miRNA pairs, building the views `b[i]` 18 ms,
+`b[i].aligned()` 30 ms, `b[i].coordinates()` 65 ms, against 6 ms to align them all with
+six threads; `cigars()` is the only batch reader. Inside a short-pair path call (one
+thread): the int16 shared fill 50 %, the walk 19 %, the path store 14 % (before this
+change), per-group setup (`InterCommon`) 10 %.
 **Streaming against a stored batch on short pairs, as it stands** (same pairs, one
 thread, ms per 100k; the stored batch's later call is 7.5 for every type): streaming
 int16 23.5, int32 32.2, float32 35.0, int64 93.5; at six threads int16 10.7 against 1.5.

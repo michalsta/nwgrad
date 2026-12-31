@@ -1148,6 +1148,12 @@ static void bind_seq_pair_batch(nb::module_& m, const char* name) {
                 const auto& seqs_b = sb.v;
                 if (seqs_a.size() != seqs_b.size())
                     throw nb::value_error("nwgrad: align() needs seqs_a and seqs_b of equal length");
+                // Plain pairs: the engine may take the two lists as they are (many short
+                // pairs, score only), and then the per-pair lists below are never built.
+                if (band == 0 && aligned_a.empty() && aligned_b.empty() && tracks.is_none() && gap_tracks.is_none()) {
+                    BatchResult direct(params);
+                    if (self.align_views(seqs_a, seqs_b, params, parse_backend(kernel), direct)) return direct;
+                }
                 const auto [la, lg] = track_lengths(seqs_a);
                 auto tk = to_tracks(tracks, la, "tracks");
                 auto gk = to_tracks(gap_tracks, lg, "gap_tracks");
