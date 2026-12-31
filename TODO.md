@@ -870,3 +870,13 @@ several threads.
   Local, 200 x 500-1000: the shared kernel wins 1.1-1.4x and the default takes the own
   fill.  Sweep int16 / int32 over 22 / 48 / 100 / 200 x L and fit a row-length rule as for
   the float lanes (`score_row_cap`).  And AVX-512 / NEON for both.
+
+- **Integer score gate, what is left** (2026-12-31, after `perf/ragged-mask`): (1) m x L
+  shapes with m <= 48 lose in the shared kernel from 500 columns at SSE4 (0.81-0.92) and
+  s22 x 1000 on AVX2 is the other way (shared 1.14, routed own): a row-length rule for the
+  integer types, as `score_row_cap` for the floats; (2) AVX2 linear squares at L850-L1000
+  still favour the shared kernel (1.08-1.2) past the 600000 cap, which stands for the mixed
+  batch at L1000 (0.59 at 6 threads); (3) AVX-512 (no cap) and NEON (17000) were not re-swept
+  with the cheaper ragged mask; (4) at 6 threads int16 affine squares of L200-L300 read
+  0.85-0.87 of the shared arm although inside the cap: something else routes them
+  (the plan's share-of-a-thread rule?), not looked into.

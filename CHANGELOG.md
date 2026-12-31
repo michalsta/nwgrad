@@ -227,6 +227,12 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - **Windows** (below), including building from source with MinGW-w64.
 
 ### Performance
+- Score-only Local batches whose pairs differ in length (`grad_mode="none"`, the shared
+  kernel): 1.26-1.6x faster on AVX2 for pairs of 200 residues and up with integer or
+  integral parameters and for real-valued affine ones, 1.14-1.66x at SSE4. int16 batches
+  (and int32 / integral float ones that fit int16) now keep that kernel to ~500 x 500
+  (affine) and ~750 x 750 (linear) on AVX2 instead of ~200 x 200: 1.1-1.6x there. Scores
+  unchanged.
 - float32 / double score-only batches of DNA-sized alphabets with non-integral parameters,
   Local and Glocal: whether a pair runs the shared kernel is now decided by the length of
   B rather than by the cell count, and Glocal no longer borrows Global's thresholds. A

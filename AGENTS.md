@@ -4614,6 +4614,78 @@ Python suite on nighthaven 9095 passed.
 rows (the own kernel leaves the L1 again: 0.90-0.96); AVX-512 and NEON; the INTEGER lanes'
 caps come from L x L and 22 x L too (a shape sweep of int16 / int32 is in TODO.md).
 
+### Shared score kernels: the ragged mask past the shortest lane only (branch `perf/ragged-mask`, 2026-12-31)
+
+**Found** while refitting the integer score gate: `tools/gate_sweep_dna.py`'s m x L shapes
+said the shared kernel won Local to ~1000 columns, its `sq` shape that it lost from L300.
+The difference was the fixture, not the shape: the m x L batches have EQUAL lengths, `sq` is
++-10 %.  One batch, int16 affine Local, the shared arm: 8100 Mcell/s on 270-330 residue
+pairs, 12100 on exactly 300 x 300 (nighthaven).  A group of mixed B lengths runs the
+`Ragged` instantiation, whose Local best masks each lane's columns past its own end: a
+broadcast of j, a compare against the lanes' lengths and an and, at EVERY column, beside
+the kernel's dozen operations.
+
+**Now** (`inter_score_affine`, `inter_score_affine_pos`, `inter_score_linear`; the int8
+kernels `inter8_score_*` the same) the mask is applied only at columns past `nmin`, the
+group's shortest B: up to there every lane's column is real.  The plan sorts by length, so
+that is the last few columns of the row.  Values unchanged (the mask kept every lane up
+to nmin anyway).  The shared TABLE fills have the same mask and were tried too: 0.98-1.01
+(the fill is bound by its stores), reverted.  The int8 kernels: 1.00-1.01.
+
+**Measured** (nighthaven AVX2, score only, Local, the shared arm, 1 thread, Mcell/s, +-10 %
+squares; equal-length and m x L batches 0.96-1.03, the own arm 0.94-1.01):
+
+| | L100 | L200 | L300 | L500 | L1000 |
+|---|---|---|---|---|---|
+| int16 / float32 / double integral, affine | 1.10 | 8110 -> 11329 (1.40) | 8201 -> 11409 | 8213 -> 11558 | 1.00 |
+| the same, linear | 1.03-1.05 | 10680 -> 16678 (1.56) | 10777 -> 16916 | 10913 -> 17399 | 10669 -> 17023 |
+| float32 real-valued, affine | 1.14 | 3234 -> 4311 (1.33) | 3235 -> 4297 | 3251 -> 4318 | 3222 -> 4259 |
+| double real-valued, affine | 1.04 | 1534 -> 1928 (1.26) | 1525 -> 1930 | 1524 -> 1924 | 1517 -> 1913 |
+| float32 / double real-valued, linear | 1.01-1.02 | 1.01-1.02 | 1.01 | 0.99-1.01 | 0.99-1.00 |
+
+wloczykij (Piledriver, sse4), the same arm: int16 and float32 (integral) affine 1.29 / 1.17
+/ 1.16 / 1.16 / 1.14 at L100 / 150 / 200 / 300 / 500, linear 1.65 / 1.19 / 1.24 / 1.20 /
+1.23; L100 squares run shared by default there, so that is 1.27-1.66x on the default route.
+
+**The int16 Local caps, re-set.**  41000 cells (~L200) dated from 2026-12-16, when the
+shared kernel lost past L200 on ragged batches and a first raise had sunk a mixed batch
+(half 22 x 50, half long pairs of random length): both were the mask.  After it
+(gate_sweep_dna.py, +2 / -4 with 4 + 2k and +1 / -1 with 2 + k, shared / own, 1 and 6
+threads alike):
+- AVX2: +-10 % squares affine 1.40 / 1.29 / 1.20 / 1.12 / 1.08 at L200 / 250 / 300 / 400 /
+  500, 0.87-1.04 at L600-L850; linear 1.64 / 1.42 / 1.30 / 1.29 / 1.21 at L200 / 300 / 400 /
+  500 / 700 and 1.02-1.10 at L1000; m x L (m 22-200) 1.1-2.2 to 1000 columns; the mixed
+  batch affine 1.26-1.31 / 1.06-1.12 at L200 / L300 and 0.99-1.05 from L400, linear 1.49 /
+  1.28 / 1.11-1.27 / 1.15-1.20 / 1.04 at L200 / 300 / 400 / 500 / 700, 0.59-1.00 at L1000;
+  lengths L/2..2L the same (linear L1000 0.93).  -> `score_small_local` 262144 (2^18, where
+  the plan sends a pair to a task of its own anyway), `score_small_local_lin` 600000.
+  Default / better arm before: below 0.93 in 20-23 of 88 cells per (type, gap model); after,
+  2-8 of ~135 (1 and 6 threads; the rest: linear squares at L850-L1000, past the cap, and
+  single cells), geomean 0.995-1.015.
+- SSE4 (wloczykij; nighthaven forced): affine squares 1.25 / 1.11 / 1.09 / 1.07 and 1.15 /
+  1.08 / 1.06 / 1.06 at L200 / 300 / 400 / 500, mixed and L/2..2L 1.00-1.18 -> 262144; linear
+  squares 1.20 / 1.07 / 1.08 / 1.06 and 1.30 / 1.20 / 1.15 / 1.13, mixed 0.93-0.99 at L400-L700
+  on Piledriver -> 130000.  m x L with m <= 48 loses from 500 columns under either cap
+  (0.81-0.92), as before: a row-length rule as the floats' would take it (TODO.md).
+- int32 pairs inside int16's quarter rule take these (their narrowed groups).  int32's own
+  caps stay: at int32 lanes the shared kernel loses from L400 (0.55-0.86).  SSE2, AVX-512 and
+  NEON unchanged (unmeasured with the new mask; the mask change itself is level-blind).
+- The float caps of `perf/score-row-caps` were refit on nothing: re-swept on the new kernel
+  (AVX2, and SSE4 forced), default below 0.93 of the better arm in 1 of 352 and 7 of 512 cells.
+
+**A lesson for the sweeps**: an arm's speed depended on whether the fixture's lengths were
+equal, by 1.4x.  `gate_sweep_dna.py`'s `s<m>` and `sqx` shapes are equal-length, `sq`, `mix`
+and `wide` are not; fit a gate on both kinds.
+
+**Tests.** `tests/Python/test_ragged_mask.py`: A one letter repeated, whose code is also
+the padding's, so an unmasked padded column extends the match and the score exceeds its
+closed form (match x min(len A, len B)); B lengths stepping by 1, 2, 3 so that the first
+masked column is exercised; every type, both gap models, the int8 tier and past it,
+4- and 20-letter alphabets (the mask blends and the profile), shared / own / default
+routes.  Identity old against new build: 91824 score values of ragged batches (150 random
+configurations: lengths 8-260, spreads 0-40 %, both alphabets, all types, three modes), 32544
+float and 13928 integer values of the long-row probes: 0 differ.
+
 ### The int8 score tier (branch `proto/int8`, 2026-11-07)
 
 Integer score-only (int16 / int32 / int64, untracked, simd backend) first tries a score
