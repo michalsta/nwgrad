@@ -880,3 +880,18 @@ several threads.
   with the cheaper ragged mask; (4) at 6 threads int16 affine squares of L200-L300 read
   0.85-0.87 of the shared arm although inside the cap: something else routes them
   (the plan's share-of-a-thread rule?), not looked into.
+
+- **Gather caps after the by-letter profile, what is left** (2026-12-31,
+  `perf/inter-profile-shuffle`): (1) AVX-512 and NEON were not re-swept (solace and spot
+  away): their caps for alphabets over 8 letters are now too low (`p_gsw.py`-style sweep:
+  every cap off / own / default in one process; the linear caps can be lifted by override
+  since this branch); SSE2 likewise.  (2) Hard LINEAR fills of int16 lanes still win at
+  L250-L300 (1.07-1.7x) where the table byte budget (`group_kb`, set for the affine fill's
+  three tables) stops them: a budget of its own for the one-table linear fill.  (3) The
+  SSE4 int32-lane score caps follow Piledriver; nighthaven as sse4 still gains 1.05-1.18 at
+  L150-L300 beyond them.  (4) At 6 threads, L40 int16 hard Global groups read 0.88-0.89 of
+  the own fills on both levels (shared wins 1.4-1.8x at 1 thread): scaling of very short
+  groups, not looked into.  (5) The AVX-512 lookups still copy the row into a table before
+  loading it (the stall that cost the int16 lookup 20 % at AVX2); DNA rows (under 16
+  symbols) keep the byte loop.  (6) The own striped profile builds a row for every letter
+  of the alphabet (24 for BLOSUM62) though A uses at most 20.
