@@ -5932,7 +5932,16 @@ private:
     static constexpr std::size_t kGridStates = GM == GapModel::Linear ? 1 : 3;
     // The striped base block from this many segments of W lanes (fewer: the scalar block).
     static constexpr int  kGridBaseMinSeg = 2;
-    long long grid_base_cells_ = kGridBase;     // set_grid_base (tests: small blocks)
+    // NWGRAD_GRID_BASE_CELLS=<n>: the base block's cells (measuring; default kGridBase)
+    static long long grid_base_cells_env_() {
+        static const long long v = [] {
+            const char* e = std::getenv("NWGRAD_GRID_BASE_CELLS");
+            const long long x = e ? std::atoll(e) : 0;
+            return x > 0 ? x : kGridBase;
+        }();
+        return v;
+    }
+    long long grid_base_cells_ = grid_base_cells_env_();     // set_grid_base (tests: small blocks)
     long grid_striped_blocks_ = 0;
     int grid_base_w_ = 0;                       // the striped block's W, once known (per problem)
     int grid_base_min_seg_ = grid_base_min_seg_env_();   // -1: scalar always
