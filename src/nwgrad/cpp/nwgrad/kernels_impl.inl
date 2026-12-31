@@ -748,49 +748,52 @@ static inline std::size_t striped_lookup_i16(std::int16_t* dst, const std::int16
     }
 #endif
     if (nalpha > 32) return 0;
-    // the byte planes, 32 entries each (symbols past nalpha are never indexed)
-    // Split in registers: written byte by byte and then loaded 16 at a time, no store
-    // could forward to the plane loads below, and that stall, four times a row, was 20 %
-    // of the build's samples (nighthaven, perf, protein L100 int16, 2026-12-31).
-    alignas(32) unsigned char lo[32], hi[32];
-    {
-        alignas(32) std::int16_t tab[32] = {};
-        std::memcpy(tab, row, (std::size_t)nalpha * sizeof(std::int16_t));
-#if defined(__SSE2__)
-        const __m128i m = _mm_set1_epi16(0x00FF);
-        for (int h = 0; h < 2; ++h) {
-            const __m128i a = _mm_load_si128((const __m128i*)(tab + 16 * h));
-            const __m128i b = _mm_load_si128((const __m128i*)(tab + 16 * h + 8));
-            _mm_store_si128((__m128i*)(lo + 16 * h), _mm_packus_epi16(_mm_and_si128(a, m), _mm_and_si128(b, m)));
-            _mm_store_si128((__m128i*)(hi + 16 * h), _mm_packus_epi16(_mm_srli_epi16(a, 8), _mm_srli_epi16(b, 8)));
-        }
-#elif defined(__ARM_NEON)
-        for (int h = 0; h < 2; ++h) {
-            const uint16x8_t a = vreinterpretq_u16_s16(vld1q_s16(tab + 16 * h));
-            const uint16x8_t b = vreinterpretq_u16_s16(vld1q_s16(tab + 16 * h + 8));
-            vst1q_u8(lo + 16 * h, vcombine_u8(vmovn_u16(a), vmovn_u16(b)));
-            vst1q_u8(hi + 16 * h, vcombine_u8(vshrn_n_u16(a, 8), vshrn_n_u16(b, 8)));
-        }
-#else
+    // The byte planes, 32 entries each (symbols past nalpha are never indexed), kept in
+    // REGISTERS from 16 symbols up: entries 0-15 from the row, entries 16.. from the row's
+    // last 16 (an overlapping window: nothing is read past the row) moved down into place
+    // by one byte shuffle.  Built byte by byte on the stack and loaded 16 at a time, no
+    // store could forward to the plane loads, and that stall, four times a row, was 20 %
+    // of the build's samples (nighthaven, perf, protein L100 int16, 2026-12-31); a copy of
+    // the row into a zeroed table, split from there, stalled the same way and cost
+    // Piledriver 9-29 % of an own-fill protein score (wloczykij).  Under 16 symbols (DNA):
+    // the byte loop, as before.
+    alignas(16) static const unsigned char kDown[32] = {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80};
+    alignas(16) unsigned char lo[32], hi[32];
+    if (nalpha < 16) {
         for (int c = 0; c < 32; ++c) {
-            const std::uint16_t v = static_cast<std::uint16_t>(tab[c]);
+            const std::uint16_t v = c < nalpha ? static_cast<std::uint16_t>(row[c]) : 0;
             lo[c] = static_cast<unsigned char>(v & 0xFF);
             hi[c] = static_cast<unsigned char>(v >> 8);
         }
-#endif
+    }
+#if defined(__SSSE3__)
+    __m128i loA, loB, hiA, hiB;
+    if (nalpha >= 16) {
+        const __m128i m = _mm_set1_epi16(0x00FF);
+        const __m128i a0 = _mm_loadu_si128((const __m128i*)row), a1 = _mm_loadu_si128((const __m128i*)(row + 8));
+        const __m128i w0 = _mm_loadu_si128((const __m128i*)(row + nalpha - 16));
+        const __m128i w1 = _mm_loadu_si128((const __m128i*)(row + nalpha - 8));
+        const __m128i down = _mm_loadu_si128((const __m128i*)(kDown + (32 - nalpha)));
+        loA = _mm_packus_epi16(_mm_and_si128(a0, m), _mm_and_si128(a1, m));
+        hiA = _mm_packus_epi16(_mm_srli_epi16(a0, 8), _mm_srli_epi16(a1, 8));
+        loB = _mm_shuffle_epi8(_mm_packus_epi16(_mm_and_si128(w0, m), _mm_and_si128(w1, m)), down);
+        hiB = _mm_shuffle_epi8(_mm_packus_epi16(_mm_srli_epi16(w0, 8), _mm_srli_epi16(w1, 8)), down);
+    } else {
+        loA = _mm_load_si128((const __m128i*)lo); loB = _mm_load_si128((const __m128i*)(lo + 16));
+        hiA = _mm_load_si128((const __m128i*)hi); hiB = _mm_load_si128((const __m128i*)(hi + 16));
     }
 #if defined(__AVX2__)
     {
-        const __m256i loA = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)lo));
-        const __m256i loB = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)(lo + 16)));
-        const __m256i hiA = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)hi));
-        const __m256i hiB = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)(hi + 16)));
+        const __m256i loA2 = _mm256_broadcastsi128_si256(loA), loB2 = _mm256_broadcastsi128_si256(loB);
+        const __m256i hiA2 = _mm256_broadcastsi128_si256(hiA), hiB2 = _mm256_broadcastsi128_si256(hiB);
         const __m256i c70 = _mm256_set1_epi8(0x70), c16 = _mm256_set1_epi8(16);
         for (; k + 32 <= sw; k += 32) {
             const __m256i ix = _mm256_loadu_si256((const __m256i*)(idx + k));
             const __m256i ia = _mm256_add_epi8(ix, c70), ib = _mm256_sub_epi8(ix, c16);
-            const __m256i l = _mm256_or_si256(_mm256_shuffle_epi8(loA, ia), _mm256_shuffle_epi8(loB, ib));
-            const __m256i h = _mm256_or_si256(_mm256_shuffle_epi8(hiA, ia), _mm256_shuffle_epi8(hiB, ib));
+            const __m256i l = _mm256_or_si256(_mm256_shuffle_epi8(loA2, ia), _mm256_shuffle_epi8(loB2, ib));
+            const __m256i h = _mm256_or_si256(_mm256_shuffle_epi8(hiA2, ia), _mm256_shuffle_epi8(hiB2, ib));
             const __m256i w0 = _mm256_unpacklo_epi8(l, h);   // words 0-7 | 16-23
             const __m256i w1 = _mm256_unpackhi_epi8(l, h);   // words 8-15 | 24-31
             _mm256_storeu_si256((__m256i*)(dst + k), _mm256_permute2x128_si256(w0, w1, 0x20));
@@ -798,10 +801,7 @@ static inline std::size_t striped_lookup_i16(std::int16_t* dst, const std::int16
         }
     }
 #endif
-#if defined(__SSSE3__)
     {
-        const __m128i loA = _mm_load_si128((const __m128i*)lo), loB = _mm_load_si128((const __m128i*)(lo + 16));
-        const __m128i hiA = _mm_load_si128((const __m128i*)hi), hiB = _mm_load_si128((const __m128i*)(hi + 16));
         const __m128i c70 = _mm_set1_epi8(0x70), c16 = _mm_set1_epi8(16);
         for (; k + 16 <= sw; k += 16) {
             const __m128i ix = _mm_loadu_si128((const __m128i*)(idx + k));
@@ -814,8 +814,20 @@ static inline std::size_t striped_lookup_i16(std::int16_t* dst, const std::int16
     }
 #elif defined(__ARM_NEON)
     {
-        const uint8x16x2_t lt = {vld1q_u8(lo), vld1q_u8(lo + 16)};
-        const uint8x16x2_t ht = {vld1q_u8(hi), vld1q_u8(hi + 16)};
+        uint8x16x2_t lt, ht;
+        if (nalpha >= 16) {
+            const uint16x8_t a0 = vreinterpretq_u16_s16(vld1q_s16(row)), a1 = vreinterpretq_u16_s16(vld1q_s16(row + 8));
+            const uint16x8_t w0 = vreinterpretq_u16_s16(vld1q_s16(row + nalpha - 16));
+            const uint16x8_t w1 = vreinterpretq_u16_s16(vld1q_s16(row + nalpha - 8));
+            const uint8x16_t down = vld1q_u8(kDown + (32 - nalpha));   // 0x80: out of range, a zero
+            lt.val[0] = vcombine_u8(vmovn_u16(a0), vmovn_u16(a1));
+            ht.val[0] = vcombine_u8(vshrn_n_u16(a0, 8), vshrn_n_u16(a1, 8));
+            lt.val[1] = vqtbl1q_u8(vcombine_u8(vmovn_u16(w0), vmovn_u16(w1)), down);
+            ht.val[1] = vqtbl1q_u8(vcombine_u8(vshrn_n_u16(w0, 8), vshrn_n_u16(w1, 8)), down);
+        } else {
+            lt.val[0] = vld1q_u8(lo); lt.val[1] = vld1q_u8(lo + 16);
+            ht.val[0] = vld1q_u8(hi); ht.val[1] = vld1q_u8(hi + 16);
+        }
         for (; k + 16 <= sw; k += 16) {
             const uint8x16_t ix = vld1q_u8(idx + k);
             const uint8x16_t l = vqtbl2q_u8(lt, ix), h = vqtbl2q_u8(ht, ix);
