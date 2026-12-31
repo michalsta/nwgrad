@@ -4478,6 +4478,59 @@ instructions (cycles +7-15 %); L100 0.93-0.97 and int32 / int64 held.  So:
   same score.
 Not re-measured after this round: everything above (nighthaven int16, the spot window).
 
+### The first call: lazy batch arrays, the plan's key sort (branch `perf/first-call`, 2026-12-31)
+
+**Found** by profiling what a stored batch does once and a streaming `align()` does every
+call, on 100k miRNA pairs (A 18-25, B 50; nighthaven, a symbolized build). Construction
+cost 107 ns a pair, the first score-only call 165, every later call 75. Three causes:
+- **Half of construction was page faults, on one thread.** `std::vector` writes every
+  element it creates: the code arrays were zero-filled and then overwritten by the
+  parallel encoder, the guide array (m + 1 ints a pair, 9 MB here) zero-filled though a
+  score-only batch never reads it, the gradient array (16 MB for hard DNA batches)
+  zero-filled before the first call's workers write it. They are `LazyBuf` now
+  (batch_engine.hpp): `uninit()` for the codes (malloc), `zeroed()` for guides and
+  gradients (calloc: fresh pages stay untouched, read as zero, and are faulted by the
+  thread that first writes them). Same values everywhere; `ca_`, `cb_`, `guide_`, `grad_`
+  are only ever reached through `data()` / `size()`.
+- **The plan's `std::sort` was a sixth of the first score-only call.** The keys are
+  (len B, len A, index) and arrive in index order, so two stable counting passes give the
+  same order: `inter_sort_keys` (out of line, not a template; `std::sort` when the keys
+  are few against their range of lengths or out of index order). Used by the three plan
+  sorts (`ensure_plan_` twice, `inter8_plan_cut`). The order is total, so the plans are
+  the same. Tested against `std::sort` in `test_batch_engine.cpp` (`[plan]`).
+- **The encoders tested, and could throw, per character** (the streaming one also grew a
+  vector per character). `Alphabet::encode_find_bad` ORs the table's entries and tests
+  once; the error names the same character and position. Worth little: streaming 0.96,
+  construction nothing (its encode loop is bound by reading 200k Python strings).
+
+Measured (nighthaven AVX2, 100k miRNA pairs, affine Local, best of 3 processes of 4 s
+each, arms alternated; ms a call, main `97b31a3` -> sort and encoders -> with the lazy
+arrays, and the last against main):
+
+| | main | sort, encoders | + lazy arrays | / main |
+|---|---|---|---|---|
+| int16 score only, 1 thread: construction | 10.61 | 10.61 | 7.61 | 0.72 |
+| int16 score only, 1 thread: construction + first call | 27.05 | 22.18 | 19.30 | 0.71 |
+| float32 score only, 6 threads: construction + first call | 20.82 | 15.88 | 13.07 | 0.63 |
+| int32 score only, 6 threads: construction + first call | 20.77 | 15.31 | 12.96 | 0.62 |
+| float32 hard, 1 thread: construction | 15.54 | 15.54 | 7.69 | 0.49 |
+| float32 hard, 1 thread: construction + first call | 49.38 | 44.28 | 42.45 | 0.86 |
+| float32 hard, 6 threads: construction + first call | 28.89 | 23.64 | 19.02 | 0.66 |
+| double soft, 1 thread: construction + first call | 214.8 | 208.0 | 205.0 | 0.95 |
+| int16 score only, 2000 pairs, 1 thread: construction + first call | 0.33 | 0.29 | 0.29 | 0.88 |
+| float32 hard, 2000 pairs, 1 thread: construction + first call | 0.69 | 0.64 | 0.63 | 0.91 |
+| int16 score only, 1 thread: streaming `align()` | 24.53 | 23.53 | 23.54 | 0.96 |
+| later calls (plan cached): int16 score 1 thr / float32 hard 1 thr / 6 thr | 7.54 / 26.79 / 6.33 | 7.51 / 26.97 / 6.35 | 7.54 / 26.78 / 6.30 | 1.00 |
+
+**Streaming against a stored batch on short pairs, as it stands** (same pairs, one
+thread, ms per 100k; the stored batch's later call is 7.5 for every type): streaming
+int16 23.5, int32 32.2, float32 35.0, int64 93.5; at six threads int16 10.7 against 1.5.
+Streaming runs each type's own inter-pair score kernel: it has none of the stored
+batch's narrower tiers (the int8 groups, the narrowed int32 / int64 and float groups),
+and it converts and encodes 200k Python strings on every call. Not done; two ways:
+give the streaming planner those tiers, or let `align()` take sequences encoded once
+(an API question, left to the owner). With this branch a stored batch built for one
+call (19.3 ms at one thread) is already faster than streaming for every type.
 ### Rolling rows in place: the L1 ledge of the long-row kernels (branch `perf/score-rows`, 2026-12-31)
 
 **Found** in a sweep of the own score kernel by row length (nighthaven, `gate_sweep_dna.py`
