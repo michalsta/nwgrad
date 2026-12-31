@@ -5925,13 +5925,32 @@ private:
     // Tuning (measured on the prototype, tools/gridgrad): kGridK lines per dimension, base
     // blocks of kGridBase cells; memory ~ kGridK (m + n) * 3 values over all levels.
     static constexpr int  kGridK = 32;
-    static constexpr long long kGridBase = 64 * 64;   // long long: `long` is 32-bit on Windows (LLP64)
+    // Linear: 32 * 32.  Its base block is the SCALAR fill (grid_base_linear), and with
+    // kGridK lines a level the blocks on the path hold 2 / kGridK of the level's cells
+    // whatever its size: 6 % of all cells filled scalar while a top-level block is under the
+    // base size (to 2048 rows at 64 * 64), against a second, striped level over those blocks
+    // and 8 x 8 scalar blocks below it.  nighthaven (AVX2), 2026-12-31, traceback grid, 1
+    // thread, 1024 / 4096 cells: int16 and int32 1500 rows 1.15-1.30, 2000 rows 1.26-1.41, 2500
+    // rows 1.03-1.07; float32 1.06-1.18 / 1.03-1.24 / 0.97-1.02; double 1.00-1.11 / 1.03-1.14;
+    // 0.98-1.02 elsewhere (300-4500 rows; DNA and protein).  256 cells: more at 1000 rows for
+    // integers (1.00-1.16) but 0.84-0.94 for float32 at 520-1000.  Affine (a striped base
+    // block) LOSES with smaller blocks: int16 0.85-0.92 at 1500-2000 rows, floats 0.96-0.98.
+    static constexpr long long kGridBase = GM == GapModel::Linear ? 32 * 32 : 64 * 64;   // long long: `long` is 32-bit on Windows (LLP64)
     static constexpr int  kGridMin = 8;      // rows / columns per block, at least
     static constexpr int  kGridDepth = 64;   // recursion levels (never reached: ~log_k(m))
     // values a saved cell holds: M, X, Y (affine); H (linear, viterbi_linear_grid)
     static constexpr std::size_t kGridStates = GM == GapModel::Linear ? 1 : 3;
     // The striped base block from this many segments of W lanes (fewer: the scalar block).
     static constexpr int  kGridBaseMinSeg = 2;
+    // NWGRAD_GRID_K=<k>: lines per dimension per level (measuring; default kGridK)
+    static int grid_k_() {
+        static const int v = [] {
+            const char* e = std::getenv("NWGRAD_GRID_K");
+            const int x = e ? std::atoi(e) : 0;
+            return x >= 2 ? x : kGridK;
+        }();
+        return v;
+    }
     // NWGRAD_GRID_BASE_CELLS=<n>: the base block's cells (measuring; default kGridBase)
     static long long grid_base_cells_env_() {
         static const long long v = [] {
@@ -6086,7 +6105,8 @@ private:
             return;
         }
         auto& L = buf.glv[static_cast<std::size_t>(depth)];
-        const int R = std::max(kGridMin, (h + kGridK - 1) / kGridK);
+        const int gk = grid_k_();
+        const int R = std::max(kGridMin, (h + gk - 1) / gk);
         GridFwdJob<T> J{};
         J.a = a_idx_.data(); J.b = b_idx_.data(); J.blk = blkT_; J.nalpha = nalpha_;
         J.go_a = static_cast<T>(params_->gap_open_a); J.ge_a = static_cast<T>(params_->gap_extend_a);
@@ -6094,7 +6114,7 @@ private:
         J.r0 = r0; J.r1 = r1; J.c0 = c0; J.c1 = c1;
         J.top = top.p; J.top_ss = top.ss; J.top_es = top.es;
         J.left = left.p; J.left_ss = left.ss; J.left_es = left.es;
-        J.R = R; J.spacing = std::max(kGridMin, (w + kGridK - 1) / kGridK);
+        J.R = R; J.spacing = std::max(kGridMin, (w + gk - 1) / gk);
         J.rows = &L.rows; J.cols = &L.cols; J.colid = &L.colid; J.buf = &buf;
         if (grid_pick_end_) J.last = &buf.glast;   // Glocal, top level: row m comes back
         J.local = AM == AlignMode::Local ? 1 : 0;
