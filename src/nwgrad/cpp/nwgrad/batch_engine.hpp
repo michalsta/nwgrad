@@ -2333,6 +2333,14 @@ private:
         // groups run on the call's own Works, never on the persistent solo_).
         const AlignParams* swp = nullptr;
         std::vector<double> sw;
+        // The shared soft pass's scratch (forward tables of W lanes, rolling rows), kept
+        // with the Work between calls.  As locals of the worker they were allocated in
+        // every call, and from ~L125 a group's scratch is past the allocator's mmap
+        // threshold: fresh pages every call, first-touched by all workers at once
+        // (nighthaven, 256 DNA pairs L150, double: 740 minor faults a thread a call,
+        // 4-6 ms of system time a call at 6 threads; the own fills, on buf, none).
+        SoftGroup<double> sgd;
+        SoftGroup<float>  sgf;
         // tracked hard, counts: this Work's writer buffer (BatchEngine::tc_writer_) and its scratch
         std::vector<uint32_t>* tcbuf = nullptr;
         uint32_t tcw = 0, tcgen = 0;
@@ -3542,7 +3550,7 @@ private:
             std::vector<const unsigned char*> a, b;
             std::vector<int> m, bi, bj, nb;
             std::vector<T> best, blkT;
-            SoftGroup<double> sgd; SoftGroup<float> sgf;
+            SoftGroup<double>& sgd = w.sgd; SoftGroup<float>& sgf = w.sgf;   // pooled: see Work
             std::vector<int> sok, sgp;
             std::vector<double> slogz, scnt, sgap;
             std::vector<int> cM_;   // tracked soft: each lane's chunk M (its row stride)
