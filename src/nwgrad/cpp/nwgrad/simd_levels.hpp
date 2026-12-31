@@ -1725,7 +1725,7 @@ inline constexpr GateLevelCaps kGateCapsSse    { {       6600,     1700,      20
 // at L60-L100 (its groups take the byte-table lookup: 9500 Mcell/s against 6200).
 inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20000,     3072,      12288,       4700,     220000, kGateNoCap,      31000,      10300,      31000,      31000,          0, 600, 300 },   // float32 (band: 2026-12-24, below)
                                                  {       6600,     1700,      20000,     3072,      12288,       1900, kGateNoCap, kGateNoCap,       6600,       6600,       6600,       6600,      30000, 350,   0 },   // double (small_glob_lin, band: 2026-12-24)
-                                                 {      10300,     3800,       4000,     1280,       1536,      41000,    1000000, kGateNoCap,      10300,       3800,      10300,      10300,     600000 },   // int16 (2026-12-16, below; score_*: 2026-12-30, "protein score-only")
+                                                 {      10300,     3800,       4000,     1280,       1536,     262144,    1000000, kGateNoCap,      10300,       3800,      10300,      10300,     600000, 0, 0, 600000 },   // int16 (2026-12-16, below; score_*: 2026-12-30, "protein score-only")
                                                  {       1700,     3800,       4000,     2560,       2048,       5000,       8000, kGateNoCap,       1700,       3800,       1700,       1700,      14000, 0, 0, 8000 },   // int32 (small_*: 2026-12-27, below)
                                                  {       3800,     1700,       2500,     3072,      12288,       2800,       1900, kGateNoCap,       3800,       1700,       3800,       3800 },
                                                  3584, 20480, 46000,   // soft: 2026-12-30, "kSoftLinearCellsAvx2One" below
@@ -1865,6 +1865,21 @@ inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8
 //     The mixed
 //     batch that lost under the first raise (miRNA + DNA L300-500, Local 1.15-1.24) is the
 //     Local cap's business: with 41000 it runs as before (mix shape, default / best 0.94-1.0).
+//   score_small_local re-set 2026-12-31, 41000 -> 262144 affine / 600000 linear
+//     (score_small_local_lin).  The shared kernels' ragged column mask had been applied at
+//     every column (a broadcast, a compare and an and beside the Local best: 8100 Mcell/s on
+//     +-10 % lengths against 11400-12100 on equal ones); it now runs only past the shortest
+//     lane's end, and the losses that set 41000 went with it.  gate_sweep_dna.py, +2 / -4 with
+//     4 + 2k and +1 / -1 with 2 + k, shared / own, 1 and 6 threads alike: +-10 % squares
+//     affine 1.40 / 1.29 / 1.20 / 1.12 / 1.08 at L200 / 250 / 300 / 400 / 500, 0.87-1.04 at
+//     L600-L850 (both arms one route from 2^18 cells at one thread); linear 1.64 / 1.42 /
+//     1.30 / 1.29 / 1.21 at L200 / 300 / 400 / 500 / 700, 1.02-1.10 at L1000; m x L (m 22-200)
+//     1.1-2.2 to L1000; the mixed batch that sank the first raise (half 22 x 50, half 0.6-1.67
+//     L) affine 1.26-1.31 / 1.06-1.12 at L200 / L300 and 0.99-1.05 from L400, linear 1.49 /
+//     1.28 / 1.11-1.27 / 1.15-1.20 / 1.04 at L200 / 300 / 400 / 500 / 700 and 0.59-1.00 at
+//     L1000; lengths L/2..2L the same (linear L1000 0.93).  int32 pairs that pass int16's
+//     quarter rule take this row (their narrowed groups); int32's own caps stay (its kernel
+//     at int32 lanes loses from L400: 0.55-0.86).
 //   group_kb / group_kb_1 (hard and path fills; protein and DNA of +-10 % lengths, shared /
 //     own speed with the own fill now the Scores one, Aligner::auto_scores_): 6 threads the
 //     shared fill wins to L130 against the old own fill (1.2-2.0x) and collapses from L200
