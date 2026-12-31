@@ -7812,15 +7812,32 @@ TSan (cudak, gcc, `[pool]`: 37 assertions, 5 cases).
 import and all of the above holds there. Declaring it would need the `BatchTouch`
 argument redone (it reads `g_heavy` "under the GIL") and every unguarded member looked at.
 
-**Interpreter exit.** A daemon thread that is inside a released call when the
-interpreter finalizes would ask for the GIL back afterwards, and CPython before 3.14 ends
-such a thread with `pthread_exit`: a forced unwind through our frames, which aborts the
-process (CI, ARM64, Python 3.11: `test_interpreter_exit_does_not_hang[daemon_thread]`,
-child exited -6; not reproduced on x86 under 3.13, 6 runs of 6). So every release in the
-bindings is a `GilRelease` (py_exports.cpp), not `nb::gil_scoped_release`: on CPython
-< 3.14 its destructor checks `Py_IsFinalizing()` and parks the thread for good instead
-of taking the GIL (3.14 itself hangs such a thread). The k-best iterator's four releases
-had the same exposure before this branch and take the same guard.
+**Interpreter exit: a handshake, not a check.** A daemon thread that ends a released
+call after the interpreter has begun to finalize asks for the GIL back, and CPython
+before 3.14 ends such a thread with `pthread_exit`: a forced unwind, which cannot pass a
+destructor (noexcept), and the process aborts with "terminate called without an active
+exception" (CI, ARM64, Python 3.11: `test_interpreter_exit_does_not_hang[daemon_thread]`,
+child exited -6). With the GIL held through the call the thread met finalization in the
+interpreter's own C frames, where the unwind is harmless.
+- Asking `Py_IsFinalizing()` before taking the GIL (the first fix) is NOT enough: the
+  thread is usually already waiting for the GIL when finalization starts (the main
+  thread holds it from its last statement on) and is ended while it waits. cudak, Python
+  3.12, that build: the exit test failed 3 runs of 10, and a script with a slow
+  finalization (a list of 2M lists alive at exit) aborted 10 times of 10. Under 3.13 on
+  the same host neither tree aborted in 36 runs, which is why the first reproduction
+  attempt found nothing.
+- So every release in the bindings is a `GilRelease` (py_exports.cpp), and exit is a
+  handshake. An `atexit` hook registered at import (hooks run before the interpreter
+  marks itself finalizing) sets a flag, then lets the GIL go until no thread is between
+  "about to ask" and "has it": those get the GIL while the interpreter is whole. From
+  then on a thread ending a released call parks for good instead of asking (what 3.14
+  does itself). Only daemon threads are left by then; the thread running the hooks is
+  exempt, so a hook registered before nwgrad's import may still call the library. The
+  counter is raised before the flag is read, so either the thread sees the flag or the
+  hook sees the thread.
+- With it, same host and Python: exit test 0 of 10, the slow-exit script 0 of 10; it is
+  now a case of the test (`daemon_slow_exit`). The k-best iterator's four releases had
+  the same exposure before this branch and take the same guard. Compiled out on 3.14.
 
 **Measured** (nighthaven, one binary, the switch, interleaved; `p_gil2.py`):
 - Cost of a released call: **+55 ns** (the GIL out and in, the slot's mutex twice).

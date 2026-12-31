@@ -94,28 +94,62 @@ template <> struct type_caster<SeqViews> {
 // The GIL let go for a scope, as nb::gil_scoped_release, with one difference: at
 // interpreter exit.  A daemon thread that asks for the GIL once finalization has begun
 // is ended by CPython before 3.14 with pthread_exit, a forced unwind -- and that cannot
-// pass a destructor (noexcept) or nanobind's catch (...) frames: the process aborts
-// (CI, Python 3.11: tests/Python/test_thread_pool.py, a daemon thread looping
-// score_and_grad() while the main thread exits, "child exited -6").  With the GIL held
-// through the call the thread met finalization in the interpreter's own C frames, where
-// the unwind is harmless.  So ask first, and if the interpreter is going away park the
-// thread here for good, which is what CPython 3.14 does itself (PyThread_hang_thread).
-// The check can lose a race with a finalization that starts right after it; the window
-// is the few instructions before PyEval_RestoreThread.
+// pass a destructor (noexcept) or nanobind's catch (...) frames: the process aborts with
+// "terminate called without an active exception" (CI, ARM64, Python 3.11:
+// tests/Python/test_thread_pool.py, a daemon thread looping score_and_grad() while the
+// main thread exits; a thread calling pthread_exit from a destructor does the same on
+// x86).  With the GIL held through the call the thread met finalization in the
+// interpreter's own C frames, where the unwind is harmless.
+//
+// Asking Py_IsFinalizing() before taking the GIL is not enough: the thread is usually
+// ALREADY waiting for the GIL when finalization starts (the main thread holds it from its
+// last statement on), and is ended while it waits.  So the exit is a handshake:
+//  - an atexit hook (gil_exit_hook, registered at import; atexit hooks run before the
+//    interpreter marks itself finalizing) sets g_gil_exiting, then lets the GIL go until
+//    no thread is between "about to ask" and "has it" (g_gil_asking == 0): those threads
+//    get the GIL while the interpreter is still whole and go on normally;
+//  - from then on a thread that ends a released call parks for good instead of asking,
+//    which is what CPython 3.14 does itself (PyThread_hang_thread).  Only daemon threads
+//    are left by then (threading._shutdown joined the others before the hooks ran), and
+//    the thread that runs the hooks is exempt: a hook registered before nwgrad's import
+//    runs after ours and may still call into the library.
+// The counter is raised BEFORE the flag is read (both seq_cst), so either the thread sees
+// the flag or the hook sees the thread.
+#if PY_VERSION_HEX < 0x030E0000
+inline std::atomic<bool> g_gil_exiting{false};
+inline std::atomic<int>  g_gil_asking{0};
+inline std::atomic<std::thread::id> g_gil_exit_thread{};
+inline void gil_exit_hook() {
+    g_gil_exit_thread.store(std::this_thread::get_id());
+    g_gil_exiting.store(true);
+    PyThreadState* ts = PyEval_SaveThread();
+    // bounded: a thread stuck elsewhere must not hold the exit for ever
+    for (int i = 0; i < 20000 && g_gil_asking.load() != 0; ++i)
+        std::this_thread::sleep_for(std::chrono::microseconds(250));
+    PyEval_RestoreThread(ts);
+}
+#endif
 struct GilRelease {
     PyThreadState* ts;
     GilRelease() : ts(PyEval_SaveThread()) {}
     ~GilRelease() {
 #if PY_VERSION_HEX < 0x030E0000
+        g_gil_asking.fetch_add(1);
 #  if PY_VERSION_HEX >= 0x030D0000
-        const bool leaving = Py_IsFinalizing() != 0;
+        bool leaving = Py_IsFinalizing() != 0;
 #  else
-        const bool leaving = _Py_IsFinalizing() != 0;
+        bool leaving = _Py_IsFinalizing() != 0;
 #  endif
-        if (leaving)
+        leaving |= g_gil_exiting.load() && g_gil_exit_thread.load() != std::this_thread::get_id();
+        if (leaving) {
+            g_gil_asking.fetch_sub(1);
             for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
-#endif
+        }
         PyEval_RestoreThread(ts);
+        g_gil_asking.fetch_sub(1);
+#else
+        PyEval_RestoreThread(ts);
+#endif
     }
     GilRelease(const GilRelease&) = delete;
     GilRelease& operator=(const GilRelease&) = delete;
@@ -2120,6 +2154,13 @@ NB_MODULE(nwgrad_ext, m) {
     });
 
     // ── The worker pool (parallel.hpp; nwgrad._tuning; unstable, for A/B) ──────────
+#if PY_VERSION_HEX < 0x030E0000
+    // the exit handshake of GilRelease (see there); a failure to register leaves the
+    // Py_IsFinalizing() check alone
+    try {
+        nb::module_::import_("atexit").attr("register")(nb::cpp_function([]() { gil_exit_hook(); }));
+    } catch (...) { PyErr_Clear(); }
+#endif
     m.def("_gil_release_get", []() { return gil_detail::on(); });
     m.def("_gil_release_set", [](bool on) { gil_detail::g_on.store(on ? 1 : 0, std::memory_order_relaxed); },
           nb::arg("on"));
