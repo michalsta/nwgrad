@@ -2732,11 +2732,11 @@ inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W,
 // maxima, and 11 more rows for the letter masks (<= 8), the two ragged column masks and
 // the gathered match row — kept here and NOT in thread_local vectors, which made every
 // soft call abort on macOS (gcc's emulated TLS; see inter_soft_impl.inl).
-// The affine pass rounds its two row strides (n + 1 and n + 2 vectors) up to whole 64-byte
-// lines, at most 3 vectors more a row (128-bit vectors of 16 bytes): hence n + 4 and n + 5.
+// The affine pass rounds its two row strides (n + 1 and n + 2 vectors) up to an even count
+// at 256 bits (rows of whole 64-byte lines), one vector more a row: hence n + 2 and n + 3.
 inline size_t inter_soft_scratch(int n, int M, int W) {
-    return (3 * static_cast<size_t>(M + 1) * (n + 4) + static_cast<size_t>(M + 1) * (n + 5) +
-            18 * static_cast<size_t>(n + 5) + 2 * static_cast<size_t>(M + 1)) * W;
+    return (3 * static_cast<size_t>(M + 1) * (n + 2) + static_cast<size_t>(M + 1) * (n + 3) +
+            18 * static_cast<size_t>(n + 3) + 2 * static_cast<size_t>(M + 1)) * W;
 }
 
 // Whole-row banded kernel for the GuideBanded path.  viterbi_affine_simd (in

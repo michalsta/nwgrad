@@ -150,16 +150,22 @@ NWGRAD_SOFT_FMA_BODY
 NWGRAD_IS_LANES;
 const int n = J.n, M = J.M, na = J.nalpha;
 // Row strides, in vectors: the forward tables' (n + 1 columns) and the weights' / rolling
-// rows' (n + 2), each rounded up to whole 64-byte lines (2 vectors at 256 bits, 4 at 128, 1
-// at 512; inter_soft_scratch allows 3 more a row).  With a stride of an odd number of
-// 32-byte vectors, successive rows begin at alternating halves of a line, and the pass ran
-// 8-19 % slower: nighthaven, AVX2, same instructions (25.5 a cell), 8.0 against 7.1 cycles,
-// twice the store-buffer stalls (resource_stalls.sb 2.4 against 1.1 a cell).  So every EVEN
-// B length was the slow one (n + 1 odd), and odd lengths lost 8 % at 100 rows to the other
-// stride.  Padded: double 22 x 50 555 -> 638 Mcell/s, 100 x 100 460 -> 538; float32 830 ->
-// 889, 786 -> 898; at 128 bits (sse4 forced) 1-6 %.  The linear pass (one table) showed
-// nothing either way and keeps its strides.  Mechanism beyond the counters: not identified.
-constexpr int kLineVecs = sizeof(ivd) >= 64 ? 1 : static_cast<int>(64 / sizeof(ivd));
+// rows' (n + 2).  With 32-byte vectors (AVX2) both are rounded up to an even count, i.e.
+// rows of whole 64-byte lines (inter_soft_scratch allows the extra vector a row).  With a
+// stride of an odd number of 32-byte vectors, successive rows begin at alternating halves
+// of a line, and the pass ran 8-19 % slower: nighthaven, same instructions (25.5 a cell),
+// 8.0 against 7.1 cycles, twice the store-buffer stalls (resource_stalls.sb 2.4 against 1.1
+// a cell).  So every EVEN B length was the slow one (n + 1 odd), and odd lengths lost 8 % at
+// 100 rows to the other stride.  Padded: double 22 x 50 555 -> 638 Mcell/s, 100 x 100
+// 460 -> 538; float32 830 -> 889, 786 -> 898; with a busy core elsewhere and at 6 threads
+// the same.  Mechanism beyond the counters: not identified.
+// NOT at 128 bits (4 vectors a line): rounding to 4 gained 1-6 % on an Alder Lake forced to
+// sse4 and LOST up to 30 % on a Piledriver (wloczykij) wherever the stride became a
+// multiple of 256 bytes (n = 60-62: 0.70-0.76; n = 94: 0.92) -- rows a multiple of four
+// lines apart collide in its 4-way 16 KB L1 (cf. spread_rows, dp_buffer.hpp).  At 512 bits
+// every stride is whole lines already.  The linear pass (one table) showed nothing either
+// way and keeps its strides.
+constexpr int kLineVecs = sizeof(ivd) == 32 ? 2 : 1;
 const int st = (n + 1 + kLineVecs - 1) / kLineVecs * kLineVecs;
 const int w2 = (n + 2 + kLineVecs - 1) / kLineVecs * kLineVecs;
 // Glocal (align_mode 2): row 0 a free start (Local's row 0), column 0 Global's chain,

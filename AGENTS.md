@@ -4712,13 +4712,19 @@ gains 8 % from the second stride); rounding to 4 at 256 bits adds nothing.  At 1
 (sse4 forced; 4 vectors a line) rounding to 4 gains 1-6 %, to 2 nothing.  WHY a row that is
 not a whole number of lines stalls the store buffer is not identified.
 
-**Now** `inter_soft_affine` rounds both strides up to whole 64-byte lines (`kLineVecs` =
-64 / the vector's bytes: 2 at AVX2, 4 at SSE / NEON, 1 at AVX-512, where nothing changes);
-`inter_soft_scratch` allows 3 vectors more a row.  The linear pass keeps its strides (no
-effect either way: measured).  Results are bit-identical (only addresses move): 199524
-soft scores, gradient entries and gap sums of 120 random configurations (both alphabets,
-three modes, both gap models, float32 and double, temperatures 0.5-2), old against new
-build, 0 bits differ.
+**Now** `inter_soft_affine` rounds both strides up to an even number of vectors where a
+vector is 32 bytes (AVX2: rows of whole 64-byte lines); `inter_soft_scratch` allows one
+vector more a row.  At 512 bits nothing changes (every stride is whole lines).  **Not at
+128 bits**: the first form rounded to 4 vectors there (1-6 % on nighthaven forced to sse4)
+and wloczykij (Piledriver, 4-way 16 KB L1D) LOST wherever the padded stride became a
+multiple of 256 bytes: 40 rows, n = 60 / 61 / 62 (stride 1024 B) 0.76 / 0.75 / 0.77 float32
+and 0.72 / 0.70 / 0.74 double; 100 rows, n = 94 (1536 B) 0.94 / 0.92; every other length
+0.97-1.03.  Rows a multiple of four lines apart collide in a 4-way L1 (the `spread_rows`
+lesson), and a quarter of all lengths would land there.  So SSE and NEON keep the strides
+they had.  The linear pass keeps its strides (no effect either way: measured).  Results
+are bit-identical (only addresses move): 199524 soft scores, gradient entries and gap
+sums of 120 random configurations (both alphabets, three modes, both gap models, float32
+and double, temperatures 0.5-2), old against new build, 0 bits differ.
 
 **Measured** (nighthaven, old -> new build, best of 3 alternated, 1 thread, geomean over
 B lengths n = 44-57 / 60-69 / 94-107 at 22 / 40 / 100 rows, Mcell/s):
@@ -4729,9 +4735,12 @@ B lengths n = 44-57 / 60-69 / 94-107 at 22 / 40 / 100 rows, Mcell/s):
 | double affine | 561 -> 623 (1.11) | 562 -> 652 (1.16) | 457 -> 538 (1.175) | 502 -> 541 (1.08) | 0.969 / 0.981 |
 | linear, both | 0.998-1.002 | | | | |
 
-sse4 forced: double affine 1.01 / 1.03-1.04 / 1.03-1.05 at 22 / 40 / 100 rows, float32
-1.00 / 1.00 / 1.01-1.025, linear 1.000.  22 x 50 Local, the miRNA shape: float32 820 -> 887,
-double 562 -> 622.
+22 x 50 Local, the miRNA shape: float32 820 -> 887, double 562 -> 622.  With a busy loop on
+a distant core (nighthaven's stores are slower while the package sleeps, "Two timing
+hazards") and at 6 threads, double: even n 1.12-1.18 (1 thread) and 1.13-1.17 (6), odd n at
+100 rows 1.08, odd n at 22-40 rows 0.97-0.99.  Lengths where a stride is a multiple of 4096
+bytes (n = 126, 127) and of 2048 (n = 62, 63): new >= old at every one (double 22 x 126:
+381-428 -> 508-511).
 
 **The one loss is placement, not the strides**: double at odd n and 22-40 rows reads
 0.97-0.98 against the old build, at equal instructions (25.56 against 25.52 a cell), while
