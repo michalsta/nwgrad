@@ -34,7 +34,9 @@ def _params(letters, sets=1):
         return nwgrad.AlignParams(BLOSUM62, 11.0, 1.0, 11.0, 1.0)
     m = np.where(np.eye(4, dtype=bool), 2.0, -3.0)
     if sets > 1:
-        m = np.stack([m + k for k in range(sets)])
+        mats = np.ascontiguousarray(np.stack([m + k for k in range(sets)]))
+        gaps = np.ascontiguousarray(np.tile([5.0, 2.0, 5.0, 2.0], (sets, 1)))
+        return nwgrad.AlignParams.from_arrays(mats, gaps, "ACGT")
     return nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet="ACGT"), 5.0, 2.0, 5.0, 2.0)
 
 
