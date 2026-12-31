@@ -2240,11 +2240,18 @@ template <class T, bool Global>
 inline size_t inter_linear_cap(size_t nalpha, int level) noexcept {
     const GateTypeCaps& c = gate_caps(level).of<T>();
     if (nalpha <= 8) return c.linear_small == kGateNoCap ? SIZE_MAX : c.linear_small;
+    // An override REPLACES the compiled cap (None, kGateOff: no cap), as every other gate's
+    // does; of two that apply (the type's, Global's) the smaller.  Until 2026-12-31 an
+    // override could only lower the compiled cap, so no sweep's "every cap off" arm ran the
+    // shared linear fill past it: every linear table read shared = own from there.
     const uint32_t def = c.linear_gather;
-    size_t cap = def == kGateNoCap ? SIZE_MAX : def;
-    auto take = [&cap](Gate g) {
+    size_t cap = SIZE_MAX;
+    bool any = false;
+    auto take = [&cap, &any](Gate g) {
         const int64_t o = gate_override(g);
-        if (o >= 0 && static_cast<size_t>(o) < cap) cap = static_cast<size_t>(o);
+        if (o < 0) return;
+        any = true;
+        if (o != kGateOff && static_cast<size_t>(o) < cap) cap = static_cast<size_t>(o);
     };
     if constexpr (std::is_integral_v<T>) take(Gate::InterLinearIntGatherCells);
     else if constexpr (std::is_same_v<T, float>) take(Gate::InterLinearF32GatherCells);
@@ -2253,6 +2260,7 @@ inline size_t inter_linear_cap(size_t nalpha, int level) noexcept {
         if constexpr (std::is_integral_v<T>) take(Gate::InterGlobalLinearIntCells);
         else if constexpr (std::is_same_v<T, float>) take(Gate::InterGlobalLinearF32Cells);
     }
+    if (!any) cap = def == kGateNoCap ? SIZE_MAX : def;
     return cap;
 }
 // Whether a pair of lengths (la, lb) may join a shared group on `level`: its W lanes'
