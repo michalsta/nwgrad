@@ -2342,6 +2342,7 @@ private:
         // 4-6 ms of system time a call at 6 threads; the own fills, on buf, none).
         SoftGroup<double> sgd;
         SoftGroup<float>  sgf;
+        std::thread::id owner;   // the thread that used this Work last (WorkLease)
         // tracked hard, counts: this Work's writer buffer (BatchEngine::tc_writer_) and its scratch
         std::vector<uint32_t>* tcbuf = nullptr;
         uint32_t tcw = 0, tcgen = 0;
@@ -2383,13 +2384,27 @@ private:
         explicit WorkLease(const BatchEngine& eng) : e(eng) {
             {
                 std::lock_guard<std::mutex> lock(*e.pool_mu_);
-                if (!e.pool_.empty()) { w = std::move(e.pool_.back()); e.pool_.pop_back(); }
+                // The Work this thread used last, if it is here: its buffers were first
+                // touched by this thread (its NUMA node, and warm in its core's cache).  Any
+                // other one otherwise.  wloczykij (8 nodes), 32 threads, shared soft pass,
+                // 256 DNA pairs L100: any Work 1.73-1.77 ms a call, the thread's own 1.38.
+                auto& P = e.pool_;
+                if (!P.empty()) {
+                    const std::thread::id me = std::this_thread::get_id();
+                    size_t k = P.size() - 1;
+                    for (size_t j = P.size(); j-- > 0; )
+                        if (P[j]->owner == me) { k = j; break; }
+                    w = std::move(P[k]);
+                    if (k + 1 != P.size()) P[k] = std::move(P.back());
+                    P.pop_back();
+                }
             }
             if (w) { w->configure(e); w->new_call(); }
             else   w = std::make_unique<Work>(e);
         }
         ~WorkLease() {
             try {
+                w->owner = std::this_thread::get_id();
                 std::lock_guard<std::mutex> lock(*e.pool_mu_);
                 e.pool_.push_back(std::move(w));
             } catch (...) {}   // a failed push frees the Work; the next call builds one

@@ -6068,13 +6068,57 @@ cells, 0.99-1.22), 1.085 at 3 (28, 0.99-1.31), **1.658 at 6** (28, 0.97-3.48). S
 own at 6 threads went from 0.44-2.69 (16 of 28 cells over 1.3) to 0.42-1.07 (none over
 1.07).
 
-**Follow-up, not done.** The AVX2 soft caps of 2026-12-30 (`soft_kb` 3584 KiB,
-`soft_linear_cells` 46000 at several threads) were measured WITH this defect, whose cost
-grew with the group's size: their crossovers are probably too low now (at L150, the last
-length the affine cap shares at 6 threads, the shared pass now reads 0.77-0.99 of the own
-fills for DNA, 0.90-1.07 protein). Re-sweep. The streaming `align()` keeps every buffer
-per call by design (its soft scratch too). Other levels untimed; the defect is the
-allocator's, not the level's.
+**The soft caps, re-swept with the scratch pooled: a budget per core, times cores /
+threads** (AVX2; `p_softcap.py`: shared with every cap off against the own fills, 3e7
+cells a call, lengths +-10 %, protein and DNA, double and float32, Global and Local, 3 /
+6 / 12 threads). I had expected the 6-thread caps of 2026-12-30 to prove too low, since
+they were measured with the defect. They are not: past its crossover the shared pass
+does not lose gradually, it falls 2-7x within 40 residues (6 threads affine: L140
+0.57-0.96, L160 0.75-1.36, L180 1.33-2.25, L200 2.1-3.2, L300 3.9-7.0), because the
+threads' scratch TOGETHER leaves the cache. So the crossover is a byte total, and what was
+wrong was every other thread count:
+- 3 threads: the shared pass wins to L200 affine (0.80-1.01; DNA float32 0.56) and L300
+  linear (DNA 0.56-0.84, protein 1.00-1.13), where the per-thread cap (L151 / L213) sent
+  pairs to their own fills: default / best 1.14-1.79 affine at L160-L200, 1.5-2.1 linear
+  DNA at L230-L260.
+- 12 threads on 6 cores: it loses from L120 affine (1.04-1.72; L140 1.75-2.75) and the
+  default still shared there: 1.25-1.79.
+- Affine shares at 19.4 MB (3 threads x L200), 19.1 (6 x L140-160), 19.6 (12 x L100) of
+  scratch and not at 25-28 MB: one total, ~21 MiB here (18 MiB of L3 and 6 x 1.25 of L2).
+The rule (`inter_pair_fits`, `soft_threads` / `cores`; AVX2, soft, 2 threads or more, no
+override, topology known): a thread's budget is the all-cores one (`soft_kb` 3584 KiB,
+`soft_linear_cells` 46000, both measured at 6 threads on 6 cores) times cores / threads,
+at most the one-thread caps. Per core rather than this host's total, so that a host with
+more cores keeps the measured per-core budget when all are busy. The type's hard budget
+is not asked for these pairs (the soft scratch is the larger). Every plan is now keyed on
+the thread count (table plans were not: `set_n_threads` after a call could leave a stale
+one, since `single` already depended on it).
+
+Validated (the build with the rule, default arm against the better of shared / own;
+Global, 68 cells a thread count):
+
+| threads | default / best, geomean | max | cells over 1.15 | before (same cells) |
+|---|---|---|---|---|
+| 2 | 1.014 | 1.35 | 3 | not measured |
+| 3 | 1.012 | 1.30 | 1 | 1.074, max 1.96, 12 over |
+| 4 | 1.003 | 1.25 | 1 | not measured |
+| 6 | 1.017 | 1.23 | 3 | 1.043, max 1.27, 4 over (the rule changes nothing at 6) |
+| 12 | 1.044 | 1.19 | 6 | 1.199, max 1.79, 53 over |
+
+(Of the 12-thread "before", about 1.1-1.2 in the no-group cells was the sweep's own arm
+order: default and `fill="striped"` with no groups agree in separate processes, 5.8 vs
+6.0 ms.) What is left over 1.15 is DNA float32 one length past the cap (affine L160 at 6
+threads 0.75 shared / own, linear L230 0.73, L260 at 4 threads 0.61, L300 at 3 0.61): the
+small-alphabet float32 pass crosses later than the rest. Not taken: one cap for the four.
+
+**Not done.** SSE4, AVX-512 and NEON keep their per-thread soft caps (the cliff should
+exist there too; unmeasured). The streaming `align()` keeps every buffer per call by
+design (its soft scratch too).
+
+**SSE4** (wloczykij, 64 cores, THP [always], so the faults are few and large; 256 DNA
+pairs, double): L150 at 32 threads 8.36 -> 3.96 ms a call (system time 11.7 -> 0.5 ms);
+at 8 threads 8.59 -> 8.01; L200 at 8 threads 22.5 -> 20.4; L100-L125 and one thread
+unchanged.
 
 ### Glocal mode (branch `feat/glocal`, 2026-11-01)
 

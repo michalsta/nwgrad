@@ -768,10 +768,12 @@ several threads.
 
 ## Soft caps after the pooled scratch (2026-12-31)
 
-- Re-sweep the AVX2 soft caps at several threads (`soft_kb`, `soft_linear_cells`,
-  `kSoftLinearCellsAvx2Smt`): they were measured while the shared soft pass faulted its
-  scratch in on every call (AGENTS.md, "The shared soft pass's scratch is pooled"), so
-  their crossovers are probably too low. The other levels' soft caps likewise.
+- AVX2's soft caps now scale with cores / threads (AGENTS.md, "The shared soft pass's
+  scratch is pooled"). SSE4, AVX-512 and NEON keep per-thread caps: sweep them with
+  `p_softcap.py`'s method (caps off, 3e7 cells a call, 3 thread counts) and see whether
+  the same total-budget cliff is there.
+- DNA float32 soft crosses one length later than the cap (shared / own 0.6-0.75 one step
+  past it at 3-6 threads): a small-alphabet float32 soft cap would take it.
 
 ## After the chunked claims (2026-12-30)
 
