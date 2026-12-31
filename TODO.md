@@ -298,6 +298,25 @@ the sweep only has square protein pairs and 22 x L DNA pairs, so a short-A shape
   0.77x of October). Which hardware the SSE table should follow is a decision to make
   before changing it (Westmere / Sandy Bridge unmeasured; cudak has no bench setup).
 
+## Short A against long B, score only (AGENTS.md, "Short A against long B", 2026-12-30)
+
+Measured on AVX2, not fixed (the gate has one cap per lane type, no glocal, and cannot see
+whether a float batch's parameters are integral):
+- float32 non-integral affine Global past 220000 cells on wide shapes (48-100 x 5000): own
+  2058-2271 Mcell/s, shared 4190-4364.  Wants a shape term (rows << columns) for floating
+  lanes only.
+- float32 non-integral Glocal uses Global's caps: own wins at L1000 (1.25-1.35x lost),
+  shared wins affine at L5000 from 48 rows (1.2x lost).  Wants Glocal caps of its own.
+- int64 short-A Global: its int32-lane groups are capped by int32's cells; 2.0-2.9x linear,
+  1.15-1.45x affine at 22-32 rows.  Wants the batch type, not the lane type, in the gate.
+- int32 affine Global at L5000 past int16's quarter rule: int32 lanes 1.11-1.44x the own fill.
+- The rule that was added is AVX2's; AVX-512, NEON and SSE4 unswept on these shapes.
+- Hard gradients / paths, linear gaps, ONE thread, wide shapes past the 16 MiB one-thread
+  budget (100 x 10000, 200 x 10000): the shared fill is 1.8-3.1x the own fill and the
+  budget refuses it.  A rows term in `inter_pair_fits` (few rows: no one-thread budget for
+  linear) would take it; 200 x 5000 int32 goes the other way (0.66-0.83), so it needs its
+  own sweep in rows.
+
 ## Gate follow-ups from the 2026-12-24 round (AGENTS.md, "Global DNA float score-only and the adaptive band")
 
 - **The band rule's probe decides for the whole batch** (`band_probe_`, 2026-12-25: 1-4

@@ -1961,8 +1961,46 @@ inline size_t inter_group_tiles(size_t n_elig, size_t W) noexcept {
 // gathers (the InterScoreGatherCells override applies), up to 8 it blends on masks and
 // loses to the own fill from a length of its own, per mode.  Hard fills are not gated
 // by this: there the shared fill replaces the own LINEAR fill, gated by inter_linear_cap.
+// SHORT A against long B, alphabets <= 8, score only, LINEAR LOCAL (a primer, an adapter
+// or a miRNA scanned along a transcript with match / mismatch / gap scores): the cell caps
+// below were measured on pairs about as long as wide, and a pair of few rows is another
+// problem -- its own fill (the per-pair int8 tier, BatchEngine::int8_own_, or the narrowed
+// own kernel past int16's cap) pays a profile and a setup per pair for a handful of rows,
+// the shared kernel nothing.  nighthaven (AVX2), DNA m x L, L = 1000 / 2000 / 5000, 40 M-cell
+// calls, 1 and 6 threads, int16 lanes shared (an int16 batch, and the narrow groups of
+// int32, float32 and double batches with integral parameters) / the route before:
+//   22 rows 2.1-2.2 / 1.6-1.9 / 1.5-1.9, 32 rows 1.7-1.8 / 1.3-1.5 / 1.4-1.5, 48 rows
+//   1.4-1.5 / 1.1-1.3 / 1.0-1.2, 64 rows 1.2-1.3 / 1.05 / 0.86-0.97, 100 rows 1.04 / 0.93 /
+//   0.66-0.86.
+// So up to kScoreShortRowsLinear rows such a group shares whatever its cells, and is not
+// handed to the int8 tier.  AVX2 only (unmeasured elsewhere).  An inter_score_small_cells
+// override still decides alone.
+// NOT extended to the other cases the same sweep showed, each tried and withdrawn:
+//   Global / Glocal on the same rule: int64 (its groups are int32 lanes under int32's cap)
+//   gained 2.0-2.9 linear Global and 1.15-1.45 affine at 22-32 rows, but int32 affine lost
+//   0.72-0.84 at L2000 (int32 lanes against the narrowed saturating own fill), int64 linear
+//   glocal 0.65-0.84, and floating lanes (non-integral parameters) 0.68-0.84 linear.
+//   affine Local: the int8 tier wins (0.3-0.7) but for 22 x 1000 (1.12-1.16).
+// Still open there (TODO.md): float32 affine Global with non-integral parameters past its
+// 220000-cell cap on wide shapes (48-100 x 5000: own 2058-2271 Mcell/s, shared 4190-4364;
+// the own Global kernel's lazy-F crosses every lane on a row far right of the diagonal),
+// which the gate cannot tell from integral parameters, whose own route is the faster one.
+inline constexpr int kScoreShortRowsLinear = 48;
+inline bool score_short_rows_level(int level) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    (void)level;
+    return false;
+#else
+    return level == static_cast<int>(SimdLevel::Avx2);
+#endif
+}
+template <class T>
+inline bool score_short_rows(int M, bool affine, bool local, int level) noexcept {
+    return local && !affine && sizeof(T) == 2 && M <= kScoreShortRowsLinear && score_short_rows_level(level);
+}
 template <class T>
 inline bool inter_score_ok(size_t nalpha, int M, int n, bool affine, bool local, bool single, int level) noexcept {
+    if (nalpha <= 8 && gate_override(Gate::InterScoreSmallCells) < 0 && score_short_rows<T>(M, affine, local, level)) return true;
     const GateTypeCaps& c = gate_caps(level).of<T>();
     const uint32_t aff = local ? (single ? c.score_affine_1 : c.score_affine)
                                : (single ? c.score_affine_g1 : c.score_affine_g);

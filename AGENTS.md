@@ -3633,6 +3633,97 @@ with stored paths), branch / main at L60 / L100 / L200 / L400 / L1000: int32 Glo
 gate off 0.99-1.01 in every cell.  Without stored paths (5 rounds): 0.59-0.84 Global,
 0.71-0.97 Local.  AVX-512, NEON and the targets' sse4 (skynet / wloczykij): not yet timed.
 
+### Short A against long B: linear Local score-only groups stay shared (branch `perf/short-rows`, 2026-12-30)
+
+**Found** by a sweep of the shape the gate sweeps never ran: m x L DNA pairs with m = 22 ..
+250 rows and L = 1000 / 2000 / 5000 columns, score only (`tools/gate_sweep_dna.py` with an
+`s<m>` shape, 40 M-cell calls, arms shared / own / default interleaved; nighthaven, AVX2,
+1 and 6 threads).  The cell caps of `inter_score_ok` were measured on pairs about as long
+as wide; a pair of few rows is another problem: its own fill pays a profile and a setup per
+pair for a handful of rows, the shared kernel nothing.  Most routes were right already
+(median default / best 1.000 over 288 cells at 22 rows).  The one family that was not:
+
+**Linear Local on int16 lanes** -- an int16 batch, and the narrow groups of int32, float32
+and double batches with integral parameters (+1 / -1 / gap 1: a primer, an adapter or a
+miRNA scanned along a transcript).  Two gates sent it to own fills: `int8_own_` (a group
+of rows of >= 32 int8 segments goes to the per-pair int8 tier: L >= 1024 at AVX2), and
+int16's 41000-cell Local cap (22 x 2000 is 46000).  Shared int16 kernel 15400 Mcell/s at 22
+x 1000 against 7400 for the int8 tier and 9900 for the own kernel without it.
+
+**The rule** (`score_short_rows`, `kScoreShortRowsLinear` = 48, simd_levels.hpp): a linear
+Local group of at most 48 rows on int16 lanes shares whatever its cells
+(`inter_score_ok<int16_t>`), and `int8_own_` leaves a linear group of at most 48 rows
+alone (int16 and int32 batches; int64, whose groups are int32 lanes, keeps the tier:
+0.7-1.17).  AVX2 only.  An `inter_score_small_cells` override still decides alone.
+New default / old default, 1 thread | 6 threads, L1000 / L2000 / L5000:
+
+| rows | int16 | int32 | float32, double (integral parameters) |
+|---|---|---|---|
+| 22 | 2.13 1.73 1.45 \| 2.09 1.92 1.87 | 2.22 1.82 1.73 \| 2.17 1.90 1.85 | 1.00 1.66-1.71 1.55-1.76 \| 1.00 1.84-1.91 1.79-1.84 |
+| 32 | 1.80 1.34 1.50 \| 1.74 1.51 1.39 | 1.68 1.49 1.36 \| 1.74 1.58 1.45 | 1.0 1.38-1.51 1.35-1.38 \| 1.0 1.47-1.52 1.39-1.42 |
+| 48 | 1.47 1.08 1.04 \| 1.41 1.21 1.15 | 1.43 1.26 1.17 \| 1.40 1.23 1.15 | 1.34-1.41 1.17-1.21 1.06-1.15 \| 1.37-1.40 1.19-1.22 1.15-1.19 |
+
+(float32 / double at L1000 were under the cap already.)  The 900 other cells of the sweep
+(Global, Glocal, affine, 64 and 100 rows, int64, non-integral parameters): median 1.000, 13
+below 0.93 and 14 above 1.07, the six-thread noise of unchanged routes.  Shorter B (L200-
+L700, where the caps shared and the tier did not run): 0.94-1.07, median 1.001.
+
+**Tried on the same rule and withdrawn** (the first cut exempted Global / Glocal too):
+int64 gained 2.0-2.9 linear Global and 1.15-1.45 affine Global at 22-32 rows (its groups
+are int32 lanes under int32's 14000-cell cap, and its own linear Global fill runs 2850
+Mcell/s on these shapes), but int32 affine lost 0.72-0.84 at L2000 (past int16's quarter
+rule its groups are int32 lanes, slower than the narrowed saturating own fill), int64
+linear glocal 0.65-0.84 and floating lanes (non-integral parameters) 0.68-0.84 linear.  The
+gate has one cap instance per LANE type and no mode beyond local / not, so the int64
+cases cannot be told from int32's own-lane groups, nor glocal from global.
+
+**Holes the sweep found and this does not close** (TODO.md):
+- float32, non-integral parameters, affine Global, past the 220000-cell cap on wide shapes:
+  48-100 x 5000 runs own at 2058-2271 Mcell/s where the shared kernel runs 4190-4364
+  (2.0x).  The own Global kernel's lazy-F crosses every lane on a row that lies far right
+  of the diagonal.  The gate cannot tell these from integral parameters, whose own route
+  (narrowed, 5560) is the faster one.
+- float32 Glocal with non-integral parameters takes Global's caps, and its crossover runs
+  the other way: own wins at L1000 (affine 5029-6056 against 4023-4781 shared, linear
+  5512-6630 against 4219-4949: default shared, 1.25-1.35x lost), shared wins affine at
+  L5000 from 48 rows (3876-4148 against 3241-3329: default own, 1.2x lost).
+- int32 affine Global at L5000 (past int16's quarter rule): int32-lane groups 6910 against
+  the own fill's 5560 (1.11-1.44x), capped out at 8000 cells; at L2000 the own fill wins.
+- affine Local at 100-150 rows x L1000: shared 1.13-1.16 (int16, int32, float32, double).
+
+**Hard gradients and paths on the same shapes: swept, nothing changed.**  DNA m x L, m = 22 /
+48 (L100-L2000) and 22 / 48 / 100 / 200 (L2000-L10000), int16 / int32 / float32 (integral
+and non-integral parameters), three modes, both gap models, arms default / own
+(`fill="striped"`) / shared (`inter_group_bytes` off), 1 and 6 threads and part of a
+12-thread run, 2666 cells, scores equal in all.  To L2000: median default / best 1.000, 39 of 1440 cells over 1.10, all
+at one shape each (48 x 1000 affine Global at 1 thread, 48 x 2000 linear at 6: the byte
+budget's edge).  What the wide shapes look like, for whoever tunes this next:
+- **Linear, one thread** (shared / own; integral parameters): L2000 1.7-2.5 at 22-200
+  rows; L5000 a tie for int16 and float32, 1.3-1.8 for int32 at 22-100 rows and 0.66-0.83
+  at 200; L10000 1.5-3.2 at 22-100 rows, 1.8-2.0 at 200.  Non-integral float32 1.1-1.8.
+  The one-thread budget (`group_small_kb_1`, 16 MiB, from L x L sweeps) lets the default
+  take it to 48 x 10000; it misses at 100 x 10000 (int32 2.7-3.1x, float32 2.3-2.7x lost)
+  and 200 x 10000 (1.8-2.0x).
+- **Linear, 6 threads:** shared wins at 22 x 2000 (1.8-2.5; taken) and, for hard gradients,
+  48 x 2000 (1.1-2.2; not taken; paths 0.9-1.1).  From 100 rows it collapses (0.25-0.5: W
+  pairs' tables against six cores' memory), and at L5000-L10000 int32 reads 0.13-0.77; the
+  budget sends all of those to own fills, rightly.  12 threads (22 rows only were run): the
+  default is own; shared / own 0.5-0.8 but for hard Global int16 / int32 at 22 x 2000 (1.6-1.9).
+- **Affine, integral parameters: a tie** (0.97-1.03 at one thread, 0.87-1.16 at six) at
+  every shape to 200 x 5000; at L10000 the own fill wins from 48 rows (0.56-0.64 at one
+  thread, 0.11-0.14 at six), taken.
+- **Affine, non-integral float32, one thread:** shared 1.3-2.2x at 22-48 x 2000, 22 x 5000
+  and 100 x 2000; own 1.2-4x from 48 x 5000 (Local / Glocal) and 100 x 5000.  The default
+  follows but for 100 x 2000 (runs own: 1.3-1.7x lost) and 48 x 5000 Global (own: 1.18x).
+  Six threads: own everywhere (0.05-0.6), taken.
+
+**Checks.** `tests/Python/test_short_rows.py` (every type, gap model and mode at 22 / 48 /
+49 / 100 rows, integral and non-integral parameters, 1 and 3 threads, an underfilled group:
+the compiled route's scores equal the own fills' bit for bit; every level against
+scalar_fallback): 124 passed.  The sweeps compare every arm's scores: equal in all 2160
+configurations.  nighthaven suite 8821 passed.  The rule is AVX2-gated code: NEON, AVX-512
+and SSE4 run what they ran.
+
 ### The gates after 0.8.0: stale int16 budgets, serial groups, the Scores fill (branch `perf/gates-catchup`, 2026-12-16)
 
 **Found** by re-running, on 0.8.0 (`2834185`), the fleet cells a competitor still won

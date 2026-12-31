@@ -3934,7 +3934,7 @@ private:
             narrow_job_ids_(ids, real, W, L, job);
             if (!inter_score_ok<NI>(alpha_->size(), L.M, L.n, GM == GapModel::Affine, AM == AlignMode::Local,
                                     s_.n_threads == 1, nbackend) ||
-                int8_own_(nbackend, L.nb.data(), static_cast<int>(real), w.full))   // rows the int8 tier takes
+                int8_own_(nbackend, L.nb.data(), static_cast<int>(real), L.M, w.full))   // rows the int8 tier takes
                 return false;
             const size_t sz = static_cast<size_t>(L.n + 1) * W;
             if constexpr (GM == GapModel::Linear) {
@@ -4052,7 +4052,7 @@ private:
                 // (int8_own_: a group of long rows the per-pair int8 tier would take; the
                 // int8 groups' pairs, <= 127 columns, are never that long)
                 if (!inter_score_ok<T>(alpha_->size(), M, n, GM == GapModel::Affine, AM == AlignMode::Local, s_.n_threads == 1, PL.backend) ||
-                    int8_own_(PL.backend, nb.data(), static_cast<int>(real), w.full)) {   // short pairs only
+                    int8_own_(PL.backend, nb.data(), static_cast<int>(real), M, w.full)) {   // short pairs only
                     for (size_t l = 0; l < real; ++l) own(ids[l]);
                     return;
                 }
@@ -4405,12 +4405,20 @@ private:
     // (they are what the shared kernel is for, and an int8 form of it is a separate tier).
     // The test itself is out of line (score8_own in simd_levels.cpp): this TU's inline
     // budget (see Aligner::score_i8_).
+    // Not a linear group of few rows (M: its longest A; score_short_rows, simd_levels.hpp):
+    // there the per-pair tier's profile and setup cost more than its 16-64 cells a step
+    // win back, and the shared kernel is 1.4-2.2x faster (int64, whose groups are int32
+    // lanes, keeps the tier: 0.7-1.17).
     template <class Al>
-    bool int8_own_(int backend, const int* nb, int real, const Al&) const {
+    bool int8_own_(int backend, const int* nb, int real, int M, const Al&) const {
         if constexpr (!nw_is_int<T> || AM != AlignMode::Local) {
-            (void)backend; (void)nb; (void)real; return false;
+            (void)backend; (void)nb; (void)real; (void)M; return false;
         } else {
             if (tracked_ || backend < 0 || !Al::int_narrow_env()) return false;
+            if constexpr (GM == GapModel::Linear && sizeof(T) <= 4) {
+                if (M <= kScoreShortRowsLinear && score_short_rows_level(backend) &&
+                    gate_override(Gate::InterScoreSmallCells) < 0) return false;
+            }
             const auto f = level_kernels(backend).score8_own;
             if (!f) return false;
             const NwIntBound<T>& ib = params_->ib;
