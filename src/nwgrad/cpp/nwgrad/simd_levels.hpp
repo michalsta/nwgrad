@@ -2132,27 +2132,35 @@ inline GateRowCap score_row_cap(ScoreGateMode mode, bool affine, int level) noex
     (void)mode; (void)affine; (void)level;
     return GateRowCap{0, 0};
 }
-// float32 affine GLOBAL over small alphabets, a WIDE shape (one side over twice the other):
-// shared at any size.  The cell cap (220000 on AVX2) is where the pair's own fill starts to
-// win on pairs about as long as wide, and it wins there by the adaptive band; a pair whose
-// length difference is over half its longer side has no band to take (the band's diagonals
-// would cover over half the table: band_max_pct), and its own score kernel -- lazy-F
-// crossing every lane on rows far right of the diagonal -- runs 3000-3600 Mcell/s where the
-// shared kernel runs 4800-5000 at any size.  nighthaven (AVX2), 2026-12-31, non-integral
-// parameters, own / shared: 22 x 50-5000 0.24-0.54, 48 x L 0.25-0.63, 100 x L 0.38-0.77, 200
-// x 500-5000 0.63-0.86 (1 and 6 threads); before this rule the pairs past the cap ran their
-// own fill: 48 x 5000 0.57, 100 x 5000 0.64-0.78, 200 x 2000 0.75, 200 x 5000 0.69-0.86 of
-// the shared kernel's speed.  band_score_own leaves such a pair alone too.  AVX2 only.
-// (double and linear gaps are mixed on wide shapes, within 0.85-1.0 either way: unchanged.)
+// Floating lanes, GLOBAL, small alphabets, a WIDE shape (one side over twice the other):
+// caps of their own.  The Global cell caps are where the pair's own fill starts to win on
+// pairs about as long as wide, and it wins there by the adaptive band; a pair whose length
+// difference is over half its longer side has no band to take (its diagonals would cover
+// over half the table: band_max_pct) and runs its own score kernel, lazy-F crossing every
+// lane on rows far right of the diagonal.  nighthaven (AVX2), 2026-12-31, non-integral
+// parameters, 22 / 48 / 100 / 200 x L, L 50-5000, 1 and 6 threads, own / shared speed:
+//   float32 affine: 0.24-0.86 in EVERY cell (shared 4800-5000 Mcell/s at any size, own
+//     3000-3600) -- shared at any size.  Past the 220000-cell cap these ran their own fill:
+//     48 x 5000 0.57, 100 x 5000 0.64-0.78, 200 x 2000 0.75, 200 x 5000 0.69-0.86.
+//   float32 linear: shared to ~40000 cells (22 x 1000 0.95, 100 x 300 0.92, 200 x 300 0.96;
+//     own from 100 x 500 1.06, 200 x 500 1.11-1.14, 48 x 1000 1.10-1.12); the cap was 200000.
+//   double affine: shared to ~45000 cells (48 x 500 0.99, 200 x 300 0.99; own 100 x 700 1.10,
+//     200 x 1000 1.16-1.20); at 5000 columns the two tie again (0.89-1.01).
+//   double linear: shared to ~9000 cells (22 x 300 0.96; own 22 x 500 1.06, 48 x 300 1.08,
+//     48 x 1000 1.30).
+// band_score_own leaves a wide pair of these types to this gate.  AVX2 only.
+// Returns the cells up to which a wide pair shares: SIZE_MAX any size, 0 no rule.
 template <class T>
-inline bool score_wide_shared(size_t nalpha, int M, int n, bool affine, int level) noexcept {
+inline size_t score_wide_cap(size_t nalpha, int M, int n, bool affine, int level) noexcept {
 #if !(defined(__aarch64__) || defined(_M_ARM64))
-    if constexpr (std::is_same_v<T, float>)
-        return affine && nalpha <= 8 && level == static_cast<int>(SimdLevel::Avx2) &&
-               2 * static_cast<long long>(std::min(M, n)) < static_cast<long long>(std::max(M, n));
+    if (std::is_floating_point_v<T> && nalpha <= 8 && level == static_cast<int>(SimdLevel::Avx2) &&
+        2 * static_cast<long long>(std::min(M, n)) < static_cast<long long>(std::max(M, n))) {
+        if constexpr (sizeof(T) == 4) return affine ? SIZE_MAX : size_t(40000);
+        else                          return affine ? size_t(45000) : size_t(9000);
+    }
 #endif
     (void)nalpha; (void)M; (void)n; (void)affine; (void)level;
-    return false;
+    return 0;
 }
 // Glocal takes Global's cell caps, as it did while the mode was a `local` flag, except under
 // the row rule above.
@@ -2160,7 +2168,10 @@ template <class T>
 inline bool inter_score_ok(size_t nalpha, int M, int n, bool affine, ScoreGateMode mode, bool single, int level) noexcept {
     const bool local = mode == ScoreGateMode::Local;
     if (nalpha <= 8 && gate_override(Gate::InterScoreSmallCells) < 0 && score_short_rows<T>(M, affine, local, level)) return true;
-    if (mode == ScoreGateMode::Global && gate_override(Gate::InterScoreSmallCells) < 0 && score_wide_shared<T>(nalpha, M, n, affine, level)) return true;
+    if (mode == ScoreGateMode::Global && gate_override(Gate::InterScoreSmallCells) < 0) {
+        const size_t wc = score_wide_cap<T>(nalpha, M, n, affine, level);
+        if (wc) return static_cast<size_t>(M + 1) * static_cast<size_t>(n + 1) <= wc;
+    }
     if (nalpha <= 8 && mode != ScoreGateMode::Global && gate_override(Gate::InterScoreSmallCells) < 0) {
         const GateRowCap rc = score_row_cap<T>(mode, affine, level);
         if (rc.n) return n <= rc.n && static_cast<size_t>(M + 1) * static_cast<size_t>(n + 1) <= rc.cells;
@@ -2195,7 +2206,7 @@ inline bool band_score_own(size_t nalpha, size_t la, size_t lb, bool affine, int
     const uint32_t from = affine ? c.score_small_band : c.score_small_band_lin;
     const size_t mn = std::min(la, lb);
     if (from == 0 || mn < from) return false;
-    if (bm != 2 && score_wide_shared<T>(nalpha, static_cast<int>(la), static_cast<int>(lb), affine, level)) return false;   // no band to take
+    if (bm != 2 && score_wide_cap<T>(nalpha, static_cast<int>(la), static_cast<int>(lb), affine, level)) return false;   // no band to take
     return bm == 2 || mn >= static_cast<size_t>(band_min_len());
 }
 // The cell cap for a linear hard pair of T: over 8 letters the level's per-type gather

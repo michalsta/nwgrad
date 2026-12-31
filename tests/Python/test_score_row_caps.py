@@ -1,6 +1,6 @@
 """Float score-only batches over small alphabets, Local and Glocal: the shared kernel is
 kept by the ROW LENGTH (len B), not by the cells (score_row_cap, simd_levels.hpp; AVX2 and
-SSE); float32 affine Global pairs of a wide shape share at any size (score_wide_shared).
+SSE); Global pairs of a wide shape have caps of their own (score_wide_cap).
 Routing only: the scores are the own fills' under every route.  The rule itself is checked
 in tests/cpp/test_score_gate.cpp (the plan does not show a gate that acts in the worker)."""
 import zlib

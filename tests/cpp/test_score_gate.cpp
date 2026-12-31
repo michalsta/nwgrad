@@ -75,14 +75,19 @@ TEST_CASE("score gate: what the row rule leaves alone", "[gate]") {
     CHECK(ok<float>(100, 5000, true, N));
     CHECK(ok<float>(600, 1201, true, N));
     CHECK(ok<float>(5000, 700, true, N));
-    CHECK(no<float>(100, 5000, false, N));         // linear: its own cap (200000 cells)
+    // the other floating cases: a wide pair's own cell cap
+    CHECK(ok<float>(100, 300, false, N));   CHECK(no<float>(100, 500, false, N));   CHECK(no<float>(100, 5000, false, N));
+    CHECK(ok<double>(48, 500, true, N));    CHECK(no<double>(100, 700, true, N));
+    CHECK(ok<double>(22, 300, false, N));   CHECK(no<double>(22, 500, false, N));
     CHECK(no<float>(100, 5000, true, N, SimdLevel::Sse4));
     CHECK(no<float>(100, 5000, true, N, SimdLevel::Avx2, 20));
     CHECK(!band_score_own<float>(4, 700, 5000, true, static_cast<int>(SimdLevel::Avx2)));
     CHECK(band_score_own<float>(4, 700, 5000, true, static_cast<int>(SimdLevel::Avx2)) ==
           band_score_own<float>(4, 5000, 700, true, static_cast<int>(SimdLevel::Avx2)));
-    CHECK(band_score_own<double>(4, 700, 5000, true, static_cast<int>(SimdLevel::Avx2)) ==
-          band_score_own<double>(4, 700, 800, true, static_cast<int>(SimdLevel::Avx2)));
+    CHECK(!band_score_own<double>(4, 700, 5000, true, static_cast<int>(SimdLevel::Avx2)));
+    // integer lanes: the band rule does not look at the shape
+    CHECK(band_score_own<std::int32_t>(4, 700, 5000, true, static_cast<int>(SimdLevel::Avx2)) ==
+          band_score_own<std::int32_t>(4, 700, 800, true, static_cast<int>(SimdLevel::Avx2)));
     // integer lanes: cells, Glocal as Global
     for (bool affine : {true, false})
         for (int M : {22, 100, 400})
