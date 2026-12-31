@@ -39,7 +39,10 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <cstdlib>
 #include <limits>
+#include <new>
+#include <type_traits>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -138,7 +141,84 @@ void inter_cut_groups(std::vector<Key>& keys, size_t W, size_t tile, LenA la, Le
 }
 
 // The batch plan's key: one pair by its lengths (ensure_plan_).
+// A batch-wide array the constructor must not touch.  std::vector writes every element it
+// creates, on the constructing thread: per 100k miRNA pairs that was 17 MB of fresh pages
+// faulted in one by one before any work started -- the code arrays (which the parallel
+// encoder then overwrites), the guides (which a score-only batch never reads) and the
+// gradients (which the first call's workers write).  Construction 10.6 -> 7.6 ms for a
+// score-only batch, 15.5 -> 7.7 for hard gradients (nighthaven, one thread, 2026-12-31;
+// AGENTS.md, "The first call").  uninit(): malloc, the contents unspecified
+// until written.  zeroed(): calloc, which hands out fresh pages untouched (they read as
+// zero and are faulted by whoever first writes them).  Trivial T only.
+template <class T>
+class LazyBuf {
+    static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>);
+    T* p_ = nullptr;
+    size_t n_ = 0;
+    void take_(void* q, size_t n) {
+        if (!q) throw std::bad_alloc();
+        std::free(p_);
+        p_ = static_cast<T*>(q); n_ = n;
+    }
+public:
+    LazyBuf() = default;
+    LazyBuf(const LazyBuf&) = delete;
+    LazyBuf& operator=(const LazyBuf&) = delete;
+    LazyBuf(LazyBuf&& o) noexcept : p_(o.p_), n_(o.n_) { o.p_ = nullptr; o.n_ = 0; }
+    LazyBuf& operator=(LazyBuf&& o) noexcept {
+        if (this != &o) { std::free(p_); p_ = o.p_; n_ = o.n_; o.p_ = nullptr; o.n_ = 0; }
+        return *this;
+    }
+    ~LazyBuf() { std::free(p_); }
+    void uninit(size_t n) {
+        if (n > std::numeric_limits<size_t>::max() / sizeof(T)) throw std::bad_alloc();
+        take_(std::malloc(std::max<size_t>(n, 1) * sizeof(T)), n);
+    }
+    void zeroed(size_t n) { take_(std::calloc(std::max<size_t>(n, 1), sizeof(T)), n); }
+    T* data() noexcept { return p_; }
+    const T* data() const noexcept { return p_; }
+    size_t size() const noexcept { return n_; }
+};
 struct InterKey { size_t len_b, len_a, i; };
+// Sort plan keys by (len B, len A, index): what std::sort with that comparison gives (the
+// order is total, the indices distinct).  Keys arrive in index order in every plan, so two
+// stable counting passes do it, by len A and then by len B.  std::sort was a sixth of a
+// stored batch's first score-only call on short pairs (perf, nighthaven, 2026-12-31): 100k
+// miRNA pairs, construction + first call, 27.0 -> 22.2 ms at one thread and 20.8 -> 15.3
+// at six (the plan is built on one).  Keys out of index order (the int8 plan's) take a
+// third pass, by index, first.  Few keys over a wide range of lengths or indices: std::sort.
+// Out of line and not a template, as inter_plan_cut (below) is, and for its reason.
+[[gnu::noinline]] inline void inter_sort_keys(std::vector<InterKey>& keys) {
+    const size_t n = keys.size();
+    size_t ma = 0, mb = 0, mi = 0;
+    bool ordered = true;
+    for (size_t k = 0; k < n; ++k) {
+        ma = std::max(ma, keys[k].len_a); mb = std::max(mb, keys[k].len_b); mi = std::max(mi, keys[k].i);
+        if (k && keys[k].i <= keys[k - 1].i) ordered = false;
+    }
+    if (n < 64 || ma >= 4 * n || mb >= 4 * n || (!ordered && mi >= 8 * n)) {
+        std::sort(keys.begin(), keys.end(), [](const InterKey& x, const InterKey& y) {
+            if (x.len_b != y.len_b) return x.len_b < y.len_b;
+            if (x.len_a != y.len_a) return x.len_a < y.len_a;
+            return x.i < y.i;
+        });
+        return;
+    }
+    std::vector<InterKey> tmp(n);
+    std::vector<size_t> cnt;
+    auto pass = [&](const std::vector<InterKey>& from, std::vector<InterKey>& to, size_t InterKey::*f, size_t mx) {
+        cnt.assign(mx + 2, 0);
+        for (const InterKey& k : from) ++cnt[k.*f + 1];
+        for (size_t v = 1; v <= mx; ++v) cnt[v] += cnt[v - 1];
+        for (const InterKey& k : from) to[cnt[k.*f]++] = k;
+    };
+    if (!ordered) {   // (the int8 plan's keys come in the base plan's group order)
+        pass(keys, tmp, &InterKey::i, mi);
+        keys.swap(tmp);
+    }
+    pass(keys, tmp, &InterKey::len_a, ma);
+    pass(tmp, keys, &InterKey::len_b, mb);
+}
 // The score-only gate of one plan pass (inter_score_ok at the pass's type; ok = nullptr:
 // no gate, the pass's score kernel does not run).
 struct InterScoreGate {
@@ -312,11 +392,7 @@ inline double inter_big_cut_shares() noexcept {
                                               std::vector<size_t>& elig8, std::vector<std::pair<size_t, size_t>>& groups8,
                                               std::vector<size_t>& nelig,
                                               std::vector<std::pair<size_t, size_t>>& ngroups, std::vector<size_t>& other) {
-    std::sort(keys.begin(), keys.end(), [](const InterKey& x, const InterKey& y) {
-        if (x.len_b != y.len_b) return x.len_b < y.len_b;
-        if (x.len_a != y.len_a) return x.len_a < y.len_a;
-        return x.i < y.i;
-    });
+    inter_sort_keys(keys);
     for (size_t s0 = 0; s0 < keys.size();) {
         size_t e = s0 + 1;
         while (e < keys.size() && e - s0 < W8 && keys[e].len_b * 4 <= keys[s0].len_b * 5 + 16) ++e;   // BatchEngine::ragged_ok
@@ -409,12 +485,16 @@ public:
             oa_.push_back(oa_.back() + seqs_a[i].size());
             ob_.push_back(ob_.back() + seqs_b[i].size());
         }
-        ca_.resize(oa_.back());
-        cb_.resize(ob_.back());
+        ca_.uninit(oa_.back());   // written by the encoder below, on its threads
+        cb_.uninit(ob_.back());
+        // Threads by the bytes to encode: call_threads_() sizes by the batch's cells through
+        // size(), which is still 0 here (score_ is sized below), so this loop ran on ONE
+        // thread from the day calls were sized (nighthaven, 100k miRNA pairs: construction
+        // 4.9 ms at 1, 6 and 12 threads alike).
         parallel_for_(N, [&](size_t k) {
             alpha.encode_into(seqs_a[k], ca_.data() + oa_[k]);
             alpha.encode_into(seqs_b[k], cb_.data() + ob_[k]);
-        });
+        }, bytes_threads_(oa_.back() + ob_.back()));
         alpha_ = &alpha;
         nn_ = static_cast<size_t>(alpha.size()) * static_cast<size_t>(alpha.size());
         nsets_ = K;
@@ -423,7 +503,7 @@ public:
         kernel_ = kernel;
         score_.assign(N, 0.0);
         flags_.assign(N, 0);
-        guide_.assign(oa_.back() + N, 0);   // pair i: m+1 entries at oa_[i] + i
+        guide_.zeroed(oa_.back() + N);   // pair i: m+1 entries at oa_[i] + i
         if (tracked_) {
             tk_.assign(oa_.back(), 0);         // pair i: m entries at oa_[i]
             gk_.assign(oa_.back() + N, 0);     // pair i: m+1 entries at oa_[i] + i
@@ -443,7 +523,7 @@ public:
             });
             size_grad_store_();
         } else if (grad_mode_ != GradMode::None) {
-            grad_.assign(N * gstride(), 0.0);
+            grad_.zeroed(N * gstride());
         }
     }
 
@@ -856,6 +936,114 @@ public:
     // A port of BatchAlignerT::align: same per-problem calls, same grouping.  The
     // gradient is merged per thread in completion order (hard counts: exact; soft: the
     // last bits may vary between runs).
+    // Score-only streaming of many SHORT pairs through stored batches (2026-12-31).  The
+    // streaming loops below run each type's own inter-pair score kernel and nothing
+    // narrower, and they plan and encode on the calling thread: per 100k miRNA pairs at one
+    // thread they took 20.5 ms (int16), 29 (int32), 32 (float32), 55 (double) and 90
+    // (int64), where a stored batch has int8 groups, narrowed groups and the per-pair tiers
+    // for all of them (nighthaven).  So a Full, untracked, grad_mode None call whose pairs
+    // average under kStreamLongCells cells is cut, in input order, into chunks of
+    // N / (4 threads) pairs -- at least kStreamChunkMin (a chunk must fill shared groups),
+    // at most kStreamChunkMax (it should fit the cache) -- and each worker scores chunks as
+    // private stored batches that plan for ONE thread (they have one).  Encoding, plan and
+    // kernels all run on the workers; the memory in flight is a chunk a thread; a worker
+    // hands its buffer pool from one chunk's batch to the next, so the DP buffers are
+    // allocated once a worker and not once a chunk.
+    // Hard-gradient calls over small alphabets take the same chunks (stream_chunk_mode_ok_
+    // has which, and why not the rest).
+    // Not taken, i.e. the loops as before: fewer chunks than threads (small calls: a stored
+    // batch's fixed cost, ~10 us, is theirs to lose), and long pairs (one stored batch for
+    // them read 0.65-0.72 of the loops for a dozen pairs, which the loops' own task cut
+    // gives too, and 1.2-1.8 where the plan's band probe is paid per call).
+    // The scores are the stored batch's, which are the streaming loops' (both are the exact
+    // score-only kernels' values).  Anything thrown on the way -- a character outside the
+    // alphabet, a pair past an integer type's bound -- abandons the chunks, and the loops
+    // below run as they always did and raise their own error for it.
+    // NWGRAD_STREAM_CHUNKS=0 turns it off.
+    static constexpr size_t kStreamChunkMin = 256, kStreamChunkMax = 4096;
+    static constexpr size_t kStreamLongCells = size_t{1} << 16;
+    static bool stream_chunks_on_() noexcept {
+        static const bool on = env_nonneg_int("NWGRAD_STREAM_CHUNKS") != 0;
+        return on;
+    }
+    // The same from two lists of views, for a caller that has built no ProblemInstance list
+    // (the Python binding: that list is 56 bytes a pair, written on the calling thread).
+    // false: not taken, nothing done; the caller goes on to align_stream().
+    bool stream_views(const std::vector<std::string_view>& seqs_a, const std::vector<std::string_view>& seqs_b,
+                      const AlignParams& params, int kernel, BatchResult& result) const {
+        const size_t N = seqs_a.size();
+        if (N == 0 || seqs_b.size() != N || !stream_chunks_on_() || !stream_chunk_mode_ok_(params)) return false;
+        if (alpha_ && &params.matrix.alphabet() != alpha_) return false;   // align_stream raises for it
+        result.scores.assign(N, 0.0);
+        return stream_chunked_(N, [&](size_t i) { return seqs_a[i]; }, [&](size_t i) { return seqs_b[i]; },
+                               params, kernel, result);
+    }
+    // Which calls the chunks take, by what a stored batch has for them that the loops lack:
+    //  - score only: every type, except int16 over more than 8 letters -- no narrower
+    //    shared kernel exists for it (the int8 groups stop at 8 letters), so a chunk offers
+    //    only its fixed cost: protein, chunks / loops 0.93-0.96 at 100k pairs but 1.03-1.05
+    //    at 4096 (1.2 in one cell at 12 threads).
+    //  - hard gradients: alphabets of up to 8 letters, one parameter set, not int16.  The
+    //    sums are integer counts, exact in any order, so the result is the loops' bit for
+    //    bit.  100k miRNA pairs, chunks / loops: float32 0.66-0.70, int32 0.75, double 0.38
+    //    (1, 6, 12 threads); int16 0.96-1.14 (its own fill is the narrow one already).
+    //    Larger alphabets LOSE: a stored batch keeps a dense gradient a pair, 3.2 KB for 20
+    //    letters, that the loops never store -- protein 1.1-1.7x at one thread, 2.4-4.3x at
+    //    6-12 (nighthaven, 2026-12-31).
+    bool stream_chunk_mode_ok_(const AlignParams& params) const noexcept {
+        constexpr bool i16 = sizeof(T) == 2 && nw_is_int<T>;
+        const bool small = params.matrix.size() <= 8;
+        if (grad_mode_ == GradMode::None) return !(i16 && !small);
+        return grad_mode_ == GradMode::Hard && !i16 && small && params.num_sets() == 1;
+    }
+    template <class SA, class SB>
+    bool stream_chunked_(size_t N, SA&& seq_a, SB&& seq_b, const AlignParams& params,
+                         int kernel, BatchResult& result) const {
+        const size_t nt = static_cast<size_t>(std::max(1, s_.n_threads));
+        const size_t step = std::clamp(N / (4 * nt), kStreamChunkMin, kStreamChunkMax);
+        const size_t C = (N + step - 1) / step;
+        if (C < std::max<size_t>(nt, 2)) return false;
+        // the average pair, from every (N / 1024)-th one: reading them all is a pass over
+        // the caller's strings on this thread
+        size_t total = 0, seen = 0;
+        for (size_t i = 0; i < N; i += std::max<size_t>(1, N / 1024), ++seen)
+            total += (seq_a(i).size() + 1) * (seq_b(i).size() + 1);
+        if (total / seen >= kStreamLongCells) return false;
+        BatchSettings cs = s_;
+        cs.n_threads = 1;
+        std::atomic<size_t> next{0};
+        const bool hard = grad_mode_ == GradMode::Hard;
+        AlignParams total_grad = AlignParams::zeros_like(params);
+        std::mutex grad_mutex;
+        auto worker = [&]() {
+            std::vector<std::string_view> va, vb;
+            std::vector<std::unique_ptr<Work>> pool;   // this worker's, from chunk to chunk
+            AlignParams local = AlignParams::zeros_like(params);
+            for (size_t c; (c = next.fetch_add(1, std::memory_order_relaxed)) < C; ) {
+                const size_t s0 = c * step, e0 = std::min(N, s0 + step);
+                va.clear(); vb.clear();
+                for (size_t i = s0; i < e0; ++i) { va.push_back(seq_a(i)); vb.push_back(seq_b(i)); }
+                BatchEngine eng(cs, grad_mode_, va, vb, params, kernel);
+                eng.pool_.swap(pool);
+                eng.score_and_grad(false);
+                for (size_t i = s0; i < e0; ++i) result.scores[i] = eng.score(i - s0);
+                if (hard) local += eng.compute_grad();   // integer counts: exact in any order
+                eng.pool_.swap(pool);
+            }
+            if (hard) {
+                std::lock_guard<std::mutex> lock(grad_mutex);
+                total_grad += local;
+            }
+        };
+        try {
+            run_workers_guarded(static_cast<int>(std::min(nt, C)), worker);
+        } catch (...) {
+            return false;
+        }
+        if (hard) result.grad += total_grad;
+        return true;
+    }
+
     BatchResult align_stream(const std::vector<ProblemInstance>& problems,
                              const AlignParams& params, int band = 0,
                              int kernel = kBackendAuto, const StreamTracks& st = {}) const {
@@ -892,6 +1080,10 @@ public:
             throw std::invalid_argument("nwgrad: align() needs one gap_track per problem");
         check_tracks_(st.tracks, [&](size_t i) { return problems[i].seq_a.size(); }, K, "track");
         check_tracks_(st.gap_tracks, [&](size_t i) { return problems[i].seq_a.size() + 1; }, K, "gap_track");
+        if (!banded && stream_chunk_mode_ok_(params) && !st.tracks && !st.gap_tracks && stream_chunks_on_() &&
+            stream_chunked_(N, [&](size_t i) { return problems[i].seq_a; }, [&](size_t i) { return problems[i].seq_b; },
+                            params, kernel, result))
+            return result;
         if (inter_fill_()) {
             const int be = stream_inter_backend_(params, kernel, banded);
             if (be >= 0) {
@@ -925,20 +1117,16 @@ private:
     // the aligner's own message could only name a position in an anonymous string.
     static void stream_encode_(const Alphabet& alpha, std::string_view s, std::vector<uint8_t>& out,
                                size_t pair_idx, char which) {
-        out.clear();
-        out.reserve(s.size());
-        for (size_t k = 0; k < s.size(); ++k) {
-            const int i = alpha.index_of(s[k]);
-            if (i < 0) {
-                std::string msg = "nwgrad: pair " + std::to_string(pair_idx) + ", sequence ";
-                msg += which;
-                msg += ": character '";
-                msg += s[k];
-                msg += "' at position " + std::to_string(k) + " is not in alphabet \"" +
-                       alpha.symbols() + "\"";
-                throw std::invalid_argument(msg);
-            }
-            out.push_back(static_cast<uint8_t>(i));
+        out.resize(s.size());
+        const size_t bad = alpha.encode_find_bad(s, out.data());
+        if (bad != s.size()) {
+            std::string msg = "nwgrad: pair " + std::to_string(pair_idx) + ", sequence ";
+            msg += which;
+            msg += ": character '";
+            msg += s[bad];
+            msg += "' at position " + std::to_string(bad) + " is not in alphabet \"" +
+                   alpha.symbols() + "\"";
+            throw std::invalid_argument(msg);
         }
     }
     template<AlignBand AB>
@@ -1717,9 +1905,9 @@ private:
 
     const Alphabet* alpha_ = nullptr;
     size_t nn_ = 0;
-    std::vector<uint8_t> ca_, cb_;          // all pairs' codes, A and B
+    LazyBuf<uint8_t>     ca_, cb_;          // all pairs' codes, A and B
     std::vector<size_t>  oa_{0}, ob_{0};    // pair i: [oa_[i], oa_[i+1])
-    std::vector<int>     guide_;            // pair i: m+1 entries at oa_[i] + i
+    LazyBuf<int>         guide_;            // pair i: m+1 entries at oa_[i] + i
     std::vector<double>  score_;
     std::vector<uint8_t> flags_;
     std::vector<uint8_t> f32_back_;   // float32 soft batches: each pair's refusal backoff (f32_backoff_); empty until a pair refuses
@@ -1731,7 +1919,7 @@ private:
     // set_params() replaces params_ with a new object and this one stays alive, unchanged.
     std::shared_ptr<const OwnedParams> gparams_;
     int kernel_ = kBackendAuto;
-    std::vector<double>  grad_;             // pair i: gstride() doubles (matrix, 4 gaps); untracked
+    LazyBuf<double>      grad_;             // pair i: gstride() doubles (matrix, 4 gaps); untracked
     // ── Tracks ──
     bool tracked_ = false;
     int  nsets_ = 0;                        // K of the params
@@ -2568,16 +2756,24 @@ private:
     // Out of line: where gcc inlined it into the inter-pair worker instead (it did once the
     // tracked replay grew, 2026-12-24), fill_guide_gaps and store_grad_ went out of line in
     // its place and untracked affine batches ran +52 instructions a pair (nighthaven, AVX2).
+    static constexpr size_t kPathScratch = 512;   // words on the stack; longer pairs: the heap
     template<class Al, class Fn>
     [[gnu::noinline]] void with_path_(size_t i, const Al& al, bool keep, Fn&& fn) {
         if (!keep) { fn(NoMoves{}); return; }
+        // The walk writes its runs backwards into scratch, and the pair keeps exactly those:
+        // sized to the bound and trimmed in place, each pair's vector was zero-filled and
+        // shifted every call and held len_a + len_b words for good (288 bytes a 22 x 50
+        // pair, for a path of a few words).
         auto& ops = path_[i];
         const size_t cap = len_a(i) + len_b(i);
-        ops.resize(cap);
-        OpsSink sink{ops.data() + cap};
+        uint32_t small[kPathScratch];
+        std::unique_ptr<uint32_t[]> big;
+        uint32_t* buf = small;
+        if (cap > kPathScratch) { big.reset(new uint32_t[cap]); buf = big.get(); }
+        OpsSink sink{buf + cap};
         fn(sink);
         const uint32_t* b = sink.finish();
-        ops.erase(ops.begin(), ops.begin() + (b - ops.data()));
+        ops.assign(b, static_cast<const uint32_t*>(buf + cap));
         const auto end = al.alignment_end();
         path_end_[i] = {end.first, end.second};
         flags_[i] |= kStored;
@@ -3566,7 +3762,7 @@ private:
                 else if (wide_own(i)) P.other.push_back(i);
                 else rest.push_back(i);
             }
-            std::sort(nkeys.begin(), nkeys.end(), by_len);
+            inter_sort_keys(nkeys);
             inter_plan_cut(nkeys, static_cast<size_t>(KN.template of<NI>().inter_w),
                            InterScoreGate{(rows && KN.template of<NI>().inter_score) ? &inter_score_ok<NI> : nullptr,
                                           static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, score_gate_mode_(),
@@ -3629,7 +3825,7 @@ private:
             if (unit_pair(i) || !inter_eligible_(i, K, rows, band_take) || (iband && band_share_pair_(i))) { P.other.push_back(i); continue; }
             keys.push_back({len_b(i), len_a(i), i});
         }
-        std::sort(keys.begin(), keys.end(), by_len);
+        inter_sort_keys(keys);
         inter_plan_cut(keys, static_cast<size_t>(inter_w_(K)),
                        InterScoreGate{(rows && has_inter_score_(K) && linear_fill_ok_(K)) ? &inter_score_ok<T> : nullptr,
                                       static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, score_gate_mode_(),
@@ -4717,22 +4913,46 @@ private:
         run_workers_(N, worker);
     }
 
-    template<typename Fn>
-    void parallel_for_c_(size_t N, Fn&& fn) const {
-        std::atomic<size_t> idx{0};
-        auto worker = [&]() {
-            for (size_t i; (i = idx.fetch_add(1, std::memory_order_relaxed)) < N; ) fn(i);
-        };
-        if (N == 0) return;
-        run_workers_guarded(std::min<int>(s_.n_threads, static_cast<int>(std::min<size_t>(N, 1u << 30))), worker);
+    // fn(i) for every i < N, on the batch's threads.  A worker claims a run of adjacent
+    // indices: one a claim made the counter's cache line bounce once an item, which for
+    // small items (a pair's cigar, its encoding) cost more than the items.  The run is a
+    // 64th of a thread's share, so a few expensive items still spread evenly.
+    static size_t for_chunk_(size_t N, int threads) noexcept {
+        return std::clamp<size_t>(N / (64 * static_cast<size_t>(std::max(1, threads))), 1, 1024);
     }
     template<typename Fn>
-    void parallel_for_(size_t N, Fn&& fn) {
+    void parallel_for_c_(size_t N, Fn&& fn) const {
+        if (N == 0) return;
+        const int nt = std::min<int>(s_.n_threads, static_cast<int>(std::min<size_t>(N, 1u << 30)));
+        const size_t chunk = for_chunk_(N, nt);
         std::atomic<size_t> idx{0};
         auto worker = [&]() {
-            for (size_t i; (i = idx.fetch_add(1, std::memory_order_relaxed)) < N; ) fn(i);
+            for (size_t i; (i = idx.fetch_add(chunk, std::memory_order_relaxed)) < N; )
+                for (const size_t e = std::min(N, i + chunk); i < e; ++i) fn(i);
         };
-        run_workers_(N, worker);
+        run_workers_guarded(nt, worker);
+    }
+    // threads: 0 = call_threads_() (the batch must be sized: it reads the pairs' lengths).
+    template<typename Fn>
+    void parallel_for_(size_t N, Fn&& fn, int threads = 0) {
+        if (N == 0) return;
+        const int nt = std::min<int>(threads > 0 ? threads : call_threads_(), static_cast<int>(std::min<size_t>(N, 1u << 30)));
+        const size_t chunk = for_chunk_(N, nt);
+        std::atomic<size_t> idx{0};
+        auto worker = [&]() {
+            for (size_t i; (i = idx.fetch_add(chunk, std::memory_order_relaxed)) < N; )
+                for (const size_t e = std::min(N, i + chunk); i < e; ++i) fn(i);
+        };
+        run_workers_guarded(nt, worker);
+    }
+    // Threads for a pass over `bytes` of sequence (the constructor's encoder), by
+    // call_threads_'s rule with a byte for a cell: a worker must have t * K bytes to be
+    // worth waking.
+    int bytes_threads_(size_t bytes) const noexcept {
+        const int nt = s_.n_threads;
+        if (nt <= 1 || !nw_call_threads_on()) return std::max(1, nt);
+        const double K = thread_pool_enabled() ? kPoolCells : kThreadCells;
+        return std::max(1, std::min(nt, static_cast<int>(std::sqrt(static_cast<double>(bytes) / K) + 0.5)));
     }
     template<typename Worker>
     void run_workers_(size_t N, Worker& worker) {

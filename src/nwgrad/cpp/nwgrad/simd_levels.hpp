@@ -1529,9 +1529,22 @@ inline bool bitpar_multi_on() noexcept {
     static const int64_t v = env_nonneg_int("NWGRAD_BITPAR_MULTI");
     return v != 0;   // unset (-1): on
 }
-void bitpar_precompute(int backend, int cnt, const unsigned char* const* a, const int* m,
-                       const unsigned char* const* b, const int* n, int path) noexcept;
-void bitpar_pre_clear() noexcept;
+// Reached through pointers that simd_levels.cpp sets when it is linked: a header-only
+// consumer has no such unit (and no kernel for the pass), and a direct call left its
+// score_and_grad() with an undefined reference.
+struct BitparPreHooks {
+    void (*run)(int backend, int cnt, const unsigned char* const* a, const int* m,
+                const unsigned char* const* b, const int* n, int path) noexcept = nullptr;
+    void (*clear)() noexcept = nullptr;
+};
+inline BitparPreHooks g_bitpar_pre_hooks;
+inline void bitpar_precompute(int backend, int cnt, const unsigned char* const* a, const int* m,
+                              const unsigned char* const* b, const int* n, int path) noexcept {
+    if (const auto f = g_bitpar_pre_hooks.run) f(backend, cnt, a, m, b, n, path);
+}
+inline void bitpar_pre_clear() noexcept {
+    if (const auto f = g_bitpar_pre_hooks.clear) f();
+}
 // Clears the tier's predictor (simd_levels.cpp; the extension's _band_stats(reset) and the
 // band gates' setter call it, so a test or a sweep starts from a clean slate).
 void band_pred_reset() noexcept;
