@@ -4484,10 +4484,57 @@ Smaller calls: 2000 miRNA pairs 0.67-1.00 where chunked (six threads; at one thr
 1.00 on nighthaven, 0.83 on wloczykij); 200 and 20 pairs are not chunked (0.89-1.03, the
 loops both ways).
 
-**What is left.** At six threads a chunked call is 5.7 ms where a stored batch's later
-call is 1.5: the rest is the caller's thread converting 200k Python strings and building
-the problem list. Calls under 256 pairs a thread still run the loops without the
-narrower kernels. Hard and soft streaming are untouched.
+**Second round, the same day: the caller's thread, hard gradients, a header-only hole.**
+- **The views route** (`BatchEngine::stream_views`, `SeqPairBatchT::align_views`; the
+  binding tries it first for plain pairs: no band, guides or tracks). The profile of a
+  chunked call at six threads had the kernels at 35 % and the rest on the calling thread:
+  the binding built two track-length vectors and a `ProblemInstance` list (56 bytes a
+  pair) that the chunk route only read the two views out of, and `stream_chunked_` read
+  every string once to average the cells. Now the chunks are cut straight from the two
+  lists of views (`stream_chunked_` takes accessors; `align_stream` passes the problem
+  list's), and the average comes from every (N / 1024)-th pair. Returns false with nothing
+  done where the chunks do not apply; the binding then goes on as before. 100k miRNA
+  pairs, score only, nighthaven, ms a call, before -> after: 1 thread 16.2 -> 14.7, 6
+  threads 5.7 -> 4.0, 12 threads 5.2 -> 3.4; protein float32 6 threads 17.4 -> 16.3.
+- **Hard gradients take the chunks too, for small alphabets** (`stream_chunk_mode_ok_`):
+  up to 8 letters, one parameter set, not int16. The gradient is a sum of integer counts,
+  exact in any order, so the result is the loops' bytes
+  (`test_chunks_give_the_loops_bytes`: 120 configurations, a child process with
+  `NWGRAD_STREAM_CHUNKS=0` against this one, scores and gradients hashed). nighthaven, 100k
+  miRNA pairs, loops -> chunks, ms: float32 52.3 -> 32.7 (1 thread), 13.7 -> 8.0 (6);
+  double 21.1 -> 8.0 (6); int32 12.3 -> 8.0 (6); 4096 pairs float32 0.48 -> 0.31 (6).
+  **Excluded, measured**: int16 (its loop already runs the narrow fill: chunks 0.96-1.14
+  of the loops) and alphabets over 8 letters, which LOSE: a stored batch keeps a dense
+  gradient a pair (3.2 KB for 20 letters) that the loops never store; protein, 100k pairs,
+  chunks / loops 1.06-1.73 at one thread and 2.4-4.3 at 6-12. A chunk route that summed
+  without storing would lift that; not built.
+- **`bitpar_precompute` through pointers** (`g_bitpar_pre_hooks`, simd_levels.hpp, set by
+  simd_levels.cpp). The engine called it directly, and it is defined only in
+  simd_levels.cpp, so a header-only consumer's `score_and_grad()` did not link; main had
+  the hole since the unit-cost tier's several-pairs pass, and nothing header-only called
+  `score_and_grad()` until `stress_batch`'s `align()` reached it through the chunks (CI's
+  ARM64 job, which builds the benchmarks). `test_header_only.cpp` now runs a batch and a
+  stream with no level unit linked.
+- **`inter_sort_keys`** takes a third counting pass, by index, for keys that arrive out
+  of index order (the int8 plan's: they had fallen back to `std::sort`).
+- **Tried, not kept: prefetching the strings** (the caster's `str` objects eight ahead,
+  the constructor's sequence bytes eight pairs ahead). nighthaven, with / without:
+  construction and first call 1.00, streaming 1.00 at one thread and 0.96-0.97 at 6-12
+  threads in two of four cells, on a freshly built list (objects adjacent on the heap).
+- **wloczykij (Piledriver, SSE4), the same tree**, 100k miRNA pairs, ms a call. Hard,
+  loops -> chunks: float32 303.5 -> 165.3 (1 thread), 44.4 -> 15.3 (16), 36.2 -> 11.9
+  (32); double 62.7 -> 15.3 (16); int32 40.6 -> 15.5 (16); int64 60.4 -> 22.1 (16); 4096
+  pairs float32 1.54 -> 0.61 (16). Score only, chunks before -> with the views route:
+  int16 70.1 -> 65.6 (1), 13.9 -> 8.8 (16); float32 14.1 -> 8.6 (16), 12.6 -> 7.6 (32).
+  Hard chunks against the loops there: 128 arrays (scores and gradients; four types,
+  DNA and protein, modes, gap models, 1 and 5 threads), none differs; the same on
+  nighthaven.
+
+**What is left.** A chunked score-only call of 100k miRNA pairs at six threads is 4.0 ms
+where a stored batch's later call is 1.5: the caller's thread still walks 200k Python
+strings (the caster), and each chunk builds a batch. Calls under 256 pairs a thread run
+the loops without the narrower kernels. Hard streaming over large alphabets, int16 hard
+and soft streaming are untouched.
 
 ### The int8 score tier (branch `proto/int8`, 2026-11-07)
 

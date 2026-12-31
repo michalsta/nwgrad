@@ -1464,15 +1464,15 @@ int band_try_impl(BandReq& q, double& score) {
 }
 }   // namespace
 
-// (outside the unnamed namespace: the engine units call these)
-void bitpar_pre_clear() noexcept {
+// (the engine units reach these through g_bitpar_pre_hooks, set below)
+static void bitpar_pre_clear_impl() noexcept {
     BitparPre& P = bitpar_pre();
     for (int k = 0; k < P.ne; ++k) P.e[k].a = nullptr;
     P.ne = 0;
 }
-void bitpar_precompute(int backend, int cnt, const unsigned char* const* a, const int* m,
-                       const unsigned char* const* b, const int* n, int path) noexcept {
-    bitpar_pre_clear();
+static void bitpar_precompute_impl(int backend, int cnt, const unsigned char* const* a, const int* m,
+                                   const unsigned char* const* b, const int* n, int path) noexcept {
+    bitpar_pre_clear_impl();
     if (cnt < 2 || backend < 0 || !bitpar_multi_on()) return;
     const LevelKernels& K = level_kernels(backend);
     const bitpar_multi_fn f = K.bitpar_multi;
@@ -1528,8 +1528,15 @@ void bitpar_precompute(int backend, int cnt, const unsigned char* const* a, cons
             }
             P.rate = rmax;
         }
-    } catch (...) { bitpar_pre_clear(); }
+    } catch (...) { bitpar_pre_clear_impl(); }
 }
+namespace {
+[[maybe_unused]] const bool g_bitpar_pre_registered = [] {
+    g_bitpar_pre_hooks.run = &bitpar_precompute_impl;
+    g_bitpar_pre_hooks.clear = &bitpar_pre_clear_impl;
+    return true;
+}();
+}   // namespace
 
 void band_pred_reset() noexcept {
     BandPred& p = band_pred();

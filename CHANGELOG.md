@@ -243,6 +243,14 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   time at one thread and 0.74 at six, float32 0.51 / 0.58, int64 0.18 / 0.28 (AVX2); on
   SSE4 0.32-0.67 at one thread and 0.36-0.49 at sixteen. Protein float32 / int32 / int64
   0.53-0.74. Scores are unchanged. `NWGRAD_STREAM_CHUNKS=0` turns it off.
+  Hard-gradient streaming over alphabets of up to 8 letters takes the same chunks
+  (float32, double, int32, int64; one parameter set): 100k miRNA pairs 0.59-0.65 of the
+  time for float32 and int32, 0.38 for double (AVX2), 0.24-0.38 at sixteen threads on
+  SSE4; scores and gradients are the same bytes. Score-only chunked calls from Python
+  no longer build per-pair lists on the calling thread: a further 0.91 at one thread and
+  0.65-0.73 at six to twelve (AVX2).
+- Fixed: a header-only build (no `simd_levels.cpp` linked) could not link
+  `score_and_grad()` on a batch (an undefined reference to `bitpar_precompute`).
 - Building a batch and the first call on it are faster for many short pairs: the batch's
   arrays are no longer zero-filled on one thread at construction, and the first call's
   plan sorts the pairs by length with two counting passes. 100k miRNA pairs, construction

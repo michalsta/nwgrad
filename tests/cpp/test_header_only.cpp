@@ -56,3 +56,33 @@ TEMPLATE_TEST_CASE("header-only fallback aligns across modes and precisions",
     check_alignment<TestType, GapModel::Affine, AlignMode::Global, AlignBand::GuideBanded>();
     check_alignment<TestType, GapModel::Affine, AlignMode::Local, AlignBand::GuideBanded>();
 }
+
+// A batch's score_and_grad() and the streaming align() must link and run with no level
+// unit: the unit-cost tier's several-pairs pass lives in simd_levels.cpp, and a direct
+// call to it once left this consumer with an undefined reference.
+TEST_CASE("header-only consumer runs a batch and a stream", "[header-only]") {
+    AlignParams params(Alphabet::dna());
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) params.matrix.at(i, j) = i == j ? 2 : -1;
+    params.gap_open_a = params.gap_open_b = 2;
+    params.gap_extend_a = params.gap_extend_b = 1;
+    std::vector<std::string> a, b;
+    for (int k = 0; k < 600; ++k) {
+        a.push_back(std::string(8 + k % 7, "ACGT"[k % 4]));
+        b.push_back(a.back());
+    }
+    const std::vector<std::string_view> va(a.begin(), a.end()), vb(b.begin(), b.end());
+    for (GradMode gm : {GradMode::None, GradMode::Hard}) {
+        SeqPairBatchT<double> batch(va, vb, params, GapModel::Affine, AlignMode::Global, gm, 2);
+        batch.score_and_grad();
+        const std::vector<double> bs = batch.scores();
+        SeqPairBatchT<double> stream(GapModel::Affine, AlignMode::Global, gm, 2);
+        std::vector<ProblemInstance> pr(a.size());
+        for (size_t k = 0; k < a.size(); ++k) { pr[k].seq_a = a[k]; pr[k].seq_b = b[k]; }
+        const BatchResult r = stream.align(pr, params);
+        for (size_t k = 0; k < a.size(); ++k) {
+            REQUIRE(bs[k] == 2.0 * static_cast<double>(a[k].size()));
+            REQUIRE(r.scores[k] == bs[k]);
+        }
+    }
+}

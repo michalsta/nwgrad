@@ -112,3 +112,56 @@ def test_tracked_calls_keep_the_streaming_loops(dtype):
     bt0.score_and_grad(keep_paths=False)
     got0 = np.asarray(st.align(A, B, P, 0, [], [], "auto").scores)
     assert np.array_equal(np.asarray(bt0.scores()), got0)
+
+
+# ── chunks against the loops themselves ─────────────────────────────────────────
+# One script, run here (chunks on) and in a child with NWGRAD_STREAM_CHUNKS=0 (the
+# streaming loops): scores and summed hard gradients must be the same bytes.
+_DIGEST = """
+import hashlib, json, numpy as np, nwgrad
+from nwgrad.matrices import BLOSUM62
+def run():
+    rng = np.random.default_rng(11)
+    def fx(letters, n, lo, hi):
+        al = np.array(list(letters)); A = []; B = []
+        for _ in range(n):
+            a = al[rng.integers(0, len(al), int(rng.integers(lo, hi)))]; b = a.copy()
+            k = rng.random(len(b)) < 0.2; b[k] = al[rng.integers(0, len(al), int(k.sum()))]
+            A.append("".join(a)); B.append("".join(b[: max(1, int(len(b) * rng.uniform(0.7, 1.0)))]))
+        return A, B
+    dna = nwgrad.AlignParams(nwgrad.SubstMatrix(np.where(np.eye(4, dtype=bool), 2.0, -3.0), alphabet="ACGT"), 5, 2, 5, 2)
+    prot = nwgrad.AlignParams(BLOSUM62, 11.0, 1.0, 11.0, 1.0)
+    out = {}
+    for kind, P, letters in (("dna", dna, "ACGT"), ("prot", prot, "ARNDCQEGHILKMFPSTWYV")):
+        A, B = fx(letters, 3000, 8, 50)
+        for cn in ("SeqPairBatch", "SeqPairBatchDouble", "SeqPairBatchInt16", "SeqPairBatchInt32", "SeqPairBatchInt64"):
+            for mode, gap in (("global", "affine"), ("local", "affine"), ("local", "linear")):
+                for gm in ("none", "hard"):
+                    for thr in (1, 3):
+                        st = getattr(nwgrad, cn)(thr, gap_model=gap, mode=mode, grad_mode=gm)
+                        r = st.align(A, B, P, 0, [], [], "auto")
+                        h = hashlib.sha256((np.asarray(r.scores) + 0.0).tobytes())
+                        if gm == "hard":
+                            g = r.grad
+                            h.update((np.asarray(g.matrix.to_matrix()) + 0.0).tobytes())
+                            h.update(np.array([g.gap_open_a, g.gap_extend_a, g.gap_open_b, g.gap_extend_b]).tobytes())
+                        out["%s %s %s %s %s %d" % (kind, cn, mode, gap, gm, thr)] = h.hexdigest()
+    return out
+"""
+
+
+def test_chunks_give_the_loops_bytes():
+    import json
+
+    from conftest import describe, run_isolated
+
+    proc = run_isolated('import os; os.environ["NWGRAD_STREAM_CHUNKS"] = "0"\n' + _DIGEST
+                        + "\nprint(json.dumps(run()))", timeout=600)
+    assert proc.returncode == 0, describe(proc)
+    loops = json.loads(proc.stdout.strip().splitlines()[-1])
+    ns = {}
+    exec(_DIGEST, ns)
+    here = ns["run"]()
+    assert set(here) == set(loops) and len(here) == 120
+    differ = sorted(k for k in here if here[k] != loops[k])
+    assert not differ, differ[:10]
