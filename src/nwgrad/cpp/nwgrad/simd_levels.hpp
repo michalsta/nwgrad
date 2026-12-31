@@ -2079,9 +2079,51 @@ template <class T>
 inline bool score_short_rows(int M, bool affine, bool local, int level) noexcept {
     return local && !affine && sizeof(T) == 2 && M <= kScoreShortRowsLinear && score_short_rows_level(level);
 }
+// FLOATING lanes, alphabets <= 8, Local and Glocal, score only: a cap on the ROW LENGTH
+// (len B), not on the cells.  The shared kernel's speed does not depend on the shape
+// (float32 affine Local ~3300-4200 Mcell/s at any m x n on AVX2); the own kernel's is a
+// function of its striped row, len B, alone (per-row costs: the profile row, the carry
+// across lanes, lazy-F) -- 1650 Mcell/s at 50 columns, 5000 at 1500 -- so the crossover is
+// a column count whatever the rows, and a cell cap put 22 x 1000 and 150 x 150 on the same
+// side.  It also gave Glocal Global's caps (the gate knew Local or not), whose own fill is
+// the adaptive band's.  nighthaven (AVX2), 2026-12-31, the in-place own kernels, DNA with
+// non-integral parameters, shapes L x L and 22 / 48 / 100 / 200 x L, L 50-3000, 1 and 6
+// threads, 40 M-cell calls (864 cells): the cell caps ran 199 of them under 0.93 of the
+// better arm (worst 0.57: double affine Glocal, 78 of its 108); with the caps below 4 (worst
+// 0.85, float32 affine Glocal at L x L 500, where the shared kernel still wins).  Shared
+// wins up to (columns): float32 affine Local 300 (L x L: 150), Glocal 300-700; linear Local
+// 100, Glocal 200-300; double affine Local 70, Glocal 100-150; linear Local 50, Glocal
+// 150-200.  The second number is a cell cap beside it, where L x L pairs cross earlier than
+// short-A ones.  AVX2 only: the other levels keep their cell caps (unmeasured).  An
+// inter_score_small_cells override decides alone, as everywhere.  Float batches with
+// INTEGRAL parameters do not get here past a few thousand cells (float_rows_own_).
+struct GateRowCap { int n; size_t cells; };   // n 0: no row rule
 template <class T>
-inline bool inter_score_ok(size_t nalpha, int M, int n, bool affine, bool local, bool single, int level) noexcept {
+inline GateRowCap score_row_cap(int mode, bool affine, int level) noexcept {
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    if (std::is_floating_point_v<T> && mode != 0 && level == static_cast<int>(SimdLevel::Avx2)) {
+        const bool local = mode == 1;
+        if constexpr (sizeof(T) == 4)
+            return local ? (affine ? GateRowCap{400, 80000} : GateRowCap{125, SIZE_MAX})
+                         : (affine ? GateRowCap{400, SIZE_MAX} : GateRowCap{250, SIZE_MAX});
+        else
+            return local ? (affine ? GateRowCap{85, SIZE_MAX} : GateRowCap{60, SIZE_MAX})
+                         : (affine ? GateRowCap{125, SIZE_MAX} : GateRowCap{175, 20000});
+    }
+#endif
+    (void)mode; (void)affine; (void)level;
+    return GateRowCap{0, 0};
+}
+// mode: 0 Global, 1 Local, 2 Glocal (nw_gate_mode).  Glocal takes Global's cell caps, as it
+// did while this was a `local` flag, except under the row rule above.
+template <class T>
+inline bool inter_score_ok(size_t nalpha, int M, int n, bool affine, int mode, bool single, int level) noexcept {
+    const bool local = mode == 1;
     if (nalpha <= 8 && gate_override(Gate::InterScoreSmallCells) < 0 && score_short_rows<T>(M, affine, local, level)) return true;
+    if (nalpha <= 8 && mode != 0 && gate_override(Gate::InterScoreSmallCells) < 0) {
+        const GateRowCap rc = score_row_cap<T>(mode, affine, level);
+        if (rc.n) return n <= rc.n && static_cast<size_t>(M + 1) * static_cast<size_t>(n + 1) <= rc.cells;
+    }
     const GateTypeCaps& c = gate_caps(level).of<T>();
     const uint32_t aff = local ? (single ? c.score_affine_1 : c.score_affine)
                                : (single ? c.score_affine_g1 : c.score_affine_g);
