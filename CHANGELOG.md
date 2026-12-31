@@ -227,6 +227,10 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - **Windows** (below), including building from source with MinGW-w64.
 
 ### Performance
+- Streaming `align()`, score only, with a few long pairs at several threads: 1.2-1.8x
+  faster in the geometric mean (up to 4x; 12-40 pairs of 300-3000 residues, 6-32
+  threads), and level with a stored batch on the same pairs. It now takes the stored
+  plan's rule that a long score-only group is one task a pair.
 - int16's overflow bound counts what each residue can actually gain instead of charging
   every position the matrix's largest score.  BLOSUM62 pairs fit int16 to about 3500
   residues (was 2300), so `SeqPairBatchInt16` accepts them, and int32 / int64 problems of
