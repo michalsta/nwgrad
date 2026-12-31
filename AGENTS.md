@@ -4321,6 +4321,48 @@ of 3-5, score-only protein L200 / L1000, 1 thread unless noted; control arms 0.9
   the residual gap is clang's scheduling of the whole kernel, not the unroll count; not
   closable this way.
 
+### Streaming `align()`: the stored plan's score gate and cuts (branch `perf/stream-cut`, 2026-12-31)
+
+**Found** by timing the streaming `align()` against a stored batch on the same pairs
+(`p_stream2.py`; score only, DNA and protein, four types, both modes and gap models; every
+streamed score compared with the stored batch's). On main, streaming was 1.1-4.7x slower
+in the geometric mean, in two different ways:
+- **A few long pairs** (12-40 pairs of 300-3000 residues): 1.5-2.1x, up to 4x. The stored
+  plan cuts a score-only group the score gate refuses into one task a pair, and a passing
+  group past one thread's share of the call (`inter_plan_cut`, 2026-12-16). The streaming
+  planner called the same function with an empty gate ("no score gate: the loop checks"),
+  so a group was one task whatever its size, and a refused one ran its pairs' own fills in
+  a row inside it.
+- **Many short pairs** (4096 x L50: 2.9-4.7x; 1024 x L100: 1.7-1.8x): per-call work the
+  stored batch does once (below, not done).
+
+**Fix:** `stream_inter_` builds the stored plan's `InterScoreGate` for a score-only call
+at several threads (the gate function, half a thread's share for refused groups, one share
+for passing ones unless the score gate is overridden). No kernel, no result changes: the
+cut pairs run the own fills they ran before, a task each.
+
+**Measured** (main / branch time of the streaming call, geometric mean over kinds,
+types, modes and gap models; then the branch's streaming against the stored batch):
+
+| pairs | wloczykij SSE4, 16 thr | 32 thr | nighthaven AVX2, 6 thr | 12 thr | stream / batch after |
+|---|---|---|---|---|---|
+| 12 x L1000 | 1.81 (to 3.7) | 1.81 (to 4.0) | 1.55 (to 3.6) | 1.57 (to 3.5) | 1.03-1.07 |
+| 16 x L3000 | 1.83 (to 3.8) | 1.82 (to 3.9) | 1.40 (to 2.6) | 1.42 (to 2.9) | 1.02-1.05 |
+| 24 x L300 | 1.66 (to 3.2) | 1.69 (to 2.9) | 1.68 (to 3.1) | 1.72 (to 3.5) | 1.09-1.13 |
+| 40 x L3000, lengths +-30 % | 1.35 | 1.58 | 1.18 | 1.19 | 1.00-1.05 |
+| 64 x L150, lengths +-80 % | 1.38 | 1.43 | 1.27 | 1.37 | 0.93-1.20 |
+| 64 x L1000 | 1.07 | 1.31 | 1.09 | 1.07 | 1.02-1.06 |
+| 256 x L300, 1024 x L100, 4096 x L50 | 1.01-1.08 | 1.05-1.18 | 0.95-0.98 | 0.94-1.02 | 1.14-4.1 |
+
+568 cells a host, no score differs from the stored batch's, on either build. (The two
+builds ran one after the other, not interleaved; the last row's 0.94-0.98 on nighthaven
+came with the stored-batch arm slower by the same factor in that run.)
+
+**Not done: the short-pair toll.** 4096 pairs of 50 residues, score only: streaming 1.8 ms
+against the stored batch's 0.27 at 16 threads (wloczykij), and 220 against 77 ns a pair
+at ONE thread (nighthaven, 100k miRNA pairs, int16), so it is not only the serial plan:
+a streaming call encodes every sequence, plans, and sets up a lane per pair, every call.
+
 ### Score-only integer kernel: four rows, the Local mask, half-width lanes (branch `proto/int-score-rows`, 2026-11-05)
 
 Review proposal 5 (the D/X integer kernel, `score_affine_striped_pos`, against parasail's
