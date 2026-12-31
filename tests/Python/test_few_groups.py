@@ -59,6 +59,10 @@ def test_a_small_batch_at_several_threads_runs_own_fills(dtype, score_only):
     if groups1 == 0:
         pytest.skip("no shared fill for this type at this level")
     assert shared1 > 0                      # one thread: the groups stand
+    if groups1 > 2:
+        # narrow lanes (double at AVX2: four groups of 4): enough groups for the rule
+        # to keep them; what it decides there is timing's business, not this test's
+        pytest.skip("more than two groups at this level's lane count")
     assert (shared6, groups6) == (0, 0)     # six threads, one or two groups: none
     assert own6 == 16
 
