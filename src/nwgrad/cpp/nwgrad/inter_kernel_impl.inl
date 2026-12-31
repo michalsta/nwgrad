@@ -949,6 +949,13 @@ static void inter_score_affine(InterJobT<T>& J) noexcept {
     const C cm(J);
     const auto sub = cm.sub();
     const int n = J.n, M = J.M;
+    // Ragged (lanes of mixed B length): the columns up to the shortest lane's end are real in
+    // every lane, so the Local best needs its column mask only past them -- and a group's B
+    // lengths are neighbours in the plan's order, so that is a few columns of the row.  (The
+    // mask on every column, a broadcast, a compare and an and, cost a quarter of the kernel:
+    // int16 affine Local, pairs of 300 +-10 %, 8100 Mcell/s against 12000 on equal lengths.)
+    [[maybe_unused]] int nmin = n;
+    if constexpr (Ragged) for (int l = 0; l < W; ++l) nmin = std::min(nmin, J.nb[l]);
     const bool local = J.align_mode == 1, glocal = J.align_mode == 2;
     ivd* VM = reinterpret_cast<ivd*>(J.VM);
     ivd* VX = reinterpret_cast<ivd*>(J.VX);
@@ -1012,7 +1019,7 @@ static void inter_score_affine(InterJobT<T>& J) noexcept {
             lm = mv; lx = x; ly = y;
             if (local) {
                 ivl keep = live;
-                if constexpr (Ragged) keep &= (z + static_cast<T>(j)) <= cm.nbv;
+                if constexpr (Ragged) { if (j > nmin) keep &= (z + static_cast<T>(j)) <= cm.nbv; }
                 vbest = ivmax(vbest, ivsel(keep, ivmax(mv, ivmax(x, y)), z));
             }
         }
@@ -1029,6 +1036,13 @@ static void inter_score_linear(InterJobT<T>& J) noexcept {
     const C cm(J);
     const auto sub = cm.sub();
     const int n = J.n, M = J.M;
+    // Ragged (lanes of mixed B length): the columns up to the shortest lane's end are real in
+    // every lane, so the Local best needs its column mask only past them -- and a group's B
+    // lengths are neighbours in the plan's order, so that is a few columns of the row.  (The
+    // mask on every column, a broadcast, a compare and an and, cost a quarter of the kernel:
+    // int16 affine Local, pairs of 300 +-10 %, 8100 Mcell/s against 12000 on equal lengths.)
+    [[maybe_unused]] int nmin = n;
+    if constexpr (Ragged) for (int l = 0; l < W; ++l) nmin = std::min(nmin, J.nb[l]);
     const bool local = J.align_mode == 1, glocal = J.align_mode == 2;
     ivd* H = reinterpret_cast<ivd*>(J.VM);
     const ivd z = {};
@@ -1078,7 +1092,7 @@ static void inter_score_linear(InterJobT<T>& J) noexcept {
             lh = v;
             if (local) {
                 ivl keep = live;
-                if constexpr (Ragged) keep &= (z + static_cast<T>(j)) <= cm.nbv;
+                if constexpr (Ragged) { if (j > nmin) keep &= (z + static_cast<T>(j)) <= cm.nbv; }
                 vbest = ivmax(vbest, ivsel(keep, v, z));
             }
         }
@@ -1110,6 +1124,13 @@ static void inter_score_affine_pos(InterJobT<T>& J) noexcept {
     const C cm(J);
     const auto sub = cm.sub();
     const int n = J.n, M = J.M;
+    // Ragged (lanes of mixed B length): the columns up to the shortest lane's end are real in
+    // every lane, so the Local best needs its column mask only past them -- and a group's B
+    // lengths are neighbours in the plan's order, so that is a few columns of the row.  (The
+    // mask on every column, a broadcast, a compare and an and, cost a quarter of the kernel:
+    // int16 affine Local, pairs of 300 +-10 %, 8100 Mcell/s against 12000 on equal lengths.)
+    [[maybe_unused]] int nmin = n;
+    if constexpr (Ragged) for (int l = 0; l < W; ++l) nmin = std::min(nmin, J.nb[l]);
     const bool local = J.align_mode == 1, glocal = J.align_mode == 2;
     ivd* D = reinterpret_cast<ivd*>(J.VM);
     ivd* X = reinterpret_cast<ivd*>(J.VX);
@@ -1166,7 +1187,7 @@ static void inter_score_affine_pos(InterJobT<T>& J) noexcept {
             dd = du; lmx = mx; ly = y;
             if (local) {
                 ivl keep = live;
-                if constexpr (Ragged) keep &= (z + static_cast<T>(j)) <= cm.nbv;
+                if constexpr (Ragged) { if (j > nmin) keep &= (z + static_cast<T>(j)) <= cm.nbv; }
                 vbest = ivmax(vbest, ivsel(keep, MOnly ? mv : dn, z));
             }
         }
