@@ -133,6 +133,19 @@ def override(**values):
             _ext._gate_set(g, raw)
 
 
+def gil_release():
+    """Whether a batch's computing calls release the GIL (the default)."""
+    return bool(_ext._gil_release_get())
+
+
+def set_gil_release(on):
+    """True (the default): SeqPairBatch.score_and_grad / banded_grad / align /
+    compute_grad / weighted_grad run with the GIL released, so other Python threads run
+    meanwhile; calls on one batch still run one after the other.  False: hold the GIL
+    through every call.  Also NWGRAD_GIL_RELEASE=0 in the environment."""
+    _ext._gil_release_set(bool(on))
+
+
 def thread_pool():
     """Whether multi-threaded calls run on the persistent worker pool."""
     return bool(_ext._thread_pool_get())

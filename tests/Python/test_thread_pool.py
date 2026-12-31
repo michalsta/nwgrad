@@ -214,18 +214,22 @@ def test_multiprocessing_fork_pool():
     assert proc.returncode == 0 and "OK" in proc.stdout, describe(proc)
 
 
-@pytest.mark.parametrize("scenario", ["plain", "daemon_thread", "sys_exit_in_thread"])
+@pytest.mark.parametrize("scenario", ["plain", "daemon_thread", "daemon_slow_exit", "sys_exit_in_thread"])
 def test_interpreter_exit_does_not_hang(scenario):
     """Parked workers are detached and the pool is never destroyed: exit must neither
     wait for them nor crash in a static destructor, including while another Python
-    thread keeps dispatching calls."""
+    thread keeps dispatching calls.  daemon_slow_exit: a finalization long enough for the
+    daemon thread to end a released call in the middle of it -- before CPython 3.14 such a
+    thread is ended with pthread_exit if it asks for the GIL then, and the process aborts
+    (py_exports.cpp, GilRelease; this case aborted 10 times of 10 under 3.12 without the
+    exit handshake)."""
     proc = run_isolated(f"""
         import threading, numpy as np, nwgrad as n
         p = n.AlignParams(2 * np.eye(4) - np.ones((4, 4)), alphabet="ACGT",
                           gap_open_a=2.0, gap_extend_a=1.0, gap_open_b=2.0, gap_extend_b=1.0)
         b = n.SeqPairBatchDouble(["ACGTACGTAC"] * 300, ["ACGTTCGTAC"] * 300, p, n_threads=16)
         b.score_and_grad()
-        if "{scenario}" == "daemon_thread":
+        if "{scenario}" in ("daemon_thread", "daemon_slow_exit"):
             def spin():
                 c = n.SeqPairBatchDouble(["ACGTACGTAC"] * 300, ["ACGTTCGTAC"] * 300, p, n_threads=8)
                 while True:
@@ -233,6 +237,8 @@ def test_interpreter_exit_does_not_hang(scenario):
             threading.Thread(target=spin, daemon=True).start()
             for _ in range(20):
                 b.score_and_grad()
+            if "{scenario}" == "daemon_slow_exit":
+                big = [[i] for i in range(2000000)]
         elif "{scenario}" == "sys_exit_in_thread":
             import os
             def leave():

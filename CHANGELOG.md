@@ -86,6 +86,16 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 
 ### New features
 
+- **Batch calls release the GIL.** `SeqPairBatch.score_and_grad`, `banded_grad`,
+  `align`, `cigars`, and `compute_grad` / `weighted_grad` on batches of 2048 pairs or
+  more no longer block other Python threads: two threads with a batch each ran 1.8x
+  faster than the same calls in a row (AVX2, 3 threads a batch). Calls on ONE batch from
+  several threads still run one after the other, and `set_params`, `scores`, `grads`
+  and `drop_paths` wait for a running call; anything else done to a batch (or to one of
+  its pair views) from another thread while a call on it runs is a data race.
+  A released call costs about 55 ns more. `nwgrad._tuning.set_gil_release(False)` or
+  `NWGRAD_GIL_RELEASE=0` restore the old behaviour. The single-pair functions and
+  `SeqPair` still hold the GIL.
 - **Integer DP types.** `SeqPairInt16` / `Int32` / `Int64`, `SeqPairBatchInt16` /
   `Int32` / `Int64` and the `*_int16` / `_int32` / `_int64` functions, plus `_int8` /
   `*Int8` names (int16 with the parameters checked to fit a signed byte). They take

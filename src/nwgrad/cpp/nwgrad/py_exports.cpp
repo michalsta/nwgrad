@@ -8,11 +8,19 @@
 #include <nanobind/stl/vector.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstdint>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
+#if !defined(_WIN32)
+#  include <pthread.h>
+#endif
 
 // The engine is compiled in engine_<type>.cpp, not here: this unit sees the declarations of
 // SeqPairBatchT's / SeqPairT's members and of the convenience entries only, so the
@@ -61,6 +69,198 @@ template <> struct type_caster<SeqViews> {
     }
 };
 }  // namespace nanobind::detail
+
+// ── The GIL around batch calls ───────────────────────────────────────────────
+// The computing calls of a batch (score_and_grad, banded_grad, align, compute_grad,
+// weighted_grad) run with the GIL released, so other Python threads run meanwhile, and
+// two threads that each own a batch compute at the same time.  The GIL used to give two
+// things for free, and both are kept here by other means:
+// - Calls on ONE batch did not overlap.  A BatchCall takes the batch's slot (waiting, GIL
+//   already released, while another thread's call on the same batch runs), so they still
+//   run one after the other.  The batch's set_params, scores(), grads(), cigars() and
+//   drop_paths() wait for it too (BatchTouch: one atomic load when no call is in flight
+//   anywhere, which is always so in a single-threaded program).  Nothing else does: a
+//   thread that changes a batch's settings or uses one of its pair views while another
+//   thread's call on that batch runs is a data race now, as with any unsynchronised
+//   object; the class docstring says so.
+// - Nothing the call reads could change under it.  The batch owns its params and its
+//   pairs; align() takes sequences and params from the caller, so it copies the params
+//   and holds its own references to the str objects before releasing (below).
+// The library under it was already safe for several callers: the worker pool is taken
+// by try_lock (a second caller spawns its own threads, parallel.hpp), the predictors
+// are thread_local or atomic, the soft read table and the alphabet registry lock.
+// NWGRAD_GIL_RELEASE=0 / nwgrad._tuning.set_gil_release(False): hold the GIL as before.
+
+// The GIL let go for a scope, as nb::gil_scoped_release, with one difference: at
+// interpreter exit.  A daemon thread that asks for the GIL once finalization has begun
+// is ended by CPython before 3.14 with pthread_exit, a forced unwind -- and that cannot
+// pass a destructor (noexcept) or nanobind's catch (...) frames: the process aborts with
+// "terminate called without an active exception" (CI, ARM64, Python 3.11:
+// tests/Python/test_thread_pool.py, a daemon thread looping score_and_grad() while the
+// main thread exits; a thread calling pthread_exit from a destructor does the same on
+// x86).  With the GIL held through the call the thread met finalization in the
+// interpreter's own C frames, where the unwind is harmless.
+//
+// Asking Py_IsFinalizing() before taking the GIL is not enough: the thread is usually
+// ALREADY waiting for the GIL when finalization starts (the main thread holds it from its
+// last statement on), and is ended while it waits.  So the exit is a handshake:
+//  - an atexit hook (gil_exit_hook, registered at import; atexit hooks run before the
+//    interpreter marks itself finalizing) sets g_gil_exiting, then lets the GIL go until
+//    no thread is between "about to ask" and "has it" (g_gil_asking == 0): those threads
+//    get the GIL while the interpreter is still whole and go on normally;
+//  - from then on a thread that ends a released call parks for good instead of asking,
+//    which is what CPython 3.14 does itself (PyThread_hang_thread).  Only daemon threads
+//    are left by then (threading._shutdown joined the others before the hooks ran), and
+//    the thread that runs the hooks is exempt: a hook registered before nwgrad's import
+//    runs after ours and may still call into the library.
+// The counter is raised BEFORE the flag is read (both seq_cst), so either the thread sees
+// the flag or the hook sees the thread.
+#if PY_VERSION_HEX < 0x030E0000
+inline std::atomic<bool> g_gil_exiting{false};
+inline std::atomic<int>  g_gil_asking{0};
+inline std::atomic<std::thread::id> g_gil_exit_thread{};
+inline void gil_exit_hook() {
+    g_gil_exit_thread.store(std::this_thread::get_id());
+    g_gil_exiting.store(true);
+    PyThreadState* ts = PyEval_SaveThread();
+    // bounded: a thread stuck elsewhere must not hold the exit for ever
+    for (int i = 0; i < 20000 && g_gil_asking.load() != 0; ++i)
+        std::this_thread::sleep_for(std::chrono::microseconds(250));
+    PyEval_RestoreThread(ts);
+}
+#endif
+struct GilRelease {
+    PyThreadState* ts;
+    GilRelease() : ts(PyEval_SaveThread()) {}
+    ~GilRelease() {
+#if PY_VERSION_HEX < 0x030E0000
+        g_gil_asking.fetch_add(1);
+#  if PY_VERSION_HEX >= 0x030D0000
+        bool leaving = Py_IsFinalizing() != 0;
+#  else
+        bool leaving = _Py_IsFinalizing() != 0;
+#  endif
+        leaving |= g_gil_exiting.load() && g_gil_exit_thread.load() != std::this_thread::get_id();
+        if (leaving) {
+            g_gil_asking.fetch_sub(1);
+            for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
+        }
+        PyEval_RestoreThread(ts);
+        g_gil_asking.fetch_sub(1);
+#else
+        PyEval_RestoreThread(ts);
+#endif
+    }
+    GilRelease(const GilRelease&) = delete;
+    GilRelease& operator=(const GilRelease&) = delete;
+};
+
+namespace gil_detail {
+struct Slots { std::mutex m; std::condition_variable cv; std::vector<const void*> busy; };
+inline std::atomic<Slots*> g_slots{nullptr};
+inline std::atomic<int> g_on{-1};
+// Computing calls in flight, in any thread.  Raised under the GIL before it is released,
+// lowered after the call's slot is free: a thread that holds the GIL and reads 0 knows
+// that no call is running and that none can start before it lets the GIL go.
+inline std::atomic<int> g_heavy{0};
+// A forked child has one thread: whatever slots the parent's other threads held are
+// held by nobody there.  Start afresh (the old table is leaked: its mutex may be locked).
+inline void after_fork_child() noexcept {
+    g_slots.store(new (std::nothrow) Slots, std::memory_order_release);
+    g_heavy.store(0, std::memory_order_release);
+}
+inline void take(Slots* t, const void* key) {
+    std::unique_lock<std::mutex> lk(t->m);
+    t->cv.wait(lk, [&] { return std::find(t->busy.begin(), t->busy.end(), key) == t->busy.end(); });
+    t->busy.push_back(key);
+}
+inline void give(Slots* t, const void* key) noexcept {
+    {
+        std::lock_guard<std::mutex> lk(t->m);
+        auto it = std::find(t->busy.begin(), t->busy.end(), key);
+        if (it != t->busy.end()) t->busy.erase(it);
+    }
+    t->cv.notify_all();
+}
+inline Slots* slots() {   // called under the GIL
+    Slots* s = g_slots.load(std::memory_order_acquire);
+    if (!s) {
+        s = new Slots;
+        s->busy.reserve(64);
+        g_slots.store(s, std::memory_order_release);
+#if !defined(_WIN32)
+        static const bool registered = (pthread_atfork(nullptr, nullptr, &after_fork_child), true);
+        (void)registered;
+#endif
+    }
+    return s;
+}
+inline bool on() noexcept {
+    int v = g_on.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("NWGRAD_GIL_RELEASE");
+        v = !(e && e[0] == '0');
+        g_on.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+}  // namespace gil_detail
+
+// A call that keeps the GIL but must not overlap a computing call on the same batch.
+struct BatchTouch {
+    gil_detail::Slots* s = nullptr;
+    const void* key;
+    explicit BatchTouch(const void* k) : key(k) {
+        if (gil_detail::g_heavy.load(std::memory_order_acquire) == 0) return;   // the usual case
+        gil_detail::Slots* t = gil_detail::slots();
+        {
+            GilRelease rel;     // wait for the slot without the GIL
+            gil_detail::take(t, key);
+        }
+        s = t;
+    }
+    ~BatchTouch() { if (s) gil_detail::give(s, key); }
+    BatchTouch(const BatchTouch&) = delete;
+    BatchTouch& operator=(const BatchTouch&) = delete;
+};
+// Declare it AFTER every Python object the call still needs afterwards: it must be
+// destroyed first, so that the GIL is held again when those are released.
+struct BatchCall {
+    gil_detail::Slots* s = nullptr;
+    const void* key;
+    std::optional<GilRelease> rel;
+    std::optional<BatchTouch> touch;
+    // release = false: a call too small to be worth the ~55 ns of letting the GIL go and
+    // taking it back (measured, nighthaven); it keeps the GIL and only waits its turn.
+    explicit BatchCall(const void* k, bool release = true) : key(k) {
+        if (!release || !gil_detail::on()) { touch.emplace(k); return; }
+        gil_detail::Slots* t = gil_detail::slots();
+        gil_detail::g_heavy.fetch_add(1, std::memory_order_acq_rel);
+        struct Undo { bool armed = true; ~Undo() { if (armed) gil_detail::g_heavy.fetch_sub(1, std::memory_order_acq_rel); } } undo;
+        rel.emplace();
+        gil_detail::take(t, key);
+        s = t;
+        undo.armed = false;
+    }
+    ~BatchCall() {
+        if (!s) return;
+        gil_detail::give(s, key);
+        gil_detail::g_heavy.fetch_sub(1, std::memory_order_acq_rel);
+    }   // then rel's destructor takes the GIL back
+    BatchCall(const BatchCall&) = delete;
+    BatchCall& operator=(const BatchCall&) = delete;
+};
+// compute_grad / weighted_grad sum cached gradients (~4 ns a pair): they let the GIL go
+// from this many pairs (at 256 pairs the release cost them 4-5 %, at 4096 nothing).
+constexpr size_t kGilSumPairs = 2048;
+// A reference of our own to every str of a caller's list (a tuple is immutable, and any
+// other sequence was already copied into a private list by the caster).
+static nb::object own_strs(const SeqViews& sv) {
+    if (!gil_detail::on() || !PyList_Check(sv.hold.ptr())) return nb::object();
+    PyObject* t = PySequence_Tuple(sv.hold.ptr());
+    if (!t) throw nb::python_error();
+    return nb::steal(t);
+}
 
 void bind_logistic(nb::module_& parent);   // logistic/py_logistic.cpp
 using nb_arr_f64    = nb::ndarray<double, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
@@ -632,7 +832,7 @@ static KBestIter<T> kbest_of_pair(SeqPairT<T>& self, nb::handle max_count, nb::h
     const std::string a = self.seq_a(), b = self.seq_b();
     std::optional<KBestT<T>> g;
     {
-        nb::gil_scoped_release rel;
+        GilRelease rel;
         g.emplace(a, b, p, static_cast<int>(self.gap_model()), static_cast<int>(self.align_mode()), sg, kBackendAuto,
                   std::move(tk), std::move(gk));
     }
@@ -698,7 +898,7 @@ static void bind_kbest(nb::module_& m, const char* sfx_cls, const char* sfx_fn) 
         .def_prop_ro(
             "grad",
             [](const KA& self) {
-                nb::gil_scoped_release rel;
+                GilRelease rel;
                 return self.grad();
             },
             "The hard gradient of this path's score with respect to the params, as\n"
@@ -713,7 +913,7 @@ static void bind_kbest(nb::module_& m, const char* sfx_cls, const char* sfx_fn) 
         .def("__next__", [](KI& it) {
             std::optional<KA> r;
             {
-                nb::gil_scoped_release rel;
+                GilRelease rel;
                 std::lock_guard<std::mutex> lk(*it.mu);
                 if (it.max_count < 0 || it.gen.yielded() < static_cast<size_t>(it.max_count)) {
                     r = it.gen.next();
@@ -741,7 +941,7 @@ static void bind_kbest(nb::module_& m, const char* sfx_cls, const char* sfx_fn) 
             auto tk = to_track(track, "track"), gk = to_track(gap_track, "gap_track");
             std::optional<KBestT<T>> g;
             {
-                nb::gil_scoped_release rel;
+                GilRelease rel;
                 g.emplace(seq_a, seq_b, params, static_cast<int>(gm), static_cast<int>(ms.am), ms.sg, be, std::move(tk),
                           std::move(gk), band);
             }
@@ -1110,13 +1310,14 @@ static void bind_seq_pair_batch(nb::module_& m, const char* name) {
             "Pair i as a SeqPair view (score, grad, guide_j, aligned(), ...).")
         .def(
             "set_params",
-            [](SPB& self, const AlignParams& params) { self.set_params(params); },
+            [](SPB& self, const AlignParams& params) { BatchTouch touch(&self); self.set_params(params); },
             nb::arg("params"),
             "Set the params of every pair (one alphabet).  Clears the cached scores,\n"
             "gradients and stored paths; guides stay, for banded_grad().")
         .def(
             "score_and_grad",
             [](SPB& self, bool keep_paths) {
+                BatchCall call(&self);
                 if constexpr (std::is_floating_point_v<T>)
                     if (self.grad_mode() == GradMode::Soft) return nwgrad_soft_score_and_grad(self, keep_paths);
                 return self.score_and_grad(keep_paths);
@@ -1125,10 +1326,17 @@ static void bind_seq_pair_batch(nb::module_& m, const char* name) {
             "Full DP on every pair: score, guide and (unless grad_mode \"none\") gradient,\n"
             "cached per pair.  keep_paths=True also stores each alignment path\n"
             "(batch[i].aligned() / .coordinates(); a few bytes per column).  Returns the\n"
-            "sum of scores, in pair order.")
+            "sum of scores, in pair order.\n\n"
+            "Threads: this call, banded_grad(), align(), cigars() and (on large batches)\n"
+            "compute_grad() / weighted_grad() release the GIL, so other Python threads run\n"
+            "meanwhile.  Calls on one batch from several threads run one after the other,\n"
+            "and set_params(), scores(), grads() and drop_paths() wait for a running call.\n"
+            "Do not otherwise use a batch, or a pair view of it, from another thread while\n"
+            "a call on it runs.  nwgrad._tuning.set_gil_release(False) holds the GIL.")
         .def(
             "banded_grad",
             [](SPB& self, int bandwidth, bool keep_paths) {
+                BatchCall call(&self);
                 if constexpr (std::is_floating_point_v<T>)
                     if (self.grad_mode() == GradMode::Soft)
                         return nwgrad_soft_banded_grad(self, bandwidth, keep_paths);
@@ -1166,7 +1374,15 @@ static void bind_seq_pair_batch(nb::module_& m, const char* name) {
                 StreamTracks st;
                 st.tracks = tk.view();
                 st.gap_tracks = gk.view();
-                return self.align(problems, params, band, parse_backend(kernel), st);
+                const int backend = parse_backend(kernel);
+                // What the call reads from the caller, made ours before the GIL goes: the
+                // params (the caller's object may be changed in place by another thread)
+                // and the strings the views point into (its list may lose them).
+                std::optional<AlignParams> own_params;
+                if (gil_detail::on()) own_params.emplace(params);
+                const nb::object keep_a = own_strs(sa), keep_b = own_strs(sb);
+                BatchCall call(&self);
+                return self.align(problems, own_params ? *own_params : params, band, backend, st);
             },
             nb::arg("seqs_a"), nb::arg("seqs_b"), nb::arg("params"), nb::arg("band") = 0,
             nb::arg("aligned_a") = std::vector<std::string>{},
@@ -1179,14 +1395,20 @@ static void bind_seq_pair_batch(nb::module_& m, const char* name) {
             "pair (aligned_a / aligned_b, one gapped string per pair, give the guides; the\n"
             "diagonal otherwise).  Soft: forward-backward only.  tracks / gap_tracks: as\n"
             "the constructor's; the summed gradient then has params' K sets.")
-        .def("compute_grad", [](SPB& self) { return self.compute_grad(); },
+        .def("compute_grad", [](SPB& self) { BatchCall call(&self, self.size() >= kGilSumPairs); return self.compute_grad(); },
              nb::rv_policy::move,
              "The gradient summed over all pairs (cached; no DP).  Summed in fixed blocks\n"
              "of pairs, so it is bit-reproducible whatever n_threads.")
-        .def("scores", [](const SPB& self) { return numpy_1d(self.scores()); },
+        .def("scores", [](const SPB& self) { BatchTouch touch(&self); return numpy_1d(self.scores()); },
              "The pairs' cached scores as a float64 array, in pair order.  Runs no\n"
              "alignment; raises if any pair has no valid score.")
-        .def("cigars", &SPB::cigars, nb::kw_only(),
+        // Through the member pointers, as the plain .def(&SPB::...) did (see SeqPair's
+        // score_and_grad below for why a direct call must not appear in this unit).
+        .def("cigars",
+             [plain = &SPB::cigars](const SPB& self, bool extended, bool soft_clip) {
+                 BatchCall call(&self);
+                 return (self.*plain)(extended, soft_clip);
+             }, nb::kw_only(),
              nb::arg("extended") = false, nb::arg("soft_clip") = false,
              "Every pair's cigar() as a list of str, in pair order (built in parallel).\n"
              "Needs stored paths (score_and_grad(keep_paths=True)); raises if any pair\n"
@@ -1195,7 +1417,10 @@ static void bind_seq_pair_batch(nb::module_& m, const char* name) {
             "weighted_grad",
             [](const SPB& self,
                nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> weights) {
-                return self.weighted_grad(weights.data(), weights.shape(0));
+                const double* w = weights.data();
+                const size_t nw = weights.shape(0);
+                BatchCall call(&self, self.size() >= kGilSumPairs);
+                return self.weighted_grad(w, nw);
             },
             nb::arg("weights"), nb::rv_policy::move,
             "sum_i weights[i] * grad_i over the pairs' CACHED gradients, as one\n"
@@ -1207,6 +1432,7 @@ static void bind_seq_pair_batch(nb::module_& m, const char* name) {
         .def(
             "grads",
             [](const SPB& self) {
+                BatchTouch touch(&self);
                 const size_t N = self.size();
                 const size_t n = static_cast<size_t>(self.alphabet().size());   // throws if empty
                 const bool tr = self.tracked();
@@ -1259,7 +1485,7 @@ static void bind_seq_pair_batch(nb::module_& m, const char* name) {
             "Results are identical either way.  Changing it drops the stored hard\n"
             "gradients (scores and guides stay): run score_and_grad() or banded_grad()\n"
             "again.  No effect on an untracked batch or on soft gradients.")
-        .def("drop_paths", &SPB::drop_paths,
+        .def("drop_paths", [plain = &SPB::drop_paths](SPB& self) { BatchTouch touch(&self); (self.*plain)(); },
              "Free the stored alignment paths (score_and_grad(keep_paths=True)).")
         .def("_inter_plan",
              [](SPB& self, bool score_only) {
@@ -1928,6 +2154,16 @@ NB_MODULE(nwgrad_ext, m) {
     });
 
     // ── The worker pool (parallel.hpp; nwgrad._tuning; unstable, for A/B) ──────────
+#if PY_VERSION_HEX < 0x030E0000
+    // the exit handshake of GilRelease (see there); a failure to register leaves the
+    // Py_IsFinalizing() check alone
+    try {
+        nb::module_::import_("atexit").attr("register")(nb::cpp_function([]() { gil_exit_hook(); }));
+    } catch (...) { PyErr_Clear(); }
+#endif
+    m.def("_gil_release_get", []() { return gil_detail::on(); });
+    m.def("_gil_release_set", [](bool on) { gil_detail::g_on.store(on ? 1 : 0, std::memory_order_relaxed); },
+          nb::arg("on"));
     m.def("_thread_pool_get", []() { return thread_pool_enabled(); });
     m.def("_thread_pool_set", [](bool on) { set_thread_pool_enabled(on); }, nb::arg("on"));
     m.def("_thread_pool_size", []() { return thread_pool_size(); });
