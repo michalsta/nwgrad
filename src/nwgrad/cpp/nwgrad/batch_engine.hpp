@@ -1212,13 +1212,29 @@ private:
         csort([&](size_t i) { return problems[i].seq_a.size(); }, maxa);
         csort([&](size_t i) { return problems[i].seq_b.size(); }, maxb);
         std::vector<std::pair<size_t, size_t>> groups;
-        {   // the batch plan's cut (inter_plan_cut, out of line), no score gate: groups index
-            // the filled pairs, the mostly padding ones join `other`
+        {   // the batch plan's cut (inter_plan_cut, out of line): groups index the filled
+            // pairs, the mostly padding ones join `other`.  Score only at several threads: the
+            // stored plan's score gate and its two cuts (ensure_plan_) -- a group the score
+            // gate refuses, past half a thread's share of the call's cells, is cut into a task
+            // a pair, and so is a passing group past one thread's share.  Without them a
+            // group was one task whatever its size, and a refused one ran its pairs' own
+            // fills in a row: wloczykij, 16 threads, 16 pairs L3000 score only, streaming
+            // against the stored batch: protein float32 20.2 vs 5.7 ms, DNA 6.95 vs 1.93.
             std::vector<InterKey> keys;
             keys.reserve(elig.size());
             for (size_t i : elig) keys.push_back({problems[i].seq_b.size(), problems[i].seq_a.size(), i});
             elig.clear();
-            inter_plan_cut(keys, static_cast<size_t>(W), InterScoreGate{}, elig, groups, other, other);
+            InterScoreGate gate{};
+            if (rows && s_.n_threads > 1 && linear_fill_ok_(K)) {
+                size_t cells = 0;
+                for (size_t i = 0; i < N; ++i) cells += (problems[i].seq_a.size() + 1) * (problems[i].seq_b.size() + 1);
+                const size_t na = static_cast<size_t>(params.matrix.size());
+                const bool big_ok = gate_override(na <= 8 ? Gate::InterScoreSmallCells : Gate::InterScoreGatherCells) < 0;
+                gate = InterScoreGate{&inter_score_ok<T>, na, GM == GapModel::Affine, AM == AlignMode::Local, false,
+                                      K.level, false, cells / (2 * static_cast<size_t>(s_.n_threads)),
+                                      big_ok ? cells / static_cast<size_t>(s_.n_threads) : SIZE_MAX};
+            }
+            inter_plan_cut(keys, static_cast<size_t>(W), gate, elig, groups, other, other);
         }
         // Tracked lanes (per-lane rows into the kernels): params with sets, or any track.
         const bool trk = params.num_sets() > 1 || st.any();
