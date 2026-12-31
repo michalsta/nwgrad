@@ -487,10 +487,14 @@ public:
         }
         ca_.uninit(oa_.back());   // written by the encoder below, on its threads
         cb_.uninit(ob_.back());
+        // Threads by the bytes to encode: call_threads_() sizes by the batch's cells through
+        // size(), which is still 0 here (score_ is sized below), so this loop ran on ONE
+        // thread from the day calls were sized (nighthaven, 100k miRNA pairs: construction
+        // 4.9 ms at 1, 6 and 12 threads alike).
         parallel_for_(N, [&](size_t k) {
             alpha.encode_into(seqs_a[k], ca_.data() + oa_[k]);
             alpha.encode_into(seqs_b[k], cb_.data() + ob_[k]);
-        });
+        }, bytes_threads_(oa_.back() + ob_.back()));
         alpha_ = &alpha;
         nn_ = static_cast<size_t>(alpha.size()) * static_cast<size_t>(alpha.size());
         nsets_ = K;
@@ -2742,16 +2746,24 @@ private:
     // Out of line: where gcc inlined it into the inter-pair worker instead (it did once the
     // tracked replay grew, 2026-12-24), fill_guide_gaps and store_grad_ went out of line in
     // its place and untracked affine batches ran +52 instructions a pair (nighthaven, AVX2).
+    static constexpr size_t kPathScratch = 512;   // words on the stack; longer pairs: the heap
     template<class Al, class Fn>
     [[gnu::noinline]] void with_path_(size_t i, const Al& al, bool keep, Fn&& fn) {
         if (!keep) { fn(NoMoves{}); return; }
+        // The walk writes its runs backwards into scratch, and the pair keeps exactly those:
+        // sized to the bound and trimmed in place, each pair's vector was zero-filled and
+        // shifted every call and held len_a + len_b words for good (288 bytes a 22 x 50
+        // pair, for a path of a few words).
         auto& ops = path_[i];
         const size_t cap = len_a(i) + len_b(i);
-        ops.resize(cap);
-        OpsSink sink{ops.data() + cap};
+        uint32_t small[kPathScratch];
+        std::unique_ptr<uint32_t[]> big;
+        uint32_t* buf = small;
+        if (cap > kPathScratch) { big.reset(new uint32_t[cap]); buf = big.get(); }
+        OpsSink sink{buf + cap};
         fn(sink);
         const uint32_t* b = sink.finish();
-        ops.erase(ops.begin(), ops.begin() + (b - ops.data()));
+        ops.assign(b, static_cast<const uint32_t*>(buf + cap));
         const auto end = al.alignment_end();
         path_end_[i] = {end.first, end.second};
         flags_[i] |= kStored;
@@ -4891,22 +4903,46 @@ private:
         run_workers_(N, worker);
     }
 
-    template<typename Fn>
-    void parallel_for_c_(size_t N, Fn&& fn) const {
-        std::atomic<size_t> idx{0};
-        auto worker = [&]() {
-            for (size_t i; (i = idx.fetch_add(1, std::memory_order_relaxed)) < N; ) fn(i);
-        };
-        if (N == 0) return;
-        run_workers_guarded(std::min<int>(s_.n_threads, static_cast<int>(std::min<size_t>(N, 1u << 30))), worker);
+    // fn(i) for every i < N, on the batch's threads.  A worker claims a run of adjacent
+    // indices: one a claim made the counter's cache line bounce once an item, which for
+    // small items (a pair's cigar, its encoding) cost more than the items.  The run is a
+    // 64th of a thread's share, so a few expensive items still spread evenly.
+    static size_t for_chunk_(size_t N, int threads) noexcept {
+        return std::clamp<size_t>(N / (64 * static_cast<size_t>(std::max(1, threads))), 1, 1024);
     }
     template<typename Fn>
-    void parallel_for_(size_t N, Fn&& fn) {
+    void parallel_for_c_(size_t N, Fn&& fn) const {
+        if (N == 0) return;
+        const int nt = std::min<int>(s_.n_threads, static_cast<int>(std::min<size_t>(N, 1u << 30)));
+        const size_t chunk = for_chunk_(N, nt);
         std::atomic<size_t> idx{0};
         auto worker = [&]() {
-            for (size_t i; (i = idx.fetch_add(1, std::memory_order_relaxed)) < N; ) fn(i);
+            for (size_t i; (i = idx.fetch_add(chunk, std::memory_order_relaxed)) < N; )
+                for (const size_t e = std::min(N, i + chunk); i < e; ++i) fn(i);
         };
-        run_workers_(N, worker);
+        run_workers_guarded(nt, worker);
+    }
+    // threads: 0 = call_threads_() (the batch must be sized: it reads the pairs' lengths).
+    template<typename Fn>
+    void parallel_for_(size_t N, Fn&& fn, int threads = 0) {
+        if (N == 0) return;
+        const int nt = std::min<int>(threads > 0 ? threads : call_threads_(), static_cast<int>(std::min<size_t>(N, 1u << 30)));
+        const size_t chunk = for_chunk_(N, nt);
+        std::atomic<size_t> idx{0};
+        auto worker = [&]() {
+            for (size_t i; (i = idx.fetch_add(chunk, std::memory_order_relaxed)) < N; )
+                for (const size_t e = std::min(N, i + chunk); i < e; ++i) fn(i);
+        };
+        run_workers_guarded(nt, worker);
+    }
+    // Threads for a pass over `bytes` of sequence (the constructor's encoder), by
+    // call_threads_'s rule with a byte for a cell: a worker must have t * K bytes to be
+    // worth waking.
+    int bytes_threads_(size_t bytes) const noexcept {
+        const int nt = s_.n_threads;
+        if (nt <= 1 || !nw_call_threads_on()) return std::max(1, nt);
+        const double K = thread_pool_enabled() ? kPoolCells : kThreadCells;
+        return std::max(1, std::min(nt, static_cast<int>(std::sqrt(static_cast<double>(bytes) / K) + 0.5)));
     }
     template<typename Worker>
     void run_workers_(size_t N, Worker& worker) {

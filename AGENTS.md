@@ -4640,6 +4640,68 @@ strings (the caster), and each chunk builds a batch. Calls under 256 pairs a thr
 the loops without the narrower kernels. Hard streaming over large alphabets, int16 hard
 and soft streaming are untouched.
 
+### Stored paths at their own size; parallel-for claims in runs (branch `perf/path-store`, 2026-12-31)
+
+**Found** while timing what it costs to read paths out (`cigars()`, `aligned()`,
+`coordinates()` against the call that stored them). On 100k miRNA pairs `cigars()` took
+LONGER at six threads than at one (7.7 against 5.8 ms), and longer than the six-thread
+alignment itself (7.1).
+- **`with_path_`** sized each pair's op vector to `len_a + len_b` words (zero-filled),
+  let the walk write its runs from the back, and erased the unused front (a memmove). The
+  vector kept that capacity: 288 bytes a 22 x 50 pair for a path of a few words. Now the
+  walk writes into scratch (512 words on the stack, `kPathScratch`; the heap for longer
+  pairs) and the pair is assigned exactly its runs. The stored words are the same.
+- **`parallel_for_` / `parallel_for_c_`** (the constructor's encoder, `cigars()`,
+  `grads_into()`, the tracks' copy) claimed ONE index at a time: the counter's cache line
+  bounced once an item, which for a pair's cigar cost more than the cigar. A worker now
+  claims a run of adjacent indices, a 64th of a thread's share and at most 1024
+  (`for_chunk_`), so a few expensive items still spread evenly.
+
+**Measured** (nighthaven, AVX2, 100k miRNA pairs A 18-25 x B ~50, affine, alternating
+processes, best of 3 x 5 s; ms a call, before -> after; the parent build is #126's head):
+
+| | 1 thread | 6 threads | 12 threads |
+|---|---|---|---|
+| `score_and_grad(keep_paths=True)`, int16 Local | 30.58 -> 28.85 (0.94) | 7.03 -> 5.92 (0.84) | |
+| same, int16 Global | 32.91 -> 31.77 (0.97) | 7.19 -> 6.32 (0.88) | |
+| same, float32 (Local at 1 thread, Global at 6) | 29.75 -> 29.02 (0.98) | 6.94 -> 5.88 (0.85) | |
+| `cigars()` | 5.65 -> 4.04 (0.72) | 7.46 -> 3.35 (0.45) | 6.44 -> 3.35 (0.52) |
+| construction | 5.52 -> 4.89 (0.89) | 5.51 -> 4.86 (0.88) | 5.53 -> 4.86 (0.88) |
+| score only (int16) / hard gradient (float32), no paths | 1.00 / 0.99 | - / 0.99 | |
+
+Peak RSS of the process with paths kept: 109 -> 85 MB (24 MB per 100k pairs). Longer
+pairs (4000 pairs, DNA L300 and protein L200, one thread): the path call 62.3 -> 62.1
+and 41.7 -> 41.7 ms (unchanged), `cigars()` 0.21 -> 0.15 and 0.19 -> 0.14. Python suite
+on nighthaven: 9024 passed.
+
+**The constructor's encoder ran on ONE thread** (found from the table above: construction
+did not move with the thread count). `parallel_for_` took its thread count from
+`call_threads_()`, which sizes a call by the batch's cells through `size()`, i.e.
+`score_.size()`, and the constructor sizes `score_` after it encodes: zero pairs, one
+thread, since calls were sized by their cells (`40ad28d`, this cycle: no release had
+it, so the changelog does not list it). The encoder now takes its count from the
+bytes it has (`bytes_threads_`: `call_threads_`'s rule with a byte for a cell).
+nighthaven, 100k miRNA pairs, ms, before -> after (both with the two changes above):
+
+| | 1 thread | 2 | 6 | 12 |
+|---|---|---|---|---|
+| construction, score-only batch | 4.90 -> 4.87 | 4.89 -> 3.77 | 4.87 -> 3.55 (0.73) | 4.87 -> 3.66 |
+| construction, hard-gradient batch | | | 5.93 -> 3.16 (0.53) | |
+| construction + first call, score only | | | 13.04 -> 10.76 (0.83) | 12.91 -> 10.55 |
+| construction + first call, hard | | | 18.46 -> 16.32 (0.88) | |
+
+Protein (30-60 x 50, 100k pairs, 6 threads): construction 5.53 -> 3.95, with the first
+call 21.4 -> 19.9. 2000 pairs: 0.07 -> 0.04 ms; 200 and 20 pairs unchanged (one thread
+either way). Later calls on the batch 1.00. What is left of construction at six threads
+is the caller's thread again: the string caster and the offsets.
+
+**What the probe also showed, untouched.** Reading alignments pair by pair from Python
+costs more than computing them: per 100k miRNA pairs, building the views `b[i]` 18 ms,
+`b[i].aligned()` 30 ms, `b[i].coordinates()` 65 ms, against 6 ms to align them all with
+six threads; `cigars()` is the only batch reader. Inside a short-pair path call (one
+thread): the int16 shared fill 50 %, the walk 19 %, the path store 14 % (before this
+change), per-group setup (`InterCommon`) 10 %.
+
 ### The int8 score tier (branch `proto/int8`, 2026-11-07)
 
 Integer score-only (int16 / int32 / int64, untracked, simd backend) first tries a score
