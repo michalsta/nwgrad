@@ -9,12 +9,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstdint>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 #if !defined(_WIN32)
 #  include <pthread.h>
@@ -88,6 +90,37 @@ template <> struct type_caster<SeqViews> {
 // by try_lock (a second caller spawns its own threads, parallel.hpp), the predictors
 // are thread_local or atomic, the soft read table and the alphabet registry lock.
 // NWGRAD_GIL_RELEASE=0 / nwgrad._tuning.set_gil_release(False): hold the GIL as before.
+
+// The GIL let go for a scope, as nb::gil_scoped_release, with one difference: at
+// interpreter exit.  A daemon thread that asks for the GIL once finalization has begun
+// is ended by CPython before 3.14 with pthread_exit, a forced unwind -- and that cannot
+// pass a destructor (noexcept) or nanobind's catch (...) frames: the process aborts
+// (CI, Python 3.11: tests/Python/test_thread_pool.py, a daemon thread looping
+// score_and_grad() while the main thread exits, "child exited -6").  With the GIL held
+// through the call the thread met finalization in the interpreter's own C frames, where
+// the unwind is harmless.  So ask first, and if the interpreter is going away park the
+// thread here for good, which is what CPython 3.14 does itself (PyThread_hang_thread).
+// The check can lose a race with a finalization that starts right after it; the window
+// is the few instructions before PyEval_RestoreThread.
+struct GilRelease {
+    PyThreadState* ts;
+    GilRelease() : ts(PyEval_SaveThread()) {}
+    ~GilRelease() {
+#if PY_VERSION_HEX < 0x030E0000
+#  if PY_VERSION_HEX >= 0x030D0000
+        const bool leaving = Py_IsFinalizing() != 0;
+#  else
+        const bool leaving = _Py_IsFinalizing() != 0;
+#  endif
+        if (leaving)
+            for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
+#endif
+        PyEval_RestoreThread(ts);
+    }
+    GilRelease(const GilRelease&) = delete;
+    GilRelease& operator=(const GilRelease&) = delete;
+};
+
 namespace gil_detail {
 struct Slots { std::mutex m; std::condition_variable cv; std::vector<const void*> busy; };
 inline std::atomic<Slots*> g_slots{nullptr};
@@ -147,7 +180,7 @@ struct BatchTouch {
         if (gil_detail::g_heavy.load(std::memory_order_acquire) == 0) return;   // the usual case
         gil_detail::Slots* t = gil_detail::slots();
         {
-            nb::gil_scoped_release rel;     // wait for the slot without the GIL
+            GilRelease rel;     // wait for the slot without the GIL
             gil_detail::take(t, key);
         }
         s = t;
@@ -161,7 +194,7 @@ struct BatchTouch {
 struct BatchCall {
     gil_detail::Slots* s = nullptr;
     const void* key;
-    std::optional<nb::gil_scoped_release> rel;
+    std::optional<GilRelease> rel;
     std::optional<BatchTouch> touch;
     // release = false: a call too small to be worth the ~55 ns of letting the GIL go and
     // taking it back (measured, nighthaven); it keeps the GIL and only waits its turn.
@@ -765,7 +798,7 @@ static KBestIter<T> kbest_of_pair(SeqPairT<T>& self, nb::handle max_count, nb::h
     const std::string a = self.seq_a(), b = self.seq_b();
     std::optional<KBestT<T>> g;
     {
-        nb::gil_scoped_release rel;
+        GilRelease rel;
         g.emplace(a, b, p, static_cast<int>(self.gap_model()), static_cast<int>(self.align_mode()), sg, kBackendAuto,
                   std::move(tk), std::move(gk));
     }
@@ -831,7 +864,7 @@ static void bind_kbest(nb::module_& m, const char* sfx_cls, const char* sfx_fn) 
         .def_prop_ro(
             "grad",
             [](const KA& self) {
-                nb::gil_scoped_release rel;
+                GilRelease rel;
                 return self.grad();
             },
             "The hard gradient of this path's score with respect to the params, as\n"
@@ -846,7 +879,7 @@ static void bind_kbest(nb::module_& m, const char* sfx_cls, const char* sfx_fn) 
         .def("__next__", [](KI& it) {
             std::optional<KA> r;
             {
-                nb::gil_scoped_release rel;
+                GilRelease rel;
                 std::lock_guard<std::mutex> lk(*it.mu);
                 if (it.max_count < 0 || it.gen.yielded() < static_cast<size_t>(it.max_count)) {
                     r = it.gen.next();
@@ -874,7 +907,7 @@ static void bind_kbest(nb::module_& m, const char* sfx_cls, const char* sfx_fn) 
             auto tk = to_track(track, "track"), gk = to_track(gap_track, "gap_track");
             std::optional<KBestT<T>> g;
             {
-                nb::gil_scoped_release rel;
+                GilRelease rel;
                 g.emplace(seq_a, seq_b, params, static_cast<int>(gm), static_cast<int>(ms.am), ms.sg, be, std::move(tk),
                           std::move(gk), band);
             }
