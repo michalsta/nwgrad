@@ -4418,15 +4418,76 @@ arrays, and the last against main):
 | int16 score only, 1 thread: streaming `align()` | 24.53 | 23.53 | 23.54 | 0.96 |
 | later calls (plan cached): int16 score 1 thr / float32 hard 1 thr / 6 thr | 7.54 / 26.79 / 6.33 | 7.51 / 26.97 / 6.35 | 7.54 / 26.78 / 6.30 | 1.00 |
 
-**Streaming against a stored batch on short pairs, as it stands** (same pairs, one
-thread, ms per 100k; the stored batch's later call is 7.5 for every type): streaming
-int16 23.5, int32 32.2, float32 35.0, int64 93.5; at six threads int16 10.7 against 1.5.
-Streaming runs each type's own inter-pair score kernel: it has none of the stored
-batch's narrower tiers (the int8 groups, the narrowed int32 / int64 and float groups),
-and it converts and encodes 200k Python strings on every call. Not done; two ways:
-give the streaming planner those tiers, or let `align()` take sequences encoded once
-(an API question, left to the owner). With this branch a stored batch built for one
-call (19.3 ms at one thread) is already faster than streaming for every type.
+**Streaming against a stored batch on short pairs** (same pairs, one thread, ms per
+100k; the stored batch's later call is 7.5 for every type): streaming int16 23.5, int32
+32.2, float32 35.0, int64 93.5; at six threads int16 10.7 against 1.5. The next section
+is what was done about it.
+
+### Score-only streaming of short pairs through stored batches (branch `perf/stream-chunks`, 2026-12-31)
+
+**Why.** The streaming loops run each type's own inter-pair score kernel and nothing
+narrower, and they convert, plan and encode on the calling thread ("The first call",
+above, has the profile). A stored batch has int8 groups, narrowed int32 / int64 / float
+groups and the per-pair tiers. Per 100k miRNA pairs at one thread streaming took 20.5 ms
+(int16), 29 (int32), 32 (float32), 55 (double) and 90 (int64); a stored batch's later
+call is 7.5 for every one of them.
+
+**What** (`BatchEngine::stream_chunked_`, called first by `align_stream`). A Full,
+untracked, `grad_mode="none"` call whose pairs average under 2^16 cells
+(`kStreamLongCells`) is cut, in input order, into chunks of N / (4 threads) pairs, at
+least 256 and at most 4096 (`kStreamChunkMin` / `Max`). Each worker scores chunks as
+private stored batches that plan for one thread. So encoding, the plan and the kernels
+all run on the workers, on a chunk that fits the cache; the memory in flight is one
+chunk a thread (streaming's promise); a worker hands its buffer pool from one chunk's
+batch to the next. `NWGRAD_STREAM_CHUNKS=0` turns it off (the A/B switch).
+- **Scores**: the stored batch's, which are the loops' (both are the exact score-only
+  kernels' values). 568 probe cells a host, on and off: no score differs from a stored
+  batch's. `tests/Python/test_stream_chunks.py` (one chunk, many chunks, long and short
+  mixed, empty sides; five types, DNA and protein, 1 and 3 threads).
+- **Errors**: anything thrown on the way (a character outside the alphabet, a pair past
+  an integer type's bound) abandons the chunks, and the loops run as before and raise
+  their own error, naming the pair. Tested.
+- **Not taken** (the loops, as before): tracks given; fewer chunks than threads, i.e.
+  under 256 pairs a thread (a stored batch costs ~10 us to set up, which small calls
+  would only lose); long pairs; int16 over more than 8 letters (no narrower shared
+  kernel exists for it: protein int16 read 0.93-0.96 at 100k pairs but 1.03-1.05 at 4096,
+  1.2 in one cell at 12 threads).
+
+**Two forms tried first and dropped**, both measured on nighthaven:
+- Chunks by cells (an eighth of a thread's share): 256 pairs of 300 residues became
+  chunks of five, too few to fill a shared group: up to 1.85x the loops.
+- Long pairs as ONE stored batch on all threads: 0.65-0.72 of the loops for a dozen long
+  pairs, but that is the task cut PR #124 gives the loops themselves, and 1.2-1.8x where
+  the fixed cost or the plan's band probe is paid per call (Global linear; DNA L3000 x 40
+  int32 2.59 -> 3.59 ms).
+
+**Measured** (one binary, `NWGRAD_STREAM_CHUNKS` 0 / 1 in alternating processes, best of
+2 x 4 s; ms a call, loops -> chunks):
+
+| 100k pairs, score only | nighthaven AVX2, 1 thr | 6 thr | wloczykij SSE4, 1 thr | 16 thr |
+|---|---|---|---|---|
+| miRNA int16 | 20.5 -> 16.4 (0.80) | 7.6 -> 5.7 (0.74) | 104.6 -> 70.1 (0.67) | 29.4 -> 14.4 (0.49) |
+| miRNA float32 | 32.0 -> 16.2 (0.51) | 9.7 -> 5.7 (0.58) | 186.8 -> 68.8 (0.37) | 34.2 -> 13.9 (0.41) |
+| miRNA int64 | 90.3 -> 16.1 (0.18) | 20.7 -> 5.7 (0.28) | 221.1 -> 70.0 (0.32) | 37.9 -> 13.7 (0.36) |
+| protein 30-60 x 50, float32 | 118.0 -> 74.5 (0.63) | 25.4 -> 17.5 (0.69) | | |
+| protein, int32 | 121.8 -> 74.6 (0.61) | 26.8 -> 17.4 (0.65) | | |
+| protein, int64 | 224.5 -> 118.1 (0.53) | | | |
+
+(The first rule, before the narrowing, also read int32 29.1 -> 16.1 and double 55.2 -> 16.3
+at one thread on nighthaven for miRNA; the short-pair route is the same in both.)
+The probe's 4096 x L50 cells (64 a thread count: two kinds, four types, modes, gap
+models), chunks / loops in the geometric mean: nighthaven 0.58 at 6 threads (0.26-1.07)
+and 0.66 at 12 (0.28-1.23, before protein int16 was excluded: its four cells were the
+ones above 1.05); wloczykij 0.52 at 16 threads (0.37-0.78), not chunked at 32 (16 chunks
+for 32 threads). Every other probe cell runs the loops either way: 0.95-1.05.
+Smaller calls: 2000 miRNA pairs 0.67-1.00 where chunked (six threads; at one thread
+1.00 on nighthaven, 0.83 on wloczykij); 200 and 20 pairs are not chunked (0.89-1.03, the
+loops both ways).
+
+**What is left.** At six threads a chunked call is 5.7 ms where a stored batch's later
+call is 1.5: the rest is the caller's thread converting 200k Python strings and building
+the problem list. Calls under 256 pairs a thread still run the loops without the
+narrower kernels. Hard and soft streaming are untouched.
 
 ### The int8 score tier (branch `proto/int8`, 2026-11-07)
 

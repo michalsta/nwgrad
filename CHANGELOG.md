@@ -237,6 +237,12 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   40 residues on SSE4. Protein Local alignments with paths or gradients keep the shared
   fill further: 1.1-1.2x at 140-160 residues on AVX2 with one thread, 1.2-1.4x at 160-250
   on SSE4.
+- Streaming `align()`, score only, on many short pairs (from 256 pairs a thread): the
+  call is cut into chunks that the workers score as stored batches, so it gets the int8
+  and narrowed kernels and plans on every thread. 100k miRNA pairs: int16 0.80 of the
+  time at one thread and 0.74 at six, float32 0.51 / 0.58, int64 0.18 / 0.28 (AVX2); on
+  SSE4 0.32-0.67 at one thread and 0.36-0.49 at sixteen. Protein float32 / int32 / int64
+  0.53-0.74. Scores are unchanged. `NWGRAD_STREAM_CHUNKS=0` turns it off.
 - Building a batch and the first call on it are faster for many short pairs: the batch's
   arrays are no longer zero-filled on one thread at construction, and the first call's
   plan sorts the pairs by length with two counting passes. 100k miRNA pairs, construction
