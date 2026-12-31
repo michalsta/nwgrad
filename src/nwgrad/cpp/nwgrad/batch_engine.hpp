@@ -39,7 +39,10 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <cstdlib>
 #include <limits>
+#include <new>
+#include <type_traits>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -138,6 +141,44 @@ void inter_cut_groups(std::vector<Key>& keys, size_t W, size_t tile, LenA la, Le
 }
 
 // The batch plan's key: one pair by its lengths (ensure_plan_).
+// A batch-wide array the constructor must not touch.  std::vector writes every element it
+// creates, on the constructing thread: per 100k miRNA pairs that was 17 MB of fresh pages
+// faulted in one by one before any work started -- the code arrays (which the parallel
+// encoder then overwrites), the guides (which a score-only batch never reads) and the
+// gradients (which the first call's workers write).  Construction 10.6 -> 7.6 ms for a
+// score-only batch, 15.5 -> 7.7 for hard gradients (nighthaven, one thread, 2026-12-31;
+// AGENTS.md, "The first call").  uninit(): malloc, the contents unspecified
+// until written.  zeroed(): calloc, which hands out fresh pages untouched (they read as
+// zero and are faulted by whoever first writes them).  Trivial T only.
+template <class T>
+class LazyBuf {
+    static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>);
+    T* p_ = nullptr;
+    size_t n_ = 0;
+    void take_(void* q, size_t n) {
+        if (!q) throw std::bad_alloc();
+        std::free(p_);
+        p_ = static_cast<T*>(q); n_ = n;
+    }
+public:
+    LazyBuf() = default;
+    LazyBuf(const LazyBuf&) = delete;
+    LazyBuf& operator=(const LazyBuf&) = delete;
+    LazyBuf(LazyBuf&& o) noexcept : p_(o.p_), n_(o.n_) { o.p_ = nullptr; o.n_ = 0; }
+    LazyBuf& operator=(LazyBuf&& o) noexcept {
+        if (this != &o) { std::free(p_); p_ = o.p_; n_ = o.n_; o.p_ = nullptr; o.n_ = 0; }
+        return *this;
+    }
+    ~LazyBuf() { std::free(p_); }
+    void uninit(size_t n) {
+        if (n > std::numeric_limits<size_t>::max() / sizeof(T)) throw std::bad_alloc();
+        take_(std::malloc(std::max<size_t>(n, 1) * sizeof(T)), n);
+    }
+    void zeroed(size_t n) { take_(std::calloc(std::max<size_t>(n, 1), sizeof(T)), n); }
+    T* data() noexcept { return p_; }
+    const T* data() const noexcept { return p_; }
+    size_t size() const noexcept { return n_; }
+};
 struct InterKey { size_t len_b, len_a, i; };
 // Sort plan keys by (len B, len A, index): what std::sort with that comparison gives (the
 // order is total, the indices distinct).  Keys arrive in index order in every plan, so two
@@ -435,8 +476,8 @@ public:
             oa_.push_back(oa_.back() + seqs_a[i].size());
             ob_.push_back(ob_.back() + seqs_b[i].size());
         }
-        ca_.resize(oa_.back());
-        cb_.resize(ob_.back());
+        ca_.uninit(oa_.back());   // written by the encoder below, on its threads
+        cb_.uninit(ob_.back());
         parallel_for_(N, [&](size_t k) {
             alpha.encode_into(seqs_a[k], ca_.data() + oa_[k]);
             alpha.encode_into(seqs_b[k], cb_.data() + ob_[k]);
@@ -449,7 +490,7 @@ public:
         kernel_ = kernel;
         score_.assign(N, 0.0);
         flags_.assign(N, 0);
-        guide_.assign(oa_.back() + N, 0);   // pair i: m+1 entries at oa_[i] + i
+        guide_.zeroed(oa_.back() + N);   // pair i: m+1 entries at oa_[i] + i
         if (tracked_) {
             tk_.assign(oa_.back(), 0);         // pair i: m entries at oa_[i]
             gk_.assign(oa_.back() + N, 0);     // pair i: m+1 entries at oa_[i] + i
@@ -469,7 +510,7 @@ public:
             });
             size_grad_store_();
         } else if (grad_mode_ != GradMode::None) {
-            grad_.assign(N * gstride(), 0.0);
+            grad_.zeroed(N * gstride());
         }
     }
 
@@ -1712,9 +1753,9 @@ private:
 
     const Alphabet* alpha_ = nullptr;
     size_t nn_ = 0;
-    std::vector<uint8_t> ca_, cb_;          // all pairs' codes, A and B
+    LazyBuf<uint8_t>     ca_, cb_;          // all pairs' codes, A and B
     std::vector<size_t>  oa_{0}, ob_{0};    // pair i: [oa_[i], oa_[i+1])
-    std::vector<int>     guide_;            // pair i: m+1 entries at oa_[i] + i
+    LazyBuf<int>         guide_;            // pair i: m+1 entries at oa_[i] + i
     std::vector<double>  score_;
     std::vector<uint8_t> flags_;
     std::vector<uint8_t> f32_back_;   // float32 soft batches: each pair's refusal backoff (f32_backoff_); empty until a pair refuses
@@ -1726,7 +1767,7 @@ private:
     // set_params() replaces params_ with a new object and this one stays alive, unchanged.
     std::shared_ptr<const OwnedParams> gparams_;
     int kernel_ = kBackendAuto;
-    std::vector<double>  grad_;             // pair i: gstride() doubles (matrix, 4 gaps); untracked
+    LazyBuf<double>      grad_;             // pair i: gstride() doubles (matrix, 4 gaps); untracked
     // ── Tracks ──
     bool tracked_ = false;
     int  nsets_ = 0;                        // K of the params

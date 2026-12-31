@@ -237,10 +237,11 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   40 residues on SSE4. Protein Local alignments with paths or gradients keep the shared
   fill further: 1.1-1.2x at 140-160 residues on AVX2 with one thread, 1.2-1.4x at 160-250
   on SSE4.
-- The first call on a stored batch of many short pairs is 1.1-1.4x faster: its plan sorts
-  the pairs by length with two counting passes (100k miRNA pairs, construction plus first
-  score-only call: 27.0 -> 22.2 ms at one thread, 20.8 -> 15.3 at six; float32 hard
-  gradients 49.3 -> 44.5 ms). Later calls reuse the plan and are unchanged.
+- Building a batch and the first call on it are faster for many short pairs: the batch's
+  arrays are no longer zero-filled on one thread at construction, and the first call's
+  plan sorts the pairs by length with two counting passes. 100k miRNA pairs, construction
+  plus first call: score only 27.0 -> 19.3 ms at one thread and 20.8 -> 13.1 at six; hard
+  gradients 49.4 -> 42.5 and 28.9 -> 19.0. Later calls are unchanged.
 - Soft batches on AVX2 keep the shared pass further: linear gaps 1.16-1.30x at 160-200
   residues, affine 1.07-1.26x at 230-300 residues with one thread and 1.26x at 140
   (float32) with several.

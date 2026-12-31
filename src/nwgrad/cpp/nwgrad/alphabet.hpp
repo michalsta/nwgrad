@@ -96,7 +96,7 @@ public:
     // branch on the data: the table's -1 entries are OR-ed and tested once at the end.
     // Worth little: a streaming score-only call on 100k miRNA pairs 24.6 -> 23.5 ms (its
     // encoder also grew a vector a character), a stored batch's construction unchanged
-    // (10.65 ms: reading 200k Python strings, not this loop; nighthaven, 2026-12-31).
+    // (nighthaven, 2026-12-31).
     size_t encode_find_bad(std::string_view s, uint8_t* out) const noexcept {
         const size_t n = s.size();
         int acc = 0;
