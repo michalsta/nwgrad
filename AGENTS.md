@@ -4374,6 +4374,47 @@ instructions (cycles +7-15 %); L100 0.93-0.97 and int32 / int64 held.  So:
   same score.
 Not re-measured after this round: everything above (nighthaven int16, the spot window).
 
+### The plan's key sort and the encoders (branch `perf/first-call`, 2026-12-31)
+
+**Found** by profiling what a stored batch does once and a streaming `align()` every
+call, on 100k miRNA pairs (A 18-25, B 50; nighthaven, one thread, a symbolized build):
+- **The plan's `std::sort` was a sixth of the first score-only call** (construction 107 ns
+  a pair, first call 165, every later call 75). The keys are (len B, len A, index) and
+  arrive in index order, so two stable counting passes give the same order:
+  `inter_sort_keys` (batch_engine.hpp; out of line, not a template; `std::sort` when the
+  keys are few against their range of lengths or out of index order). Used by the three
+  plan sorts (`ensure_plan_` twice, `inter8_plan_cut`). Bit-identical plans: the order is
+  total. Tested against `std::sort` in `test_batch_engine.cpp` (`[plan]`).
+- **The encoders tested and could throw per character** (and the streaming one grew a
+  vector per character). `Alphabet::encode_find_bad` ORs the table's entries and tests
+  once; the error names the same character and position. Worth little, see below.
+
+Measured (nighthaven AVX2, 100k miRNA pairs, affine Local, best of 3 processes of 4 s
+each, arms alternated; ms a call, main -> branch):
+
+| | 1 thread | 6 threads |
+|---|---|---|
+| int16 score only: construction + first call | 27.01 -> 22.23 (0.82) | |
+| float32 score only: construction + first call | | 20.80 -> 15.26 (0.73) |
+| int32 score only: construction + first call | | 20.80 -> 15.88 (0.76) |
+| float32 hard: construction + first call | 49.31 -> 44.45 (0.90) | |
+| int16 score only, 2000 pairs: construction + first call | 0.33 -> 0.29 (0.88) | |
+| int16 score only: streaming `align()` | 24.55 -> 23.53 (0.96) | |
+| float32 score only: streaming `align()` | | 12.93 -> 12.67 (0.98) |
+| float32 hard: streaming `align()` | 56.39 -> 55.07 (0.98) | |
+| int16: construction alone | 10.65 -> 10.66 | |
+| int16 score only: a later call (plan cached) | 7.53 -> 7.50 | |
+
+**What is left of the short-pair toll**, from the same profiles (not done):
+- Construction (10.7 ms per 100k pairs) is not the encode loop, which the new encoder
+  left where it was: it is reading 200k Python strings (the argument conversion and the
+  strings' scattered bytes). Streaming pays the same on every call.
+- Streaming never takes the int8 inter-pair kernel (`inter8_score_affine`); it runs
+  int16's (`inter_score_affine_pos<short>`, 30 % of its call: about what the stored
+  batch's whole later call costs).
+- Sequences given once in a pre-encoded form that both a batch and `align()` accept
+  would remove both; that is an API question, left to the owner.
+
 ### The int8 score tier (branch `proto/int8`, 2026-11-07)
 
 Integer score-only (int16 / int32 / int64, untracked, simd backend) first tries a score
