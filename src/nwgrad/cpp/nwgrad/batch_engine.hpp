@@ -923,6 +923,72 @@ public:
     // A port of BatchAlignerT::align: same per-problem calls, same grouping.  The
     // gradient is merged per thread in completion order (hard counts: exact; soft: the
     // last bits may vary between runs).
+    // Score-only streaming through STORED batches (2026-12-31).  The streaming loops below
+    // run each type's own inter-pair score kernel and nothing narrower: per 100k miRNA pairs
+    // at one thread they took 20.5 ms (int16), 29 (int32), 32 (float32), 55 (double) and 90
+    // (int64), where a stored batch has int8 groups, narrowed groups and the per-pair tiers
+    // for all of them (nighthaven).  So a Full, untracked, grad_mode None call is handed to
+    // private stored batches, in one of two ways:
+    //  - SHORT pairs (under kStreamLongCells cells a pair on average), enough of them: the
+    //    input is cut, in order, into chunks of N / (4 threads) pairs, at least
+    //    kStreamChunkMin (a chunk must fill shared groups) and at most kStreamChunkMax (it
+    //    should fit the cache), and each worker scores chunks as stored batches that plan
+    //    for ONE thread.  Encoding, plan and kernels all run on the workers; the memory in
+    //    flight is a chunk a thread.  Fewer chunks than threads: not taken (the loops).
+    //  - LONG pairs: one stored batch on all the call's threads per kStreamSegment pairs;
+    //    its plan is the stored batch's (a task a pair past a thread's share, the band and
+    //    narrowing rules), and its serial part is nothing beside the cells.
+    // The scores are the stored batch's, which are the streaming loops' (both are the exact
+    // score-only kernels' values).  Anything thrown on the way -- a character outside the
+    // alphabet, a pair past an integer type's bound -- abandons the attempt, and the loops
+    // below run as they always did and raise their own error for it.
+    // NWGRAD_STREAM_CHUNKS=0: off.  =2: short pairs too few to chunk also go to one stored
+    // batch (an experiment switch; the default leaves them to the loops).
+    static constexpr size_t kStreamChunkMin = 256, kStreamChunkMax = 4096, kStreamSegment = size_t{1} << 16;
+    static constexpr size_t kStreamLongCells = size_t{1} << 16;
+    static int stream_chunks_mode_() noexcept {
+        static const int64_t v = env_nonneg_int("NWGRAD_STREAM_CHUNKS");
+        return v < 0 ? 1 : v > 2 ? 2 : static_cast<int>(v);
+    }
+    static bool stream_chunks_on_() noexcept { return stream_chunks_mode_() != 0; }
+    bool stream_chunked_(const std::vector<ProblemInstance>& problems, const AlignParams& params,
+                         int kernel, BatchResult& result) const {
+        const size_t N = problems.size();
+        const size_t nt = static_cast<size_t>(std::max(1, s_.n_threads));
+        size_t total = 0;
+        for (size_t i = 0; i < N; ++i) total += (problems[i].seq_a.size() + 1) * (problems[i].seq_b.size() + 1);
+        const bool longp = total / N >= kStreamLongCells;
+        size_t step = kStreamSegment;
+        bool par = false;   // chunks on the workers, each a one-thread batch
+        if (!longp) {
+            const size_t c = std::clamp(N / (4 * nt), kStreamChunkMin, kStreamChunkMax);
+            if ((N + c - 1) / c >= std::max<size_t>(nt, 2)) { step = c; par = true; }
+            else if (stream_chunks_mode_() != 2) return false;
+        }
+        const size_t C = (N + step - 1) / step;
+        BatchSettings cs = s_;
+        if (par) cs.n_threads = 1;
+        std::atomic<size_t> next{0};
+        auto worker = [&]() {
+            std::vector<std::string_view> va, vb;
+            for (size_t c; (c = next.fetch_add(1, std::memory_order_relaxed)) < C; ) {
+                const size_t s0 = c * step, e0 = std::min(N, s0 + step);
+                va.clear(); vb.clear();
+                for (size_t i = s0; i < e0; ++i) { va.push_back(problems[i].seq_a); vb.push_back(problems[i].seq_b); }
+                BatchEngine eng(cs, GradMode::None, va, vb, params, kernel);
+                eng.score_and_grad(false);
+                for (size_t i = s0; i < e0; ++i) result.scores[i] = eng.score(i - s0);
+            }
+        };
+        try {
+            if (par) run_workers_guarded(static_cast<int>(std::min(nt, C)), worker);
+            else worker();
+        } catch (...) {
+            return false;
+        }
+        return true;
+    }
+
     BatchResult align_stream(const std::vector<ProblemInstance>& problems,
                              const AlignParams& params, int band = 0,
                              int kernel = kBackendAuto, const StreamTracks& st = {}) const {
@@ -959,6 +1025,9 @@ public:
             throw std::invalid_argument("nwgrad: align() needs one gap_track per problem");
         check_tracks_(st.tracks, [&](size_t i) { return problems[i].seq_a.size(); }, K, "track");
         check_tracks_(st.gap_tracks, [&](size_t i) { return problems[i].seq_a.size() + 1; }, K, "gap_track");
+        if (!banded && grad_mode_ == GradMode::None && !st.tracks && !st.gap_tracks && stream_chunks_on_() &&
+            stream_chunked_(problems, params, kernel, result))
+            return result;
         if (inter_fill_()) {
             const int be = stream_inter_backend_(params, kernel, banded);
             if (be >= 0) {
