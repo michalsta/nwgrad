@@ -251,6 +251,12 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   0.65-0.73 at six to twelve (AVX2).
 - Fixed: a header-only build (no `simd_levels.cpp` linked) could not link
   `score_and_grad()` on a batch (an undefined reference to `bitpar_precompute`).
+- Stored paths take their own size: a batch that keeps paths used `len_a + len_b` words
+  a pair whatever the path (288 bytes a 22 x 50 pair), now the few words of the path
+  itself: 24 MB less per 100k miRNA pairs, and `score_and_grad(keep_paths=True)` on
+  them is 0.84-0.88 of the time at six threads (0.94-0.98 at one). `cigars()` on many
+  pairs no longer slows down with threads: 100k pairs 7.5 -> 3.4 ms at six threads, 5.7
+  -> 4.0 at one. Batch construction 0.88.
 - Building a batch and the first call on it are faster for many short pairs: the batch's
   arrays are no longer zero-filled on one thread at construction, and the first call's
   plan sorts the pairs by length with two counting passes. 100k miRNA pairs, construction
