@@ -1087,6 +1087,7 @@ private:
         using type = SFx;
         std::vector<SFx> es;
         std::vector<SFx, AlignedAllocator<SFx>> scr;
+        std::vector<SFx, AlignedAllocator<SFx>> scrb;   // InterSoftJobT::big
         std::vector<int> iscr;
         InterSoftJobT<SFx> sj{};
         bool weights(const AlignParams& P, double temp, bool lin) {
@@ -1105,6 +1106,12 @@ private:
             sj.scratch = scr.data(); sj.iscratch = iscr.data();
             sj.logz = logz; sj.counts = counts; sj.gaps = gaps; sj.ok = ok; sj.gpost = gpost;
             sj.rs = rs; sj.rw = rw;
+            sj.big = nullptr;
+            if (!rs && sj.nalpha > 8 && sj.nalpha <= 32 && soft_big_rows()) {
+                const size_t nbig = inter_soft_big_scratch<SFx>(n, sj.nalpha, SW);
+                if (scrb.size() < nbig) scrb.resize(nbig);
+                sj.big = scrb.data();
+            }
             if constexpr (std::is_same_v<SFx, float>) { FlushDenormalsScope ftz; K.template inter_soft_of<SFx>()(sj); }
             else if (soft_double_ftz()) { FlushDenormalsScope ftz; K.template inter_soft_of<SFx>()(sj); }
             else K.template inter_soft_of<SFx>()(sj);

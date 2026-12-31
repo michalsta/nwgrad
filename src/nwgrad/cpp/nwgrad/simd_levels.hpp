@@ -646,6 +646,10 @@ struct InterSoftJobT {
     // (l*(M+1) + i)*4 (W*(M+1)*4).
     const uint32_t* const* rs = nullptr;
     const F* const* rw = nullptr;
+    // Alphabets over 8 letters, untracked: inter_soft_big_scratch<F>(n, nalpha, W) values of
+    // F, 64-byte aligned, for the weight profile and the per-letter posterior rows
+    // (inter_soft_impl.inl, IsBigRows).  Null: the kernel gathers and scatters cell by cell.
+    F* big = nullptr;
 };
 using InterSoftJob  = InterSoftJobT<double>;
 using InterSoftJobF = InterSoftJobT<float>;
@@ -872,6 +876,12 @@ inline bool soft_double_ftz() noexcept {
     if (o >= 0) return o != 0;
     static const int64_t v = env_nonneg_int("NWGRAD_SOFT_DOUBLE_FTZ");
     return v != 0;   // unset (-1): the default, on
+}
+// The shared soft pass over alphabets of 9-32 letters by rows (inter_soft_impl.inl,
+// IsBigRows): NWGRAD_SOFT_BIG_ROWS=0 keeps the cell-by-cell gather and scatter (A/B).
+inline bool soft_big_rows() noexcept {
+    static const int64_t v = env_nonneg_int("NWGRAD_SOFT_BIG_ROWS");
+    return v != 0;   // unset (-1): on
 }
 // The int8 score tier (Aligner::score_i8_, score8_kernel_impl.inl): score_int8 /
 // NWGRAD_INT8.  0: never; 1 (the default): Local only, skipped after a problem that
@@ -2755,6 +2765,16 @@ inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W,
 // soft call abort on macOS (gcc's emulated TLS; see inter_soft_impl.inl).
 // The affine pass rounds its two row strides (n + 1 and n + 2 vectors) up to an even count
 // at 256 bits (rows of whole 64-byte lines), one vector more a row: hence n + 2 and n + 3.
+// The extra scratch of InterSoftJobT::big, in values of F: W * nalpha rows of np doubles
+// (R), nalpha blocks of W * np weights (Q), the lanes' B codes (W * np bytes, to whole
+// lines) and nalpha ints; np = n rounded up to whole blocks of W columns.
+template <class F>
+inline size_t inter_soft_big_scratch(int n, int nalpha, int W) {
+    const size_t np = static_cast<size_t>((n + W - 1) / W * W), blk = static_cast<size_t>(W) * np;
+    const size_t bytes = static_cast<size_t>(W) * nalpha * np * sizeof(double) + static_cast<size_t>(nalpha) * blk * sizeof(F) +
+                         (blk + 63) / 64 * 64 + static_cast<size_t>(nalpha) * sizeof(int) + 64;
+    return (bytes + sizeof(F) - 1) / sizeof(F);
+}
 inline size_t inter_soft_scratch(int n, int M, int W) {
     return (3 * static_cast<size_t>(M + 1) * (n + 2) + static_cast<size_t>(M + 1) * (n + 3) +
             18 * static_cast<size_t>(n + 3) + 2 * static_cast<size_t>(M + 1)) * W;

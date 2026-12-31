@@ -142,6 +142,156 @@ if constexpr (Tr) return J.rs[l][i - 1];
 else              return J.a[l][i - 1];
 }
 
+
+// ---------------------------------------------------------------------------------------
+// Alphabets over 8 letters BY ROWS (J.big: untracked lanes, up to 32 letters).
+// The kernels below gathered each row's weights lane-cell by lane-cell (fill_E: a byte
+// load, an indexed load and a strided store per cell) and, after each backward row, added
+// the row's match posteriors into the counts through B's letters (gr[b[j]] += t[j] * f: a
+// keyed scalar add into memory per cell): on protein L60, float32, AVX2 those two loops
+// held ~15 % and ~22 % of the affine kernel's samples (nighthaven, perf, 2026-12-31).
+// With the extra scratch (inter_soft_big_scratch):
+//  - Q, a per-letter weight profile, built once a group as the hard kernels' is
+//    (InterCommon::build_profile_by_letter): the lanes' B codes end to end, one row lookup
+//    per letter any lane's A uses.  A row's weights are then IW contiguous profile rows
+//    transposed into the column vectors.
+//  - R, the match posteriors summed per (lane, letter of A) ALONG j: a row's t vectors are
+//    transposed back into lane rows and added, times the row's factor, to the lane's row
+//    for its letter -- vector adds, in double as the counts are.  Only at the end does each
+//    lane's R go through B's letters into the counts: one keyed add per (letter, column)
+//    instead of one per (row, column).
+// The sums are the same terms in another order: within the soft path's tolerances (it is
+// not bit-exact by contract).  Without J.big, tracked, or past 32 letters: the old loops.
+template <class SF>
+struct IsBigRows {
+    SF* Q = nullptr;        // letter u's block of IW * np weights, lane l at + l * np
+    double* R = nullptr;    // row (l * nalpha + c) of np: lane l, A letter c
+    int* lu = nullptr;      // letter -> its block of Q
+    uint32_t am[IVT<SF>::W];   // per lane: the letters its A holds
+    int np = 0;             // n rounded up to whole blocks of IW columns
+};
+template <class SF, bool Rag>
+[[gnu::noinline]] static bool is_big_setup(const InterSoftJobT<SF>& J, IsBigRows<SF>& G) noexcept {
+    NWGRAD_IS_LANES;
+    const int na = J.nalpha, n = J.n;
+    if (!J.big || na > 32) return false;
+    const int np = (n + IW - 1) / IW * IW;
+    const size_t blk = static_cast<size_t>(IW) * np;
+    G.np = np;
+    G.R = reinterpret_cast<double*>(J.big);
+    G.Q = reinterpret_cast<SF*>(G.R + static_cast<size_t>(IW) * na * np);
+    unsigned char* idx = reinterpret_cast<unsigned char*>(G.Q + static_cast<size_t>(na) * blk);
+    G.lu = reinterpret_cast<int*>(idx + (blk + 63) / 64 * 64);
+    uint32_t uni = 0;
+    for (int l = 0; l < IW; ++l) {
+        uint32_t mk = 0;
+        const unsigned char* al = J.a[l];
+        for (int i = 0; i < J.m[l]; ++i) mk |= uint32_t(1) << al[i];
+        G.am[l] = mk;
+        uni |= mk;
+        if (J.m[l] < J.M) uni |= 1u;   // the rows past a shorter A read letter 0's weights
+        const int nl = Rag ? J.nb[l] : n;
+        unsigned char* d = idx + static_cast<size_t>(l) * np;
+        std::memcpy(d, J.b[l], static_cast<size_t>(nl));
+        std::memset(d + nl, 0, static_cast<size_t>(np - nl));
+        for (int c = 0; c < na; ++c)
+            if ((mk >> c) & 1u) std::memset(G.R + (static_cast<size_t>(l) * na + c) * np, 0, static_cast<size_t>(np) * sizeof(double));
+    }
+    int u = 0;
+    for (int c = 0; c < na; ++c) {
+        G.lu[c] = -1;
+        if (!((uni >> c) & 1u)) continue;
+        SF* q = G.Q + static_cast<size_t>(u) * blk;
+        striped_profile_row_idx(q, J.es + static_cast<size_t>(c) * na, idx, blk, na);
+        for (int l = 0; l < IW; ++l) {   // past a lane's B: weight 0, as fill_E pads
+            const int nl = Rag ? J.nb[l] : n;
+            for (int j = nl; j < np; ++j) q[static_cast<size_t>(l) * np + j] = 0;
+        }
+        G.lu[c] = u++;
+    }
+    return true;
+}
+// Row i's weights E[1..n] (E[0], E[n+1] are the caller's).
+template <class SF>
+[[gnu::noinline]] static void is_big_fill_E(const InterSoftJobT<SF>& J, const IsBigRows<SF>& G, int i,
+                                            typename IVT<SF>::v* E) noexcept {
+    NWGRAD_IS_LANES;
+    const int n = J.n, np = G.np;
+    const size_t blk = static_cast<size_t>(IW) * np;
+    const SF* src[IW];
+    for (int l = 0; l < IW; ++l)
+        src[l] = G.Q + static_cast<size_t>(G.lu[isj_row<false>(J, l, i)]) * blk + static_cast<size_t>(l) * np;
+    ivd* const e = E + 1;
+    for (int jb = 0; jb < n; jb += IW) {
+        ivd r[IW];
+        for (int l = 0; l < IW; ++l) std::memcpy(&r[l], src[l] + jb, sizeof(ivd));
+        ivtranspose<ivd, IW>(r);
+        const int cnt = n - jb < IW ? n - jb : IW;   // the last block: nothing past column n
+        for (int t = 0; t < cnt; ++t) e[jb + t] = r[t];
+    }
+}
+template <class SF, std::size_t... K>
+[[gnu::always_inline]] static inline void is_big_acc_half(double* d, typename IVT<SF>::v r, double f,
+                                                          std::index_sequence<K...>) noexcept {
+    constexpr int H = sizeof...(K);
+    typedef SF sh __attribute__((vector_size(H * sizeof(SF))));
+    typedef double dh __attribute__((vector_size(H * sizeof(double))));
+    const sh lo = __builtin_shufflevector(r, r, static_cast<int>(K)...);
+    const sh hi = __builtin_shufflevector(r, r, static_cast<int>(H + K)...);
+    dh a, b;
+    std::memcpy(&a, d, sizeof(dh)); std::memcpy(&b, d + H, sizeof(dh));
+    a += __builtin_convertvector(lo, dh) * f;
+    b += __builtin_convertvector(hi, dh) * f;
+    std::memcpy(d, &a, sizeof(dh)); std::memcpy(d + H, &b, sizeof(dh));
+}
+// Row i's match posteriors (trow[1..n], pre-rescale; f[l] the lane's factor) into R.
+template <class SF>
+[[gnu::noinline]] static void is_big_add_row(const InterSoftJobT<SF>& J, const IsBigRows<SF>& G, int i,
+                                             const typename IVT<SF>::v* trow, const double* f) noexcept {
+    NWGRAD_IS_LANES;
+    typedef double dvx __attribute__((vector_size((sizeof(SF) == sizeof(double) ? IW : 1) * sizeof(double))));
+    const int n = J.n, np = G.np, na = J.nalpha;
+    double* dst[IW];
+    for (int l = 0; l < IW; ++l)
+        dst[l] = (i <= J.m[l]) ? G.R + (static_cast<size_t>(l) * na + J.a[l][i - 1]) * np : nullptr;
+    const ivd z = {};
+    for (int jb = 0; jb < n; jb += IW) {
+        ivd r[IW];
+        for (int t = 0; t < IW; ++t) r[t] = (jb + t < n) ? trow[1 + jb + t] : z;
+        ivtranspose<ivd, IW>(r);
+        for (int l = 0; l < IW; ++l) {
+            if (!dst[l]) continue;
+            if constexpr (sizeof(SF) == sizeof(double)) {
+                dvx acc;
+                std::memcpy(&acc, dst[l] + jb, sizeof(dvx));
+                acc += r[l] * f[l];
+                std::memcpy(dst[l] + jb, &acc, sizeof(dvx));
+            } else {
+                // Float lanes: IW doubles are two registers, so in halves (as one 2 * IW-double
+                // vector gcc split the convert and the add into pieces through the stack).
+                is_big_acc_half<SF>(dst[l] + jb, r[l], f[l], std::make_index_sequence<IW / 2>{});
+            }
+        }
+    }
+}
+// R through each lane's B letters into the counts.
+template <class SF, bool Rag>
+[[gnu::noinline]] static void is_big_finish(const InterSoftJobT<SF>& J, const IsBigRows<SF>& G) noexcept {
+    NWGRAD_IS_LANES;
+    const int na = J.nalpha, n = J.n, np = G.np;
+    const size_t nn = static_cast<size_t>(na) * na;
+    for (int l = 0; l < IW; ++l) {
+        const unsigned char* bl = J.b[l];
+        const size_t nl = static_cast<size_t>(Rag ? J.nb[l] : n);
+        for (int c = 0; c < na; ++c) {
+            if (!((G.am[l] >> c) & 1u)) continue;
+            double* gr = J.counts + l * nn + static_cast<size_t>(c) * na;
+            const double* rr = G.R + (static_cast<size_t>(l) * na + c) * np;
+            for (size_t j = 0; j < nl; ++j) gr[bl[j]] += rr[j];
+        }
+    }
+}
+
 // Tr: tracked lanes (J.rs, J.rw) — each lane's rows and weights its own, and every
 // output per row (InterSoftJob).
 template <class SF, bool Rag, bool Tr = false>
@@ -203,6 +353,12 @@ ivl* cokv = eqm + static_cast<size_t>(w2) * 8;
 ivl* endv = cokv + w2;
 ivd* trow = reinterpret_cast<ivd*>(endv + w2);
 (void)trow;
+// Alphabets over 8 letters by rows (IsBigRows above), where the caller gave the scratch.
+IsBigRows<SF> BG;
+bool bigrows = false;
+if constexpr (!Tr) { if (big) bigrows = is_big_setup<SF, Rag>(J, BG); }
+double fbig[IW];
+(void)fbig;
 {
     int jb = 1;   // the first column not built yet
     if constexpr (kSoftMaskBlocks && IW >= 4) {
@@ -250,6 +406,7 @@ auto fill_E = [&](int i) {
     ivd* E = ER + static_cast<size_t>(i) * w2;
     E[0] = z; E[n + 1] = z;
     if (big) {
+        if (bigrows) { is_big_fill_E<SF>(J, BG, i, E); return; }
         for (int l = 0; l < IW; ++l) {
             const SF* pr = J.es + isj_row<Tr>(J, l, i) * na;
             const unsigned char* bl = J.b[l];
@@ -584,14 +741,17 @@ for (int i = M; i >= 0; --i) {
                 const unsigned char* bl = J.b[l];
                 const int nl = Rag ? J.nb[l] : n;
                 const SF* tl = reinterpret_cast<const SF*>(trow + 1) + l;   // as fill_E
-                for (size_t j = 0; j < static_cast<size_t>(nl); ++j) gr[bl[j]] += tl[j * IW] * f;
+                if (bigrows) fbig[l] = f;
+                else for (size_t j = 0; j < static_cast<size_t>(nl); ++j) gr[bl[j]] += tl[j * IW] * f;
             }
             for (int cc = 0; cc < nm; ++cc) gr[cc] += acc[cc][l] * gv[l];
         }
     }
+    if (bigrows && i >= 1) is_big_add_row<SF>(J, BG, i, trow, fbig);
     for (int l = 0; l < IW; ++l) Tn[l] = (i > J.m[l]) ? 0 : Ti[l];
     std::swap(cM, nM); std::swap(cX, nX);
 }
+if (bigrows) is_big_finish<SF, Rag>(J, BG);
 for (int l = 0; l < IW; ++l) {
     J.ok[l] = (!bad[l] && loss[l] + lossu[l] * static_cast<double>(DMIN) <= SoftRange<SF>::tol) ? 1 : 0;
     if constexpr (Tr) continue;
@@ -638,6 +798,12 @@ ivl* cokv = eqm + static_cast<size_t>(w2) * 8;
 ivl* endv = cokv + w2;
 ivd* trow = reinterpret_cast<ivd*>(endv + w2);
 (void)trow;
+// Alphabets over 8 letters by rows (IsBigRows above), where the caller gave the scratch.
+IsBigRows<SF> BG;
+bool bigrows = false;
+if constexpr (!Tr) { if (big) bigrows = is_big_setup<SF, Rag>(J, BG); }
+double fbig[IW];
+(void)fbig;
 {
     int jb = 1;   // the first column not built yet
     if constexpr (kSoftMaskBlocks && IW >= 4) {
@@ -683,6 +849,7 @@ auto fill_E = [&](int i) {
     ivd* E = ER + static_cast<size_t>(i) * w2;
     E[0] = z; E[n + 1] = z;
     if (big) {
+        if (bigrows) { is_big_fill_E<SF>(J, BG, i, E); return; }
         for (int l = 0; l < IW; ++l) {
             const SF* pr = J.es + isj_row<Tr>(J, l, i) * na;
             const unsigned char* bl = J.b[l];
@@ -928,14 +1095,17 @@ for (int i = M; i >= 0; --i) {
                 const unsigned char* bl = J.b[l];
                 const int nl = Rag ? J.nb[l] : n;
                 const SF* tl = reinterpret_cast<const SF*>(trow + 1) + l;   // as fill_E
-                for (size_t j = 0; j < static_cast<size_t>(nl); ++j) gr[bl[j]] += tl[j * IW] * f;
+                if (bigrows) fbig[l] = f;
+                else for (size_t j = 0; j < static_cast<size_t>(nl); ++j) gr[bl[j]] += tl[j * IW] * f;
             }
             for (int cc = 0; cc < nm; ++cc) gr[cc] += acc[cc][l] * gv;
         }
         Tn[l] = Ti;
     }
+    if (bigrows && i >= 1) is_big_add_row<SF>(J, BG, i, trow, fbig);
     std::swap(cur, nxt);
 }
+if (bigrows) is_big_finish<SF, Rag>(J, BG);
 for (int l = 0; l < IW; ++l) {
     J.ok[l] = (!bad[l] && loss[l] + lossu[l] * static_cast<double>(DMIN) <= SoftRange<SF>::tol) ? 1 : 0;
     if constexpr (Tr) continue;
