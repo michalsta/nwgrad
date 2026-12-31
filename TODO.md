@@ -767,6 +767,14 @@ several threads.
   float32 batches (worst 0.31): it assumes a group beats its pairs' own fills, and where a
   cap is wrong the share rule's cut was hiding that. Re-measure after the float caps.
 
+## Streaming `align()` on many short pairs (2026-12-31)
+
+- Score only, 4096 pairs of 50 residues: streaming is 2.9-4.7x a stored batch's time at
+  6-32 threads, and 2.9x at one thread (100k miRNA pairs, int16: 220 against 77 ns a
+  pair). Per call it encodes every sequence, sorts and plans, and sets up each lane; the
+  stored batch does that once. Profile first (AGENTS.md, "Streaming `align()`: the stored
+  plan's score gate and cuts").
+
 ## After the start tree (2026-12-29)
 
 - **The sized worker count's blind spots** (2026-12-29): `parallel_for_c_` (cigars,
