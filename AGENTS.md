@@ -4570,13 +4570,33 @@ pairs (4000 pairs, DNA L300 and protein L200, one thread): the path call 62.3 ->
 and 41.7 -> 41.7 ms (unchanged), `cigars()` 0.21 -> 0.15 and 0.19 -> 0.14. Python suite
 on nighthaven: 9024 passed.
 
+**The constructor's encoder ran on ONE thread** (found from the table above: construction
+did not move with the thread count). `parallel_for_` took its thread count from
+`call_threads_()`, which sizes a call by the batch's cells through `size()`, i.e.
+`score_.size()`, and the constructor sizes `score_` after it encodes: zero pairs, one
+thread, since calls were sized by their cells (`40ad28d`, this cycle: no release had
+it, so the changelog does not list it). The encoder now takes its count from the
+bytes it has (`bytes_threads_`: `call_threads_`'s rule with a byte for a cell).
+nighthaven, 100k miRNA pairs, ms, before -> after (both with the two changes above):
+
+| | 1 thread | 2 | 6 | 12 |
+|---|---|---|---|---|
+| construction, score-only batch | 4.90 -> 4.87 | 4.89 -> 3.77 | 4.87 -> 3.55 (0.73) | 4.87 -> 3.66 |
+| construction, hard-gradient batch | | | 5.93 -> 3.16 (0.53) | |
+| construction + first call, score only | | | 13.04 -> 10.76 (0.83) | 12.91 -> 10.55 |
+| construction + first call, hard | | | 18.46 -> 16.32 (0.88) | |
+
+Protein (30-60 x 50, 100k pairs, 6 threads): construction 5.53 -> 3.95, with the first
+call 21.4 -> 19.9. 2000 pairs: 0.07 -> 0.04 ms; 200 and 20 pairs unchanged (one thread
+either way). Later calls on the batch 1.00. What is left of construction at six threads
+is the caller's thread again: the string caster and the offsets.
+
 **What the probe also showed, untouched.** Reading alignments pair by pair from Python
 costs more than computing them: per 100k miRNA pairs, building the views `b[i]` 18 ms,
 `b[i].aligned()` 30 ms, `b[i].coordinates()` 65 ms, against 6 ms to align them all with
 six threads; `cigars()` is the only batch reader. Inside a short-pair path call (one
 thread): the int16 shared fill 50 %, the walk 19 %, the path store 14 % (before this
-change), per-group setup (`InterCommon`) 10 %. Construction does not get faster with
-threads (4.86 ms at 1, 6 and 12): the rest of it is serial.
+change), per-group setup (`InterCommon`) 10 %.
 
 ### The int8 score tier (branch `proto/int8`, 2026-11-07)
 

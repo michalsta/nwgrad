@@ -482,10 +482,14 @@ public:
         }
         ca_.uninit(oa_.back());   // written by the encoder below, on its threads
         cb_.uninit(ob_.back());
+        // Threads by the bytes to encode: call_threads_() sizes by the batch's cells through
+        // size(), which is still 0 here (score_ is sized below), so this loop ran on ONE
+        // thread from the day calls were sized (nighthaven, 100k miRNA pairs: construction
+        // 4.9 ms at 1, 6 and 12 threads alike).
         parallel_for_(N, [&](size_t k) {
             alpha.encode_into(seqs_a[k], ca_.data() + oa_[k]);
             alpha.encode_into(seqs_b[k], cb_.data() + ob_[k]);
-        });
+        }, bytes_threads_(oa_.back() + ob_.back()));
         alpha_ = &alpha;
         nn_ = static_cast<size_t>(alpha.size()) * static_cast<size_t>(alpha.size());
         nsets_ = K;
@@ -4832,15 +4836,27 @@ private:
         };
         run_workers_guarded(nt, worker);
     }
+    // threads: 0 = call_threads_() (the batch must be sized: it reads the pairs' lengths).
     template<typename Fn>
-    void parallel_for_(size_t N, Fn&& fn) {
-        const size_t chunk = for_chunk_(N, call_threads_());
+    void parallel_for_(size_t N, Fn&& fn, int threads = 0) {
+        if (N == 0) return;
+        const int nt = std::min<int>(threads > 0 ? threads : call_threads_(), static_cast<int>(std::min<size_t>(N, 1u << 30)));
+        const size_t chunk = for_chunk_(N, nt);
         std::atomic<size_t> idx{0};
         auto worker = [&]() {
             for (size_t i; (i = idx.fetch_add(chunk, std::memory_order_relaxed)) < N; )
                 for (const size_t e = std::min(N, i + chunk); i < e; ++i) fn(i);
         };
-        run_workers_(N, worker);
+        run_workers_guarded(nt, worker);
+    }
+    // Threads for a pass over `bytes` of sequence (the constructor's encoder), by
+    // call_threads_'s rule with a byte for a cell: a worker must have t * K bytes to be
+    // worth waking.
+    int bytes_threads_(size_t bytes) const noexcept {
+        const int nt = s_.n_threads;
+        if (nt <= 1 || !nw_call_threads_on()) return std::max(1, nt);
+        const double K = thread_pool_enabled() ? kPoolCells : kThreadCells;
+        return std::max(1, std::min(nt, static_cast<int>(std::sqrt(static_cast<double>(bytes) / K) + 0.5)));
     }
     template<typename Worker>
     void run_workers_(size_t N, Worker& worker) {
