@@ -227,6 +227,12 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - **Windows** (below), including building from source with MinGW-w64.
 
 ### Performance
+- Long rows in the float score-only kernel, the integer one and the exact (`"grid"`)
+  traceback: the kernels keep one set of rolling rows instead of two, so their working set
+  leaves the L1 cache at about twice the length. AVX2, one thread: float32 affine
+  score-only from 2000 residues and double from 1000 1.5-1.9x; int32 problems too large for
+  16-bit lanes 1.5-1.8x from 2500; Glocal and Local paths of long pairs 1.05-1.8x. Results
+  are unchanged bit for bit.
 - Streaming `align()`, score only, with a few long pairs at several threads: 1.2-1.8x
   faster in the geometric mean (up to 4x; 12-40 pairs of 300-3000 residues, 6-32
   threads), and level with a stored batch on the same pairs. It now takes the stored

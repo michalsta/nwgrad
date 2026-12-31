@@ -47,9 +47,13 @@ static void grid_fwd_impl(GridFwdJob<T>& J) {
     const T go_a = J.go_a, ge_a = J.ge_a, go_b = J.go_b, ge_b = J.ge_b;
     DpBufferT<T>& buf = *J.buf;
 
-    std::size_t rs; T* const rb = spread_rows<T>(buf.grows, sw, 6, rs);
-    T* pA = rb + 3 * rs; T* pX = rb + 4 * rs; T* pY = rb + 5 * rs;   // row i-1
-    T* cA = rb;          T* cX = rb + rs;     T* cY = rb + 2 * rs;   // row i
+    // ONE set of rows, row i written over row i-1 (as score_affine_striped_pos_fp: p* and
+    // c* name the same arrays, by what a site reads).  Every pass below reads a segment's
+    // row i-1 values before it stores row i's and carries the diagonal in a register; the
+    // saved lines' M, which is formed from row i-1, is therefore taken BEFORE the pass.
+    std::size_t rs; T* const rb = spread_rows<T>(buf.grows, sw, 3, rs);
+    T* const pA = rb; T* const pX = rb + rs; T* const pY = rb + 2 * rs;
+    T* const cA = pA; T* const cX = pX;      T* const cY = pY;
     if (buf.gprof.size() < (std::size_t)nalpha * sw) buf.gprof.resize((std::size_t)nalpha * sw);
     buf.gbuilt.assign((std::size_t)nalpha, 0);
     const unsigned char* bb = J.b + J.c0;   // column c0 + j reads bb[j - 1]
@@ -141,6 +145,27 @@ static void grid_fwd_impl(GridFwdJob<T>& J) {
                     const int j = l * seg + s + 1;
                     sub[(std::size_t)s * W + l] = (j <= w) ? row[bb[j - 1]] : nw_pad<T>;
                 }
+        }
+
+        // ── the saved lines' M, from row i-1 while it is still in the rows ──
+        auto Mat = [&](int s3) NWGRAD_ALWAYS_INLINE_LAMBDA {   // M of segment s3, as the row pass forms it
+            const vd d = s3 == 0 ? lane_shift_in(Dp(seg - 1), bD) : Dp(s3 - 1);
+            const vd mv = vadd<Sat>(d, ld(sub + (std::size_t)s3 * W));
+            if constexpr (Local) return stdx::max(mv, vd(T(0)));
+            else return mv;
+        };
+        for (int t = 0; t < q; ++t)
+            stv(Mat(st[(std::size_t)t]), cols + ((std::size_t)t * 3 * (h + 1) + ii) * W);
+        const bool save_row = ii % J.R == 0 && ii < h;
+        if (save_row) {
+            T* row = rows + (std::size_t)(ii / J.R - 1) * 3 * (w + 1);
+            for (int s3 = 0; s3 < seg; ++s3) {
+                const vd M = Mat(s3);
+                for (int l = 0; l < W; ++l) {
+                    const int j = l * seg + s3 + 1;
+                    if (j <= w) row[j] = M[l];
+                }
+            }
         }
 
         if constexpr (!kInt) {
@@ -290,38 +315,28 @@ static void grid_fwd_impl(GridFwdJob<T>& J) {
             }
         }
 
-        // ── the saved lines ──
-        auto Mat = [&](int s3) NWGRAD_ALWAYS_INLINE_LAMBDA {   // M of segment s3, as the row pass formed it
-            const vd d = s3 == 0 ? lane_shift_in(Dp(seg - 1), bD) : Dp(s3 - 1);
-            const vd mv = vadd<Sat>(d, ld(sub + (std::size_t)s3 * W));
-            if constexpr (Local) return stdx::max(mv, vd(T(0)));
-            else return mv;
-        };
+        // ── the saved lines' X and Y, of row i (their M was taken before the pass) ──
         for (int t = 0; t < q; ++t) {
             const int s3 = st[(std::size_t)t];
             T* base = cols + ((std::size_t)t * 3 * (h + 1) + ii) * W;
             const std::size_t ss = (std::size_t)(h + 1) * W;
-            stv(Mat(s3), base);
             stv(ld(cX + (std::size_t)s3 * W), base + ss);
             stv(ld(cY + (std::size_t)s3 * W), base + 2 * ss);
         }
-        if (ii % J.R == 0 && ii < h) {
+        if (save_row) {
             T* row = rows + (std::size_t)(ii / J.R - 1) * 3 * (w + 1);
             row[0] = lM; row[w + 1] = lX; row[2 * (w + 1)] = lY;
-            for (int s3 = 0; s3 < seg; ++s3) {
-                const vd M = Mat(s3);
+            for (int s3 = 0; s3 < seg; ++s3)
                 for (int l = 0; l < W; ++l) {
                     const int j = l * seg + s3 + 1;
                     if (j > w) continue;
                     const std::size_t k = (std::size_t)s3 * W + l;
-                    row[j] = M[l]; row[w + 1 + j] = cX[k]; row[2 * (w + 1) + j] = cY[k];
+                    row[w + 1 + j] = cX[k]; row[2 * (w + 1) + j] = cY[k];
                 }
-            }
         }
-        std::swap(pA, cA); std::swap(pX, cX); std::swap(pY, cY);
         bD = std::max({lM, lX, lY});
     }
-    if (J.last) {   // row r1 (pA after the last swap): D = max(A, Y) = max(M, X, Y)
+    if (J.last) {   // row r1 (the rows as the last pass left them): D = max(A, Y) = max(M, X, Y)
         J.last->resize((std::size_t)w + 1);
         T* const lr = J.last->data();
         for (int s3 = 0; s3 < seg; ++s3)
@@ -370,7 +385,7 @@ static void grid_linear_fwd_fp(GridFwdJob<T>& J) {
     DpBufferT<T>& buf = *J.buf;
 
     std::size_t rs; T* const rb = spread_rows<T>(buf.grows, sw, 2, rs);
-    T* pH = rb + rs; T* cH = rb;
+    T* pH = rb; T* cH = rb;   // one row in place (as score_linear_striped_fp)
     if (buf.gprof.size() < (std::size_t)nalpha * sw) buf.gprof.resize((std::size_t)nalpha * sw);
     buf.gbuilt.assign((std::size_t)nalpha, 0);
     const unsigned char* bb = J.b + J.c0;

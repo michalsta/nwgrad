@@ -4701,6 +4701,84 @@ costs more than computing them: per 100k miRNA pairs, building the views `b[i]` 
 six threads; `cigars()` is the only batch reader. Inside a short-pair path call (one
 thread): the int16 shared fill 50 %, the walk 19 %, the path store 14 % (before this
 change), per-group setup (`InterCommon`) 10 %.
+**Streaming against a stored batch on short pairs, as it stands** (same pairs, one
+thread, ms per 100k; the stored batch's later call is 7.5 for every type): streaming
+int16 23.5, int32 32.2, float32 35.0, int64 93.5; at six threads int16 10.7 against 1.5.
+Streaming runs each type's own inter-pair score kernel: it has none of the stored
+batch's narrower tiers (the int8 groups, the narrowed int32 / int64 and float groups),
+and it converts and encodes 200k Python strings on every call. Not done; two ways:
+give the streaming planner those tiers, or let `align()` take sequences encoded once
+(an API question, left to the owner). With this branch a stored batch built for one
+call (19.3 ms at one thread) is already faster than streaming for every type.
+### Rolling rows in place: the L1 ledge of the long-row kernels (branch `perf/score-rows`, 2026-12-31)
+
+**Found** in a sweep of the own score kernel by row length (nighthaven, `gate_sweep_dna.py`
+own arm, non-integral parameters): `score_affine_striped_pos_fp` ran float32 Local at
+5174 Mcell/s at L1500 and 3271 at L2000, double 3002 at L700 and 1814 at L1000, and stayed
+there to L6000.  The kernel kept SIX rolling rows (max(M, X), X, Y of rows i-1 and i,
+swapped per row): 6 x 4 B x 2000 = 48 KB, the i5-12500's L1D.  The integer D/X kernel (four
+rows) fell the same way at L2500 (int32 Local 5934 -> 3989), the grid forward (six rows)
+wherever its rectangle is that wide.
+
+**Fix: one set of rows, row i written over row i-1.**  Every pass of these kernels already
+loaded a segment's row i-1 vectors before storing row i's and carried the diagonal in a
+register (the load rotation of 2026-10-25); lazy-F, the carries and the end scans read the
+current row only.  So `p*` and `c*` name the same arrays and the swap goes.  Nothing is
+computed differently: bit-identical.  Per kernel:
+- `score_affine_striped_pos_fp` (float D/X score): three rows.
+- `grid_fwd_impl` (affine Grid forward, every type): three rows.  Its saved lines take M
+  from row i-1 (`Mat()`), which the old code read after the pass: now the column sets' M and
+  a saved row's M are formed BEFORE the pass, their X / Y after it.
+- `score_affine_striped_pos` (integer D/X): in place in the two-segments-a-trip pass only
+  (`U2`: x86 by default).  The rolled form reloads its diagonal from row i-1 and keeps two
+  sets (AArch64's default; unmeasured there, so unchanged).
+- `score_linear_striped_fp` and the linear float Grid forward: one row.
+
+**Measured** (nighthaven AVX2, main `0dec051` -> branch, Mcell/s, 4e7-cell calls, best of
+3; own score kernels, `NWGRAD_BAND=0` and for integers `NWGRAD_INT16P=0`, so the kernel
+named is the one that runs):
+
+| kernel, 1 thread | inside L1 | past the ledge |
+|---|---|---|
+| float32 affine Local score | L500-1500 0.97-1.03 | L2000 3271 -> 5410, L6000 3213 -> 5197 (1.6x) |
+| double affine Local score | L300-700 0.98-1.02 | L1000 1814 -> 3127 (1.7x) |
+| float32 / double affine Global score | 0.98-1.03 | L2000 2648 -> 3985, double L1000 1604 -> 2685 |
+| int32 affine Local / Global score (16-bit tiers off) | 1.02 | L2500 3989 -> 6005 / 4124 -> 6869, L3000 1.58 / 1.78, L6000 1.49 / 1.59 |
+| float32 linear Global, double linear Glocal score | 1.00 | L6000 6530 -> 7938; L3000 3234 -> 3982 (1.2x); the other linear cells have no ledge up to L8000 and read 1.00 |
+
+Six threads: the same ratios or larger (int32 Global L3000 16561 -> 34604, 2.09x; float
+1.4-2.0x).  Paths (`score_and_grad(keep_paths=True)`, `auto` = Grid, DNA, 10 % substituted
++ indels; Mcell/s, 1 thread):
+
+| | L1000 | L1500 | L2000 | L3000 | L6000 |
+|---|---|---|---|---|---|
+| float32 Glocal | 3084 -> 3122 | 3273 -> 3559 | 3137 -> 3910 | 3180 -> 4231 | 3496 -> 4177 |
+| double Glocal | 1729 -> 2270 | 1781 -> 2457 | 1851 -> 2264 | 1950 -> 2312 | 2026 -> 2379 |
+| float32 / double Local | 1.00 / 1.06 | 1.00 / 1.07 | 1.05 / 1.07 | 1.09 / 1.08 | 1.09 / 1.08 |
+| int32 (large parameters) Glocal | 3683 -> 3808 | 3200 -> 4245 | 2532 -> 4478 | 2467 -> 4423 | 2553 -> 4213 |
+| int32 (large parameters) Local | 1.00 | 1.12 | 2501 -> 3599 | 2447 -> 3717 | 2531 -> 3864 |
+
+Global paths of these pairs run the adaptive band (1.00); explicit `pointers` 0.98-1.01;
+linear paths 0.97-1.03 (their Grid rows were two already).  Six threads: Glocal float32
+1.09-1.27 from L1500, double 1.15-1.32 from L1000, int32 1.35-1.98, Local 1.03-1.58.
+Piledriver (wloczykij, sse4, 16 KB L1D, so every length is past the ledge and three rows
+still do not fit): float affine score 1.07-1.11 from L300-700 at 1 and 16 threads,
+0.96-1.05 below.
+
+**Identity** (nighthaven, main vs branch, bytes): 32544 float score values (four modes,
+both gap models, both fills, DNA and protein, lengths to 3000, a negative extend, zero gap
+costs; band on and off) and 13928 integer ones (int16 / int32 / int64, parameters x 1, 40,
+700; default, with the 8 / 16-bit tiers off, with narrowing off), 0 differ; 3744 path
+configurations of 520-2600 residue pairs (float32, double, int32, int16; three modes; both
+gap models; `auto` and `grid`; grad none and hard: scores, CIGARs, guides, gradients), 0
+differ.  Python suite 8898 passed.
+
+**Not done** (the same p / c swap, each needs its reads-before-writes checked): the
+three-state score kernel (eight rows; negative opens only), the Hirschberg sweeps and scans
+(six: every site already rotates its loads), the Pointers and linear fills (their code
+tables dominate the traffic), the integer rolled form on AArch64, the integer linear Grid.
+The small-alphabet float score caps (`score_small_*`) were measured against the six-row
+kernel: re-derive them (TODO.md).
 
 ### The int8 score tier (branch `proto/int8`, 2026-11-07)
 

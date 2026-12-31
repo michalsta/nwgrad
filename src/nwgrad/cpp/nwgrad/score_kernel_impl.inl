@@ -474,6 +474,11 @@ static void score_affine_striped_pos(ScoreJob<T>& job) {
 
     T* pD = rows + (kRolling - 2) * rs; T* pX = rows + (kRolling - 1) * rs;   // row i-1
     T* cD = rows;          T* cX = rows + rs;                              // row i
+    // The two-segments-a-trip pass loads a trip's row i-1 vectors before it stores row i's
+    // and carries the diagonal in a register, so there row i is written over row i-1 (one
+    // set of rows: the working set leaves the L1 a third later).  The rolled form reloads
+    // its diagonal from row i-1 and keeps the two sets.
+    if constexpr (nw_is_int<T> && W >= 4 && U2) { pD = cD; pX = cX; }
     [[maybe_unused]] T* cY = (kIntCarry && !SQ) ? nullptr : rows + 2 * rs;   // row i (lazy-F / SQ form)
 
     // row 0: D = max(M, X, Y) of the three-state row 0, X = -inf; padding -inf
@@ -1125,10 +1130,11 @@ static void score_affine_striped_pos_fp(ScoreJob<T>& job) {
 
     const int seg = (n + W - 1) / W;
     const std::size_t sw = (std::size_t)seg * W;
-    // six rolling rows and Local's padding mask: one block (spread_rows, dp_buffer.hpp)
-    std::size_t rs; T* const rows = spread_rows<T>(buf.srows, sw, 7, rs);
+    // three rows, updated in place, and Local's padding mask: one block (spread_rows,
+    // dp_buffer.hpp)
+    std::size_t rs; T* const rows = spread_rows<T>(buf.srows, sw, 4, rs);
     const T* pad = nullptr;
-    if constexpr ((Local && !MOnly) || Glocal) pad = striped_pad_into(rows + 6 * rs, n, seg, W);
+    if constexpr ((Local && !MOnly) || Glocal) pad = striped_pad_into(rows + 3 * rs, n, seg, W);
     auto padded = [&](const vd& v, int s) {
         vd p; p.copy_from(pad + (std::size_t)s * W, stdx::element_aligned);
         return v + p;
@@ -1139,8 +1145,15 @@ static void score_affine_striped_pos_fp(ScoreJob<T>& job) {
     // The rows keep A = max(M, X), X and Y; D = max(A, Y) is formed where a row is read
     // (max is exact, so that is D bit for bit).  Lazy-F then raises Y alone: one load and
     // one store per visit instead of two each.
-    T* pA = rows + 3 * rs; T* pX = rows + 4 * rs; T* pY = rows + 5 * rs;   // row i-1
-    T* cA = rows;          T* cX = rows + rs;     T* cY = rows + 2 * rs;   // row i
+    // ONE set of rows, row i written over row i-1 (p* and c* name the same arrays, by
+    // what a site reads): a segment's pass reads row i-1's A, X and Y there before it
+    // stores row i's, the diagonal rides in a register (dD: the segment before's up
+    // value; the row's first from the last segment, read before the pass), and lazy-F and
+    // the end scans read row i only.  As six rows (two sets, swapped per row) the working
+    // set left a 48 KB L1D at n = 2000 (float32) / 1000 (double) and the kernel fell from
+    // 5170 to 3350 Mcell/s there (double 3040 -> 1810; nighthaven, DNA, 2026-12-31).
+    T* const pA = rows; T* const pX = rows + rs; T* const pY = rows + 2 * rs;
+    T* const cA = pA;   T* const cX = pX;        T* const cY = pY;
 
     // The semi-global ends (Glocal: job.sg; see score_affine_striped).
     constexpr bool SGX = Glocal && SG < 0;   // SG: kSgGlocal glocal's ends (main's code), -1 runtime
@@ -1266,7 +1279,6 @@ static void score_affine_striped_pos_fp(ScoreJob<T>& job) {
         }
 
         if (Glocal && sg_ae && i < m) colbest = std::max(colbest, std::max(cA[coln], cY[coln]));
-        std::swap(pA, cA); std::swap(pX, cX); std::swap(pY, cY);
         bD = nbD;
     }
 
@@ -1574,7 +1586,9 @@ static void score_linear_striped_fp(ScoreJob<T>& job) {
 
     striped_profile_build<T, Tr>(buf.sprof, job.blk, nalpha, b, n, seg, W, tr);
 
-    T* pH = rows + rs; T* cH = rows;
+    // one row, updated in place: a segment's H(i-1) is read before its H(i) is stored, the
+    // diagonal rides in a register (dH), lazy-F and the ends read row i only
+    T* pH = rows; T* cH = rows;
 
     // The semi-global ends (Glocal: job.sg; see score_affine_striped).
     constexpr bool SGX = Glocal && SG < 0;   // SG: kSgGlocal glocal's ends (main's code), -1 runtime

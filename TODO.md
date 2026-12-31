@@ -858,3 +858,11 @@ several threads.
 - The rule's f (shared / own speed) is four guessed numbers (`inter_few_groups_f`);
   AVX-512 and NEON untimed.
 
+
+
+- **Rolling rows in place, the rest** (after `perf/score-rows`, 2026-12-31): the Hirschberg
+  sweeps / scans and the three-state score kernel still swap two row sets; the integer D/X
+  rolled form (AArch64) too -- time it on the M1 (128 KB L1D: ledge near L5000). And the
+  Local / Glocal small-alphabet float score caps are stale on AVX2 (sweep of 2026-12-31: 77
+  of 384 cells below 0.93 of the better arm; Glocal borrows Global's caps; a row-length cap
+  fits better than cells): re-derive them against the in-place kernel.
