@@ -727,6 +727,11 @@ static inline void striped_profile_index(unsigned char* idx, const unsigned char
 #if defined(__AVX512BW__) && defined(__AVX512VL__)
 #define NWGRAD_PROFILE_AVX512 1
 #endif
+// Byte-shuffle control that moves a 16-byte window's top (nalpha - 16) bytes down to its
+// bottom and zeroes the rest: kLookupDown + (32 - nalpha), for 16 <= nalpha <= 32.
+alignas(16) static const unsigned char kLookupDown[32] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80};
 static inline std::size_t striped_lookup_i16(std::int16_t* dst, const std::int16_t* row,
                                              const unsigned char* idx, int nalpha, std::size_t sw) {
     std::size_t k = 0;
@@ -757,9 +762,6 @@ static inline std::size_t striped_lookup_i16(std::int16_t* dst, const std::int16
     // the row into a zeroed table, split from there, stalled the same way and cost
     // Piledriver 9-29 % of an own-fill protein score (wloczykij).  Under 16 symbols (DNA):
     // the byte loop, as before.
-    alignas(16) static const unsigned char kDown[32] = {
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80};
     alignas(16) unsigned char lo[32], hi[32];
     if (nalpha < 16) {
         for (int c = 0; c < 32; ++c) {
@@ -775,7 +777,7 @@ static inline std::size_t striped_lookup_i16(std::int16_t* dst, const std::int16
         const __m128i a0 = _mm_loadu_si128((const __m128i*)row), a1 = _mm_loadu_si128((const __m128i*)(row + 8));
         const __m128i w0 = _mm_loadu_si128((const __m128i*)(row + nalpha - 16));
         const __m128i w1 = _mm_loadu_si128((const __m128i*)(row + nalpha - 8));
-        const __m128i down = _mm_loadu_si128((const __m128i*)(kDown + (32 - nalpha)));
+        const __m128i down = _mm_loadu_si128((const __m128i*)(kLookupDown + (32 - nalpha)));
         loA = _mm_packus_epi16(_mm_and_si128(a0, m), _mm_and_si128(a1, m));
         hiA = _mm_packus_epi16(_mm_srli_epi16(a0, 8), _mm_srli_epi16(a1, 8));
         loB = _mm_shuffle_epi8(_mm_packus_epi16(_mm_and_si128(w0, m), _mm_and_si128(w1, m)), down);
@@ -819,7 +821,7 @@ static inline std::size_t striped_lookup_i16(std::int16_t* dst, const std::int16
             const uint16x8_t a0 = vreinterpretq_u16_s16(vld1q_s16(row)), a1 = vreinterpretq_u16_s16(vld1q_s16(row + 8));
             const uint16x8_t w0 = vreinterpretq_u16_s16(vld1q_s16(row + nalpha - 16));
             const uint16x8_t w1 = vreinterpretq_u16_s16(vld1q_s16(row + nalpha - 8));
-            const uint8x16_t down = vld1q_u8(kDown + (32 - nalpha));   // 0x80: out of range, a zero
+            const uint8x16_t down = vld1q_u8(kLookupDown + (32 - nalpha));   // 0x80: out of range, a zero
             lt.val[0] = vcombine_u8(vmovn_u16(a0), vmovn_u16(a1));
             ht.val[0] = vcombine_u8(vshrn_n_u16(a0, 8), vshrn_n_u16(a1, 8));
             lt.val[1] = vqtbl1q_u8(vcombine_u8(vmovn_u16(w0), vmovn_u16(w1)), down);
@@ -844,7 +846,11 @@ static inline std::size_t striped_lookup_b32(void* dstv, const void* row, const 
     if (nalpha > 32) return 0;
     std::uint32_t* dst = static_cast<std::uint32_t*>(dstv);
     alignas(64) std::uint32_t tab[32] = {};
+#if defined(NWGRAD_PROFILE_AVX512)
     std::memcpy(tab, row, (std::size_t)nalpha * 4);
+#else
+    if (nalpha < 16) std::memcpy(tab, row, (std::size_t)nalpha * 4);
+#endif
     std::size_t k = 0;
 #if defined(NWGRAD_PROFILE_AVX512)
     {
@@ -867,17 +873,27 @@ static inline std::size_t striped_lookup_b32(void* dstv, const void* row, const 
     __m128i P[4][2];
     {
         const __m128i tm = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        // From 16 symbols the planes come straight from the row, never through `tab`
+        // (striped_lookup_i16 has the measurements): entries 0-15, and the row's last 16
+        // moved down into place as entries 16.. by one more byte shuffle a plane.
+        const bool direct = nalpha >= 16;
+        const std::uint32_t* const src[2] = {direct ? static_cast<const std::uint32_t*>(row) : tab,
+                                             direct ? static_cast<const std::uint32_t*>(row) + (nalpha - 16) : tab + 16};
         for (int h = 0; h < 2; ++h) {
-            const __m128i x0 = _mm_shuffle_epi8(_mm_load_si128((const __m128i*)(tab + 16 * h)), tm);
-            const __m128i x1 = _mm_shuffle_epi8(_mm_load_si128((const __m128i*)(tab + 16 * h + 4)), tm);
-            const __m128i x2 = _mm_shuffle_epi8(_mm_load_si128((const __m128i*)(tab + 16 * h + 8)), tm);
-            const __m128i x3 = _mm_shuffle_epi8(_mm_load_si128((const __m128i*)(tab + 16 * h + 12)), tm);
+            const __m128i x0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src[h])), tm);
+            const __m128i x1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src[h] + 4)), tm);
+            const __m128i x2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src[h] + 8)), tm);
+            const __m128i x3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src[h] + 12)), tm);
             const __m128i u0 = _mm_unpacklo_epi32(x0, x1), u1 = _mm_unpacklo_epi32(x2, x3);
             const __m128i u2 = _mm_unpackhi_epi32(x0, x1), u3 = _mm_unpackhi_epi32(x2, x3);
             P[0][h] = _mm_unpacklo_epi64(u0, u1);
             P[1][h] = _mm_unpackhi_epi64(u0, u1);
             P[2][h] = _mm_unpacklo_epi64(u2, u3);
             P[3][h] = _mm_unpackhi_epi64(u2, u3);
+        }
+        if (direct) {
+            const __m128i down = _mm_loadu_si128((const __m128i*)(kLookupDown + (32 - nalpha)));
+            for (int p = 0; p < 4; ++p) P[p][1] = _mm_shuffle_epi8(P[p][1], down);
         }
     }
 #if defined(__AVX2__)
@@ -925,8 +941,14 @@ static inline std::size_t striped_lookup_b32(void* dstv, const void* row, const 
     }
 #elif defined(__ARM_NEON)
     {
-        const uint8x16x4_t lo = vld4q_u8((const std::uint8_t*)tab);          // lo.val[p]: byte p, entries 0-15
-        const uint8x16x4_t hi = vld4q_u8((const std::uint8_t*)(tab + 16));   // entries 16-31
+        const bool direct = nalpha >= 16;   // as on x86: straight from the row
+        const std::uint8_t* const r8 = static_cast<const std::uint8_t*>(row);
+        const uint8x16x4_t lo = vld4q_u8(direct ? r8 : (const std::uint8_t*)tab);   // lo.val[p]: byte p, entries 0-15
+        uint8x16x4_t hi = vld4q_u8(direct ? r8 + 4 * (nalpha - 16) : (const std::uint8_t*)(tab + 16));   // entries 16-31
+        if (direct) {
+            const uint8x16_t down = vld1q_u8(kLookupDown + (32 - nalpha));   // 0x80: out of range, a zero
+            for (int p = 0; p < 4; ++p) hi.val[p] = vqtbl1q_u8(hi.val[p], down);
+        }
         const uint8x16x2_t t0 = {lo.val[0], hi.val[0]}, t1 = {lo.val[1], hi.val[1]};
         const uint8x16x2_t t2 = {lo.val[2], hi.val[2]}, t3 = {lo.val[3], hi.val[3]};
         for (; k + 16 <= sw; k += 16) {
