@@ -16,4 +16,17 @@ const int nw_float_route_default_off = [] {
 #endif
     return 0;
 }();
+// Few groups for the threads (BatchEngine::few_groups_): a small batch at several threads
+// runs its pairs' own fills.  The fixtures here are small and many run several threads,
+// so with the rule on the shared kernels would go untested and nothing would fail: off
+// unless the environment says otherwise (the Python suite is covered by its
+// inter_min_fill override; tests/Python/test_few_groups.py tests the rule).
+const int nw_few_groups_default_off = [] {
+#if defined(_WIN32)
+    if (!std::getenv("NWGRAD_FEW_GROUPS")) _putenv_s("NWGRAD_FEW_GROUPS", "0");
+#else
+    setenv("NWGRAD_FEW_GROUPS", "0", 0);
+#endif
+    return 0;
+}();
 }   // namespace
