@@ -90,14 +90,10 @@ Windows (MinGW-w64 gcc, UCRT64): see `docs/windows.md` for what the port needed 
   unaffected), so some of the baseline soft copy (`nwgrad_soft_base` in `aligner.hpp`) is
   not reached by `NWGRAD_SP_FMA_FN` under gcc — lambdas or helpers outside the attributed
   functions are the suspects; unconfirmed. Only a forced fallback runs it; keep the flag.
-- **Release the GIL during batch computation** (from the 2026-10-01 release review). The
-  bindings hold it throughout, so a long `score_and_grad()` blocks every other Python
-  thread. Lifetimes are now safe for it: a view pins its batch (`_owner`), and the batch
-  OWNS copies of its params (scan fix B3, 2026-10-08), so a Python thread updating an
-  `AlignParams` in place cannot race the workers. Still needs a stated contract against
-  concurrent mutation of one batch from two Python threads. Release around batch calls
-  only (~0.1 µs per release/reacquire; not the µs-scale single-pair functions). Nothing
-  implemented or measured.
+- **The GIL is released around a batch's computing calls** (done 2026-12-31, "The GIL
+  around batch calls" below). Left: the single-pair functions and `SeqPair` calls keep it
+  (a long standalone pair still blocks other Python threads), and pair views of a batch
+  are not synchronised with a call running on it.
 - **The standalone `SeqPair` is still 1.05–1.07× per construct-and-align call**
   (bench_ab `seqpair`, nighthaven/spot/skynet; it builds a one-pair batch) and +5 % per
   repeated call at len 50 (stores the path eagerly). Batches are faster; only loops over
@@ -7766,6 +7762,76 @@ per-lane profile that replaced the gather.
   (0.81-0.82), the sweep's last length.
 - The same sweep says #111's lazy-start pool matches the pool as merged on the M1 at 4
   threads (L30-L300 batches within the rounds' spread; both 1.6-1.9x over no pool at L30).
+
+### The GIL around batch calls (branch `perf/gil-release`, 2026-12-31)
+
+**What.** `SeqPairBatch.score_and_grad`, `banded_grad`, `align`, `cigars`, and (from 2048
+pairs) `compute_grad` / `weighted_grad` run with the GIL released (`BatchCall`,
+py_exports.cpp). Other Python threads run meanwhile; two threads with a batch each
+compute at the same time. Switch: `nwgrad._tuning.set_gil_release(False)` /
+`NWGRAD_GIL_RELEASE=0` hold it as before.
+
+**What the GIL gave for free, and what stands in for it.**
+- *Calls on one batch never overlapped.* Each batch has a slot (a process-wide table of
+  busy batch addresses under one mutex and a condition variable; `gil_detail`). A
+  computing call takes its batch's slot after letting the GIL go and waits there while
+  another thread's call on the same batch runs: they queue, as they did. The cheap
+  calls that read or reset what a computing call writes — `set_params`, `scores`,
+  `grads`, `drop_paths`, and the small-batch sums — keep the GIL but wait for the slot
+  too (`BatchTouch`): one atomic load (`g_heavy`, the number of computing calls in
+  flight anywhere, raised under the GIL before it is released) when nothing is running,
+  which is always so in a single-threaded program. The wait itself is done with the
+  GIL released, so the slot's holder can finish: a slot is only ever waited for without
+  the GIL, which is why there is no lock order to get wrong.
+- **Not covered, by decision:** every other member (the settings' setters, `batch[i]`
+  and everything on a pair view, `_inter_plan`, ...). A thread that uses those while
+  another thread's call on the same batch runs has a data race, as with any
+  unsynchronised object. Guarding all ~100 bindings would have meant wrapping each, and
+  with member pointers that risks the inlining leak of "Code placement". The docstring of
+  `score_and_grad` states the contract.
+- *Nothing a call read could change under it.* The batch owns its params and pairs.
+  `align()` reads the caller's: it copies the params and, for a `list`, takes a tuple of
+  references to the str objects before releasing (the views point into their buffers; a
+  tuple argument is immutable, any other sequence was copied by the caster). A numpy
+  array of tracks or weights changed by another thread during the call is the caller's
+  race, as in numpy.
+- A forked child starts with an empty slot table (`pthread_atfork`): slots held by the
+  parent's other threads are held by nobody there.
+
+**The library underneath needed nothing:** the worker pool is taken by `try_lock` (a
+second caller spawns its own threads), the score-tier predictors are `thread_local`, the
+band predictor and the gates are atomics, the soft read table and the alphabet registry
+lock. `tests/cpp/test_thread_pool.cpp` "several callers at once, each with its own
+batch" runs six callers over every kind of call that keeps state outside its batch (hard,
+soft with deferral and a guide read, the int8 / int16 score tiers, the adaptive band,
+streaming, pool on and off) and compares each with a lone caller's result; clean under
+TSan (cudak, gcc, `[pool]`: 37 assertions, 5 cases).
+
+**Free-threaded Python.** The extension does not declare itself safe without the GIL
+(no `FREE_THREADED` in `nanobind_add_module`), so 3.14t / 3.15t turn the GIL back on at
+import and all of the above holds there. Declaring it would need the `BatchTouch`
+argument redone (it reads `g_heavy` "under the GIL") and every unguarded member looked at.
+
+**Measured** (nighthaven, one binary, the switch, interleaved; `p_gil2.py`):
+- Cost of a released call: **+55 ns** (the GIL out and in, the slot's mutex twice).
+  `score_and_grad` on one 22 x 50 pair 942 -> 996 ns (1.06; int16 score-only 617 -> 672,
+  1.09), 16 pairs 1.014-1.026, 256 pairs 1.004, 4096 pairs within noise. `scores` and
+  `set_params` +0-3 ns. `weighted_grad` lost 4-18 % up to 256 pairs when it released
+  always (316 -> 372 ns at one pair, 1375 -> 1450 at 256), hence `kGilSumPairs` = 2048.
+- Two Python threads, a batch each (3000 DNA L300 pairs, 3 threads a batch), against
+  the same two calls in a row: float32 hard 36.2 -> 20.2 ms, int16 score-only 19.7 ->
+  10.8 ms (1.8x); with the switch off 37.0 / 37.2 and 19.7 / 20.4 (no gain, as before).
+- A test trap: with the GIL held, a waiting thread is still handed the GIL for one
+  switch interval (5 ms) at the first bytecode after the call, so "ticks of another
+  thread during the call" reads ~148 k on nighthaven for `sorted()` of a list too.
+  `test_gil_release.py` shortens the interval to 0.1 ms for that test.
+
+**Tests.** `tests/Python/test_gil_release.py`: another thread runs during
+`score_and_grad` / `align` (and does not with the switch off); eight threads with their
+own batches (hard, integer score-only, banded, streaming) get a lone caller's results;
+six threads sharing one batch and one streaming batch do too (the queue, and the readers'
+wait); `align()` while another thread rewrites the caller's lists and params; exceptions
+come back and the batch works after; the switch.
 
 ### Python bindings (`py_exports.cpp`)
 

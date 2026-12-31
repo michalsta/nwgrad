@@ -139,30 +139,6 @@ inline bool on() noexcept {
 }
 }  // namespace gil_detail
 
-// Declare it AFTER every Python object the call still needs afterwards: it must be
-// destroyed first, so that the GIL is held again when those are released.
-struct BatchCall {
-    gil_detail::Slots* s = nullptr;
-    const void* key;
-    std::optional<nb::gil_scoped_release> rel;
-    explicit BatchCall(const void* k) : key(k) {
-        if (!gil_detail::on()) return;
-        gil_detail::Slots* t = gil_detail::slots();
-        gil_detail::g_heavy.fetch_add(1, std::memory_order_acq_rel);
-        struct Undo { bool armed = true; ~Undo() { if (armed) gil_detail::g_heavy.fetch_sub(1, std::memory_order_acq_rel); } } undo;
-        rel.emplace();
-        gil_detail::take(t, key);
-        s = t;
-        undo.armed = false;
-    }
-    ~BatchCall() {
-        if (!s) return;
-        gil_detail::give(s, key);
-        gil_detail::g_heavy.fetch_sub(1, std::memory_order_acq_rel);
-    }   // then rel's destructor takes the GIL back
-    BatchCall(const BatchCall&) = delete;
-    BatchCall& operator=(const BatchCall&) = delete;
-};
 // A call that keeps the GIL but must not overlap a computing call on the same batch.
 struct BatchTouch {
     gil_detail::Slots* s = nullptr;
@@ -180,6 +156,36 @@ struct BatchTouch {
     BatchTouch(const BatchTouch&) = delete;
     BatchTouch& operator=(const BatchTouch&) = delete;
 };
+// Declare it AFTER every Python object the call still needs afterwards: it must be
+// destroyed first, so that the GIL is held again when those are released.
+struct BatchCall {
+    gil_detail::Slots* s = nullptr;
+    const void* key;
+    std::optional<nb::gil_scoped_release> rel;
+    std::optional<BatchTouch> touch;
+    // release = false: a call too small to be worth the ~55 ns of letting the GIL go and
+    // taking it back (measured, nighthaven); it keeps the GIL and only waits its turn.
+    explicit BatchCall(const void* k, bool release = true) : key(k) {
+        if (!release || !gil_detail::on()) { touch.emplace(k); return; }
+        gil_detail::Slots* t = gil_detail::slots();
+        gil_detail::g_heavy.fetch_add(1, std::memory_order_acq_rel);
+        struct Undo { bool armed = true; ~Undo() { if (armed) gil_detail::g_heavy.fetch_sub(1, std::memory_order_acq_rel); } } undo;
+        rel.emplace();
+        gil_detail::take(t, key);
+        s = t;
+        undo.armed = false;
+    }
+    ~BatchCall() {
+        if (!s) return;
+        gil_detail::give(s, key);
+        gil_detail::g_heavy.fetch_sub(1, std::memory_order_acq_rel);
+    }   // then rel's destructor takes the GIL back
+    BatchCall(const BatchCall&) = delete;
+    BatchCall& operator=(const BatchCall&) = delete;
+};
+// compute_grad / weighted_grad sum cached gradients (~4 ns a pair): they let the GIL go
+// from this many pairs (at 256 pairs the release cost them 4-5 %, at 4096 nothing).
+constexpr size_t kGilSumPairs = 2048;
 // A reference of our own to every str of a caller's list (a tuple is immutable, and any
 // other sequence was already copied into a private list by the caster).
 static nb::object own_strs(const SeqViews& sv) {
@@ -1253,7 +1259,13 @@ static void bind_seq_pair_batch(nb::module_& m, const char* name) {
             "Full DP on every pair: score, guide and (unless grad_mode \"none\") gradient,\n"
             "cached per pair.  keep_paths=True also stores each alignment path\n"
             "(batch[i].aligned() / .coordinates(); a few bytes per column).  Returns the\n"
-            "sum of scores, in pair order.")
+            "sum of scores, in pair order.\n\n"
+            "Threads: this call, banded_grad(), align(), cigars() and (on large batches)\n"
+            "compute_grad() / weighted_grad() release the GIL, so other Python threads run\n"
+            "meanwhile.  Calls on one batch from several threads run one after the other,\n"
+            "and set_params(), scores(), grads() and drop_paths() wait for a running call.\n"
+            "Do not otherwise use a batch, or a pair view of it, from another thread while\n"
+            "a call on it runs.  nwgrad._tuning.set_gil_release(False) holds the GIL.")
         .def(
             "banded_grad",
             [](SPB& self, int bandwidth, bool keep_paths) {
@@ -1316,7 +1328,7 @@ static void bind_seq_pair_batch(nb::module_& m, const char* name) {
             "pair (aligned_a / aligned_b, one gapped string per pair, give the guides; the\n"
             "diagonal otherwise).  Soft: forward-backward only.  tracks / gap_tracks: as\n"
             "the constructor's; the summed gradient then has params' K sets.")
-        .def("compute_grad", [](SPB& self) { BatchCall call(&self); return self.compute_grad(); },
+        .def("compute_grad", [](SPB& self) { BatchCall call(&self, self.size() >= kGilSumPairs); return self.compute_grad(); },
              nb::rv_policy::move,
              "The gradient summed over all pairs (cached; no DP).  Summed in fixed blocks\n"
              "of pairs, so it is bit-reproducible whatever n_threads.")
@@ -1340,7 +1352,7 @@ static void bind_seq_pair_batch(nb::module_& m, const char* name) {
                nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> weights) {
                 const double* w = weights.data();
                 const size_t nw = weights.shape(0);
-                BatchCall call(&self);
+                BatchCall call(&self, self.size() >= kGilSumPairs);
                 return self.weighted_grad(w, nw);
             },
             nb::arg("weights"), nb::rv_policy::move,
