@@ -7,6 +7,8 @@
 #include "align_params.hpp"
 #include "seq_pair_batch.hpp"
 #include <array>
+#include <atomic>
+#include <functional>
 #include <random>
 #include <stdexcept>
 #include <thread>
@@ -116,4 +118,105 @@ TEST_CASE("thread pool: batch results identical pool vs spawn, with overlapping 
         });
     for (auto& t : ts) t.join();
     REQUIRE(bad.load() == 0);
+}
+
+// Several callers at once, each with a batch of its own: what the Python bindings allow
+// since the batch calls release the GIL.  Every kind of call that keeps state outside
+// its batch is here -- the score-only tiers' predictors, the adaptive band's, the soft
+// path's read table, the worker pool -- so that the thread sanitizer sees them overlap.
+// Each caller's results must be the ones a lone caller gets.
+namespace {
+
+std::vector<std::string> related(const std::vector<std::string>& a, unsigned seed) {
+    static const char aa[] = "ACDEFGHIKLMNPQRSTVWY";
+    std::mt19937 rng(seed);
+    std::vector<std::string> out = a;
+    for (auto& s : out)
+        for (auto& c : s)
+            if (rng() % 8 == 0) c = aa[rng() % 20];
+    return out;
+}
+
+std::vector<std::string> long_seqs(size_t n, size_t len, unsigned seed) {
+    static const char aa[] = "ACDEFGHIKLMNPQRSTVWY";
+    std::mt19937 rng(seed);
+    std::vector<std::string> out(n);
+    for (auto& s : out) {
+        s.resize(len + rng() % 20);
+        for (auto& c : s) c = aa[rng() % 20];
+    }
+    return out;
+}
+
+template <class T, GradMode G>
+std::vector<double> one_call(const std::vector<std::string>& A, const std::vector<std::string>& B,
+                             const AlignParams& p, GapModel gm, AlignMode am, int nt, bool stream) {
+    if (stream) {
+        SeqPairBatchT<T> b(gm, am, G, nt);
+        std::vector<ProblemInstance> pr(A.size());
+        for (size_t i = 0; i < A.size(); ++i) { pr[i].seq_a = A[i]; pr[i].seq_b = B[i]; }
+        BatchResult r = b.align(pr, p);
+        r.scores.push_back(r.grad.gap_extend_a);
+        return r.scores;
+    }
+    SeqPairBatchT<T> b(views(A), views(B), p, gm, am, G, nt);
+    std::vector<double> s;
+    for (int step = 0; step < 3; ++step) {      // a short training loop: set_params, score, sum
+        b.set_params(p);
+        s.push_back(b.score_and_grad(false));
+        if (G != GradMode::None) s.push_back(b.compute_grad().gap_extend_a);
+        if (G == GradMode::Soft && step == 1) s.push_back(static_cast<double>(b[0].guide_j().back()));
+    }
+    const std::vector<double> sc = b.scores();
+    s.insert(s.end(), sc.begin(), sc.end());
+    return s;
+}
+
+}  // namespace
+
+TEST_CASE("several callers at once, each with its own batch", "[pool][callers]") {
+    const AlignParams p = unit_params();
+    const auto A = random_seqs(200, 11), B = related(A, 12);
+    const auto LA = long_seqs(6, 420, 13), LB = related(LA, 14);
+    struct Job { std::function<std::vector<double>(int)> run; std::vector<double> ref; };
+    std::vector<Job> jobs;
+    auto add = [&](std::function<std::vector<double>(int)> f) { jobs.push_back({f, f(1)}); };
+    using GM = GapModel; using AM = AlignMode;
+    add([&](int nt) { return one_call<float, GradMode::Hard>(A, B, p, GM::Affine, AM::Local, nt, false); });
+    add([&](int nt) { return one_call<double, GradMode::Hard>(A, B, p, GM::Linear, AM::Global, nt, false); });
+    add([&](int nt) { return one_call<int16_t, GradMode::None>(A, B, p, GM::Affine, AM::Local, nt, false); });
+    add([&](int nt) { return one_call<int32_t, GradMode::None>(A, B, p, GM::Linear, AM::Glocal, nt, false); });
+    add([&](int nt) { return one_call<int32_t, GradMode::None>(LA, LB, p, GM::Affine, AM::Global, nt, false); });
+    add([&](int nt) { return one_call<int32_t, GradMode::Hard>(LA, LB, p, GM::Linear, AM::Global, nt, false); });
+    add([&](int nt) { return one_call<float, GradMode::None>(LA, LB, p, GM::Affine, AM::Local, nt, false); });
+    add([&](int nt) { return one_call<double, GradMode::Hard>(A, B, p, GM::Affine, AM::Global, nt, true); });
+    add([&](int nt) { return one_call<int16_t, GradMode::None>(A, B, p, GM::Affine, AM::Local, nt, true); });
+    // The soft path is not bit-exact across fills, and the fill may depend on the thread
+    // count (the shared fill's byte budget): its reference is taken at the count it runs at.
+    std::vector<Job> soft;
+    for (int nt : {1, 2, 3}) {
+        soft.push_back({[&, nt](int) { return one_call<float, GradMode::Soft>(A, B, p, GM::Affine, AM::Local, nt, false); }, {}});
+        soft.push_back({[&, nt](int) { return one_call<double, GradMode::Soft>(A, B, p, GM::Linear, AM::Global, nt, false); }, {}});
+    }
+    for (auto& j : soft) j.ref = j.run(0);
+    for (bool pool : {true, false}) {
+        PoolSwitch sw(pool);
+        std::atomic<int> bad{0};
+        std::vector<std::thread> ts;
+        for (int t = 0; t < 6; ++t)
+            ts.emplace_back([&, t] {
+                for (int r = 0; r < 3; ++r) {
+                    for (size_t k = 0; k < jobs.size(); ++k) {
+                        const Job& j = jobs[(k + t) % jobs.size()];
+                        if (j.run(1 + (t + r + static_cast<int>(k)) % 4) != j.ref) ++bad;
+                    }
+                    for (size_t k = 0; k < soft.size(); ++k) {
+                        const Job& j = soft[(k + t) % soft.size()];
+                        if (j.run(0) != j.ref) ++bad;
+                    }
+                }
+            });
+        for (auto& t : ts) t.join();
+        REQUIRE(bad.load() == 0);
+    }
 }

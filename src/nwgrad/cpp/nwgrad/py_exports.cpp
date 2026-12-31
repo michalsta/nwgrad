@@ -8,11 +8,17 @@
 #include <nanobind/stl/vector.h>
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstdint>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
+#if !defined(_WIN32)
+#  include <pthread.h>
+#endif
 
 // The engine is compiled in engine_<type>.cpp, not here: this unit sees the declarations of
 // SeqPairBatchT's / SeqPairT's members and of the convenience entries only, so the
@@ -61,6 +67,91 @@ template <> struct type_caster<SeqViews> {
     }
 };
 }  // namespace nanobind::detail
+
+// ── The GIL around batch calls ───────────────────────────────────────────────
+// The computing calls of a batch (score_and_grad, banded_grad, align, compute_grad,
+// weighted_grad) run with the GIL released, so other Python threads run meanwhile, and
+// two threads that each own a batch compute at the same time.  The GIL used to give two
+// things for free, and both are kept here by other means:
+// - Calls on ONE batch did not overlap.  A BatchCall takes the batch's slot (waiting, GIL
+//   already released, while another thread's call on the same batch runs), so they still
+//   run one after the other.  Only the computing calls take it: a thread that reads or
+//   changes a batch (its settings, set_params, scores(), a pair view) while another
+//   thread's call on that batch runs is a data race now, as with any unsynchronised
+//   object; the docstrings say so.
+// - Nothing the call reads could change under it.  The batch owns its params and its
+//   pairs; align() takes sequences and params from the caller, so it copies the params
+//   and holds its own references to the str objects before releasing (below).
+// The library under it was already safe for several callers: the worker pool is taken
+// by try_lock (a second caller spawns its own threads, parallel.hpp), the predictors
+// are thread_local or atomic, the soft read table and the alphabet registry lock.
+// NWGRAD_GIL_RELEASE=0 / nwgrad._tuning.set_gil_release(False): hold the GIL as before.
+namespace gil_detail {
+struct Slots { std::mutex m; std::condition_variable cv; std::vector<const void*> busy; };
+inline std::atomic<Slots*> g_slots{nullptr};
+inline std::atomic<int> g_on{-1};
+// A forked child has one thread: whatever slots the parent's other threads held are
+// held by nobody there.  Start afresh (the old table is leaked: its mutex may be locked).
+inline void after_fork_child() noexcept { g_slots.store(new (std::nothrow) Slots, std::memory_order_release); }
+inline Slots* slots() {   // called under the GIL
+    Slots* s = g_slots.load(std::memory_order_acquire);
+    if (!s) {
+        s = new Slots;
+        s->busy.reserve(64);
+        g_slots.store(s, std::memory_order_release);
+#if !defined(_WIN32)
+        static const bool registered = (pthread_atfork(nullptr, nullptr, &after_fork_child), true);
+        (void)registered;
+#endif
+    }
+    return s;
+}
+inline bool on() noexcept {
+    int v = g_on.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("NWGRAD_GIL_RELEASE");
+        v = !(e && e[0] == '0');
+        g_on.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+}  // namespace gil_detail
+
+// Declare it AFTER every Python object the call still needs afterwards: it must be
+// destroyed first, so that the GIL is held again when those are released.
+struct BatchCall {
+    gil_detail::Slots* s = nullptr;
+    const void* key;
+    std::optional<nb::gil_scoped_release> rel;
+    explicit BatchCall(const void* k) : key(k) {
+        if (!gil_detail::on()) return;
+        gil_detail::Slots* t = gil_detail::slots();
+        rel.emplace();
+        std::unique_lock<std::mutex> lk(t->m);
+        t->cv.wait(lk, [&] { return std::find(t->busy.begin(), t->busy.end(), key) == t->busy.end(); });
+        t->busy.push_back(key);
+        s = t;
+    }
+    ~BatchCall() {
+        if (!s) return;
+        {
+            std::lock_guard<std::mutex> lk(s->m);
+            auto it = std::find(s->busy.begin(), s->busy.end(), key);
+            if (it != s->busy.end()) s->busy.erase(it);
+        }
+        s->cv.notify_all();
+    }   // then rel's destructor takes the GIL back
+    BatchCall(const BatchCall&) = delete;
+    BatchCall& operator=(const BatchCall&) = delete;
+};
+// A reference of our own to every str of a caller's list (a tuple is immutable, and any
+// other sequence was already copied into a private list by the caster).
+static nb::object own_strs(const SeqViews& sv) {
+    if (!gil_detail::on() || !PyList_Check(sv.hold.ptr())) return nb::object();
+    PyObject* t = PySequence_Tuple(sv.hold.ptr());
+    if (!t) throw nb::python_error();
+    return nb::steal(t);
+}
 
 void bind_logistic(nb::module_& parent);   // logistic/py_logistic.cpp
 using nb_arr_f64    = nb::ndarray<double, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
@@ -1117,6 +1208,7 @@ static void bind_seq_pair_batch(nb::module_& m, const char* name) {
         .def(
             "score_and_grad",
             [](SPB& self, bool keep_paths) {
+                BatchCall call(&self);
                 if constexpr (std::is_floating_point_v<T>)
                     if (self.grad_mode() == GradMode::Soft) return nwgrad_soft_score_and_grad(self, keep_paths);
                 return self.score_and_grad(keep_paths);
@@ -1129,6 +1221,7 @@ static void bind_seq_pair_batch(nb::module_& m, const char* name) {
         .def(
             "banded_grad",
             [](SPB& self, int bandwidth, bool keep_paths) {
+                BatchCall call(&self);
                 if constexpr (std::is_floating_point_v<T>)
                     if (self.grad_mode() == GradMode::Soft)
                         return nwgrad_soft_banded_grad(self, bandwidth, keep_paths);
@@ -1166,7 +1259,15 @@ static void bind_seq_pair_batch(nb::module_& m, const char* name) {
                 StreamTracks st;
                 st.tracks = tk.view();
                 st.gap_tracks = gk.view();
-                return self.align(problems, params, band, parse_backend(kernel), st);
+                const int backend = parse_backend(kernel);
+                // What the call reads from the caller, made ours before the GIL goes: the
+                // params (the caller's object may be changed in place by another thread)
+                // and the strings the views point into (its list may lose them).
+                std::optional<AlignParams> own_params;
+                if (gil_detail::on()) own_params.emplace(params);
+                const nb::object keep_a = own_strs(sa), keep_b = own_strs(sb);
+                BatchCall call(&self);
+                return self.align(problems, own_params ? *own_params : params, band, backend, st);
             },
             nb::arg("seqs_a"), nb::arg("seqs_b"), nb::arg("params"), nb::arg("band") = 0,
             nb::arg("aligned_a") = std::vector<std::string>{},
@@ -1179,7 +1280,7 @@ static void bind_seq_pair_batch(nb::module_& m, const char* name) {
             "pair (aligned_a / aligned_b, one gapped string per pair, give the guides; the\n"
             "diagonal otherwise).  Soft: forward-backward only.  tracks / gap_tracks: as\n"
             "the constructor's; the summed gradient then has params' K sets.")
-        .def("compute_grad", [](SPB& self) { return self.compute_grad(); },
+        .def("compute_grad", [](SPB& self) { BatchCall call(&self); return self.compute_grad(); },
              nb::rv_policy::move,
              "The gradient summed over all pairs (cached; no DP).  Summed in fixed blocks\n"
              "of pairs, so it is bit-reproducible whatever n_threads.")
@@ -1195,7 +1296,10 @@ static void bind_seq_pair_batch(nb::module_& m, const char* name) {
             "weighted_grad",
             [](const SPB& self,
                nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> weights) {
-                return self.weighted_grad(weights.data(), weights.shape(0));
+                const double* w = weights.data();
+                const size_t nw = weights.shape(0);
+                BatchCall call(&self);
+                return self.weighted_grad(w, nw);
             },
             nb::arg("weights"), nb::rv_policy::move,
             "sum_i weights[i] * grad_i over the pairs' CACHED gradients, as one\n"
@@ -1928,6 +2032,9 @@ NB_MODULE(nwgrad_ext, m) {
     });
 
     // ── The worker pool (parallel.hpp; nwgrad._tuning; unstable, for A/B) ──────────
+    m.def("_gil_release_get", []() { return gil_detail::on(); });
+    m.def("_gil_release_set", [](bool on) { gil_detail::g_on.store(on ? 1 : 0, std::memory_order_relaxed); },
+          nb::arg("on"));
     m.def("_thread_pool_get", []() { return thread_pool_enabled(); });
     m.def("_thread_pool_set", [](bool on) { set_thread_pool_enabled(on); }, nb::arg("on"));
     m.def("_thread_pool_size", []() { return thread_pool_size(); });
