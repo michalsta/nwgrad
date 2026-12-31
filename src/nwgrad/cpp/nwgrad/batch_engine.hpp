@@ -1181,7 +1181,7 @@ private:
                  !inter_pair_fits<T>(la, lb, GM == GapModel::Affine, soft, inter_w_(K), K.d.inter_w, s_.n_threads == 1, backend,
                                     params.matrix.size() <= 8, threads_share_cores(s_.n_threads),
                                     grid_own_(la, lb, params, st.any(), soft, K.level), AM != AlignMode::Local,
-                                    s_.n_threads, physical_cores()))) {
+                                    s_.n_threads, physical_cores_once()))) {
                 other.push_back(i); continue;
             }
             if constexpr (nw_sat<T>)
@@ -2973,7 +2973,7 @@ private:
                                 grad_mode_ == GradMode::Soft, inter_w_(K), K.d.inter_w, s_.n_threads == 1, K.level,
                                 alpha_->size() <= 8, threads_share_cores(s_.n_threads),
                                 grid_own_(len_a(i), len_b(i), params_->p, tracked_, grad_mode_ == GradMode::Soft, K.level),
-                                AM != AlignMode::Local, s_.n_threads, physical_cores()))
+                                AM != AlignMode::Local, s_.n_threads, physical_cores_once()))
             return false;
         // Linear hard fill: the shared fill gathers per lane-cell over 8 letters (the own
         // striped kernel reads a profile row) and blends on masks up to 8; its cell cap per
