@@ -6115,10 +6115,29 @@ small-alphabet float32 pass crosses later than the rest. Not taken: one cap for 
 exist there too; unmeasured). The streaming `align()` keeps every buffer per call by
 design (its soft scratch too).
 
-**SSE4** (wloczykij, 64 cores, THP [always], so the faults are few and large; 256 DNA
-pairs, double): L150 at 32 threads 8.36 -> 3.96 ms a call (system time 11.7 -> 0.5 ms);
-at 8 threads 8.59 -> 8.01; L200 at 8 threads 22.5 -> 20.4; L100-L125 and one thread
-unchanged.
+**A Work goes back to the thread that used it last** (`WorkLease`, `Work::owner`). Found
+on wloczykij (SSE4, 64 cores on 8 NUMA nodes), where pooling alone made one cell SLOWER:
+256 DNA pairs L100 at 32 threads, 1.38 -> 1.65-1.77 ms a call. The pool handed any Work
+to any worker, so a scratch first touched on one node was used from another the next
+call; the per-call allocation it replaced had come from each thread's own arena. (The
+hard path's buffers have been pooled this way since 2026-10-27.) Now the lease looks for
+the Work this thread released last and takes any other only when there is none; the
+worker pool's threads persist, so in a steady loop each thread keeps its own. Measured,
+main / pooled / pooled + own Work, ms a call, best of 3 rounds:
+
+| wloczykij, soft double, 256 DNA pairs | 8 threads | 32 threads |
+|---|---|---|
+| L100 | 3.56 / 3.66 / 3.47 | 1.38 / 1.65 / 1.34 |
+| L125 +-2 % | 6.71 / 6.66 / 6.37 | 2.89 / 2.95 / 2.44 |
+| L150 +-2 % | 8.79 / 7.97 / 7.53 | 6.46 / 3.61 / 3.19 |
+| L100 +-30 % | 4.33 / 4.40 / 4.08 | 2.46 / 2.22 / 1.83 |
+| L200 +-2 % | 21.62 / 19.91 / 19.40 | 7.57 / 8.50 / 7.05 |
+
+So against main 1.03-1.17 at 8 threads and 1.03-2.03 at 32. (THP is [always] there: the
+faults are few and large, 11.7 ms of system time a call at L150 / 32 threads before.)
+The hard path did not move on either host (wloczykij float32 L300 / L1000, 8 and 32
+threads: 0.98-1.02; nighthaven, 6 and 12 threads, L100-L1000: 0.98-1.04), nor the soft
+path on nighthaven, a single node (0.95-1.09, inside the rounds' scatter).
 
 ### Glocal mode (branch `feat/glocal`, 2026-11-01)
 

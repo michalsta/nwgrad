@@ -236,7 +236,9 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   in every call. From about 125 residues a pair it took fresh pages each call, faulted
   in by every thread at once: at 6 threads (AVX2) 256 DNA pairs of 150 residues went
   from 9.8 to 3.5 ms a call, mixed lengths around 100 from 2.6 to 1.4; 1.66x in the
-  geometric mean over 28 kinds of batch, 1.04x at one thread. Results are unchanged.
+  geometric mean over 28 kinds of batch, 1.04x at one thread. On a 64-core NUMA host
+  (SSE4, 32 threads) 1.03-2.0x: a worker now also gets back the buffers it used last,
+  which keeps them on its own NUMA node. Results are unchanged.
 - Soft batches on AVX2 at other thread counts than one a core: the shared pass's size
   cap now scales with cores / threads. With 3 threads on 6 cores pairs of 160-200
   residues (linear gaps: 230-300) ran 1.1-2.1x slower than they could on their own

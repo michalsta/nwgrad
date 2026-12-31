@@ -233,3 +233,41 @@ def test_results_do_not_depend_on_gates(dtype, mode, gap_model):
         assert np.array_equal(got[1], ref[1]), name
         assert got[2] == ref[2], name
         assert np.array_equal(got[3], ref[3]) and np.array_equal(got[4], ref[4]), name
+
+
+def test_soft_budget_follows_cores_over_threads():
+    # AVX2: the shared soft pass's budget a thread is the all-cores one times cores /
+    # threads (inter_pair_fits; the threads' scratch together must stay in the cache), so
+    # twice the threads halve the cells of the longest pair that shares.  Thread counts well
+    # past the core count, where the one-thread cap cannot interfere.  A plan only: no
+    # thread is started.
+    _needs_shared_fill()
+    if "avx2" not in nwgrad.available_isa_levels():
+        pytest.skip("the rule is in the AVX2 table")
+    cpu = min(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else 0
+    if not os.path.exists("/sys/devices/system/cpu/cpu%d/topology/core_id" % cpu):
+        pytest.skip("unknown topology: the per-thread caps stay")
+    rng = np.random.default_rng(11)
+
+    def shares(L, n_threads, gap):
+        A = ["".join(rng.choice(list(AA), L)) for _ in range(64)]
+        b = nwgrad.SeqPairBatchDouble(A, A, _params(), n_threads=n_threads, gap_model=gap,
+                                      mode="global", grad_mode="soft", kernel="avx2")
+        return b._inter_plan()[:2] == [64, 0]
+
+    def longest(n_threads, gap):
+        lo, hi = 4, 2000
+        assert shares(lo, n_threads, gap) and not shares(hi, n_threads, gap)
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            lo, hi = (mid, hi) if shares(mid, n_threads, gap) else (lo, mid)
+        return lo
+
+    t = 4 * (os.cpu_count() or 1)
+    for gap in ("affine", "linear"):
+        a, b = longest(t, gap), longest(2 * t, gap)
+        ratio = ((a + 1) / (b + 1)) ** 2
+        assert 1.7 < ratio < 2.3, (gap, t, a, b)
+        # an override is taken as given, whatever the thread count
+        with _tuning.override(inter_soft_bytes=10**9, inter_group_bytes=10**9):
+            assert shares(a + 50, 2 * t, gap)
