@@ -1180,7 +1180,8 @@ private:
                 (!rows &&   // the score kernel keeps rows, not tables
                  !inter_pair_fits<T>(la, lb, GM == GapModel::Affine, soft, inter_w_(K), K.d.inter_w, s_.n_threads == 1, backend,
                                     params.matrix.size() <= 8, threads_share_cores(s_.n_threads),
-                                    grid_own_(la, lb, params, st.any(), soft, K.level), AM != AlignMode::Local))) {
+                                    grid_own_(la, lb, params, st.any(), soft, K.level), AM != AlignMode::Local,
+                                    s_.n_threads, physical_cores()))) {
                 other.push_back(i); continue;
             }
             if constexpr (nw_sat<T>)
@@ -2957,7 +2958,7 @@ private:
                                 grad_mode_ == GradMode::Soft, inter_w_(K), K.d.inter_w, s_.n_threads == 1, K.level,
                                 alpha_->size() <= 8, threads_share_cores(s_.n_threads),
                                 grid_own_(len_a(i), len_b(i), params_->p, tracked_, grad_mode_ == GradMode::Soft, K.level),
-                                AM != AlignMode::Local))
+                                AM != AlignMode::Local, s_.n_threads, physical_cores()))
             return false;
         // Linear hard fill: the shared fill gathers per lane-cell over 8 letters (the own
         // striped kernel reads a profile row) and blends on masks up to 8; its cell cap per
@@ -3304,7 +3305,7 @@ private:
         const unsigned epoch = gate_epoch();
         // (floating T: never prepared, so the key compares constants; skipped at compile time)
         const NwIntBound<T> ib = (nw_is_int<T> && params_) ? params_->ib : NwIntBound<T>{};
-        const int threads = rows ? s_.n_threads : 0;   // inter_plan_cut's cut (rows plans only)
+        const int threads = s_.n_threads;   // every plan depends on the thread count (cuts, budgets, groups a thread)
         const int band_key = rows ? band_plan_key_() : 0;
         const int unit = unit_plan_min_(rows);
         const int unit_hole = unit_plan_hole_(rows);
@@ -3332,7 +3333,7 @@ private:
         // inter_plan_cut: a refused group past half a thread's share of the batch's cells is cut
         // ... and a passing one past one thread's share.
         size_t cut = SIZE_MAX, big = SIZE_MAX;
-        if (threads > 1) {
+        if (rows && threads > 1) {
             size_t cells = 0;
             for (size_t i = 0; i < N; ++i) cells += (len_a(i) + 1) * (len_b(i) + 1);
             cut = cells / (2 * static_cast<size_t>(threads));
