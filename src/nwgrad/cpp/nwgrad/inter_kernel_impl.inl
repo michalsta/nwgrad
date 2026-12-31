@@ -482,7 +482,9 @@ struct InterCommon {
                 o[c] = static_cast<int>(at);
                 T* d = qd + at;
                 const T* pr = J.blk + static_cast<size_t>(c) * na;
-                for (int j = 0; j < nl; ++j) d[j] = pr[bl[j]];
+                // the striped build's row lookup (byte shuffles where the level and type
+                // have them, else this same scalar loop): bit patterns moved, never values
+                striped_profile_row_idx(d, pr, bl, static_cast<std::size_t>(nl), na);
                 for (int j = nl; j < np; ++j) d[j] = pr[0];   // ragged pad, then the block's tail
                 at += static_cast<size_t>(np);
             }
