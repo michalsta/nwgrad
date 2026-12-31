@@ -250,6 +250,12 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   A pair that float32 refused is retried after 1, 3, 7, 15, then every 31 parameter
   updates, and runs in double meanwhile.
 - Paths of unit-cost (edit distance) Global DNA alignments: 1.1-1.15x from 300 residues.
+- Small batches at several threads: a batch with fewer shared groups than threads now
+  runs its pairs' own fills, a task each, instead of leaving cores idle. At 6 threads
+  (AVX2) 16 DNA pairs of 100 residues went from 27 to 10 us a call, 16 protein pairs from
+  39-61 to 12-19, 16 DNA L200 pairs score-only from 81 to 21; over 167 kinds of small
+  batch (8-512 pairs) the calls take 1.17x less time in the geometric mean. Results are
+  unchanged. `NWGRAD_FEW_GROUPS=0` turns the rule off.
 - Unit-cost (edit distance) Global alignments on AVX2 no longer run 1.37x slower in about
   one process in four: the bit-parallel kernel's state arrays came from malloc at 16-byte
   alignment, and some placements made its 32-byte stores straddle cache lines. They are
