@@ -17,17 +17,11 @@
 
 The float32 classes run the scaled forward-backward in float32 (AGENTS.md "The float32
 soft path"; `soft_precision` switches a batch back to double). Left open:
-- An all-refusing batch (diffuse long linear pairs: the lost-mass bound rejects float32
-  for every pair) pays one float32 attempt per PAIR before its double pass. A stored
-  batch remembers the refusal per pair (`kF32Refused` beside `kStored`, 2026-11-01; it
-  replaced a batch-wide patience count that made results depend on thread timing,
-  AGENTS.md "The float32 soft path" item 6), so a repeated call pays nothing, but
-  `set_params`, `soft_temperature` and `soft_precision` clear the marks, and a training
-  loop calls `set_params` every step: there the attempt is paid for every refusing pair
-  every step (the old count paid ~n_threads attempts a call: 1.1-1.2x the double class
-  at 8 threads on the M1, 40 L1000 linear pairs). Keeping the marks across small
-  parameter moves (a criterion on how far the params moved, deterministic) would remove
-  it; unmeasured since the change.
+- (Done 2026-12-31, AGENTS.md "The float32 soft path" item 7: a float32 refusal is backed
+  off across `set_params` and a refused attempt stops early; a refusing batch's training
+  step went from 1.4-2.3x the double batch's to 1.02-1.08x.)  Left: the streaming
+  `align()` keeps nothing between calls and tries every pair every call; the inter-pair
+  soft pass has no early exit.
 - The per-pair float32 kernels at protein L100 on AVX2 are only level with double
   (0.9-1.0; the shared pass 0.8-0.9, L300 0.78-0.86): the double kernel is latency-bound
   there and float32's wider lanes buy little until the rows are long. Unprofiled.
@@ -297,6 +291,25 @@ the sweep only has square protein pairs and 22 x L DNA pairs, so a short-A shape
   protein and DNA alike where the one-thread SSE budget is 12 MiB (protein L300 path int32
   0.77x of October). Which hardware the SSE table should follow is a decision to make
   before changing it (Westmere / Sandy Bridge unmeasured; cudak has no bench setup).
+
+## Short A against long B, score only (AGENTS.md, "Short A against long B", 2026-12-30)
+
+Measured on AVX2, not fixed (the gate has one cap per lane type, no glocal, and cannot see
+whether a float batch's parameters are integral):
+- float32 non-integral affine Global past 220000 cells on wide shapes (48-100 x 5000): own
+  2058-2271 Mcell/s, shared 4190-4364.  Wants a shape term (rows << columns) for floating
+  lanes only.
+- float32 non-integral Glocal uses Global's caps: own wins at L1000 (1.25-1.35x lost),
+  shared wins affine at L5000 from 48 rows (1.2x lost).  Wants Glocal caps of its own.
+- int64 short-A Global: its int32-lane groups are capped by int32's cells; 2.0-2.9x linear,
+  1.15-1.45x affine at 22-32 rows.  Wants the batch type, not the lane type, in the gate.
+- int32 affine Global at L5000 past int16's quarter rule: int32 lanes 1.11-1.44x the own fill.
+- The rule that was added is AVX2's; AVX-512, NEON and SSE4 unswept on these shapes.
+- Hard gradients / paths, linear gaps, ONE thread, wide shapes past the 16 MiB one-thread
+  budget (100 x 10000, 200 x 10000): the shared fill is 1.8-3.1x the own fill and the
+  budget refuses it.  A rows term in `inter_pair_fits` (few rows: no one-thread budget for
+  linear) would take it; 200 x 5000 int32 goes the other way (0.66-0.83), so it needs its
+  own sweep in rows.
 
 ## Gate follow-ups from the 2026-12-24 round (AGENTS.md, "Global DNA float score-only and the adaptive band")
 

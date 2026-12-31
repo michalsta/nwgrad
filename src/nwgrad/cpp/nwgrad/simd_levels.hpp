@@ -1055,6 +1055,12 @@ inline std::atomic<int64_t>* band_gates() noexcept {
 // 8 threads (a game running beside it): DNA L1000 1.85-3.7x, protein 0.92-1.01 over
 // repeats (the probing worker; to be re-read on a quiet machine).  fuzz_band 500 batches
 // at neon, 0 differences.
+// NWGRAD_SOFT_F32_BACKOFF=0: a float32 soft batch forgets every float32 refusal at
+// set_params(), as before 2026-12-31 (BatchEngine::f32_backoff_; the A/B switch).
+inline bool soft_f32_backoff_on() noexcept {
+    static const bool v = [] { const char* e = std::getenv("NWGRAD_SOFT_F32_BACKOFF"); return !(e && e[0] == '0' && e[1] == 0); }();
+    return v;
+}
 inline constexpr int kBandModeDefault = 1;
 inline constexpr int kBandMinLenDefault = 300;
 inline constexpr int kBandMaxPctDefault = 50;
@@ -1062,6 +1068,44 @@ inline constexpr int kBandMaxPctDefault = 50;
 // BandJob::sub 0), this share of it (nighthaven AVX2: the looked-up band cell runs 3-5x
 // slower than the compared one).
 inline constexpr int kBandLookupPctOfMax = 40;
+// Where the level's band kernel GATHERS its looked-up scores (band_kernel_impl.inl: AVX2 and
+// up) that cell runs 1.25-1.67x faster than the scalar lookup's (nighthaven AVX2, band forced,
+// L1000-L3000; L500 at 10-17 % of the table 0.91-0.98: short rows are mostly the tail), and
+// the band gets these shares of band_max_pct instead, by output.  Set from the forced band
+// against the full fill and checked under the policy with 40 M-cell calls (protein, BLOSUM62
+// 11/1 and 0/4, int32 and float32 alike, 1 and 6 threads, new / old policy, by divergence):
+//   paths (against traceback "auto"), 25 % of the table: affine L500 2 % 1.43-1.48, L700-L1500
+//   2-3.5 % 1.45-2.13, L3000 1.25-1.34 (2 %: the old policy took it too), 3.4-5.9 (3.5 %);
+//   linear L700 2-7 % 1.72-1.98, L1000 1.9-2.6, L1500 2.5-4.7, L3000 to 10 % 2.2-4.8.
+//   Linear paths under kBandGatherLinearFrom residues keep the scalar rule (off, in effect):
+//   L500 read 0.88-1.06, nothing to win.
+//   scores, 20 %: affine L700 2 % 1.3-1.4, L1000 1.8-1.9, L1500 1.4-1.5; linear L700-L1500
+//   to 5 % 1.4-2.9; from kBandGatherAffineLong residues affine scores get 26 %: L3000 to 5 %
+//   (23-24 % of the table) 1.29-1.79; at 29 % it lost 0.90 with 6 threads (the first cut's 35 %).
+// A batch whose pairs straddle the budget (some proved, some declined) gains little or
+// loses a few percent: affine L1500 5 % paths 0.93-1.05, linear L1000 7 % scores 0.95-1.03.
+inline constexpr int kBandGatherPathPctOfMax = 50;
+inline constexpr int kBandGatherScorePctOfMax = 40;
+inline constexpr int kBandGatherAffineLongPctOfMax = 52;
+inline constexpr int kBandGatherAffineLong = 2500;
+inline constexpr int kBandGatherLinearFrom = 600;
+inline bool band_gathers(int level) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    (void)level;
+    return false;
+#else
+    return level == static_cast<int>(SimdLevel::Avx2) || level == static_cast<int>(SimdLevel::Avx512);
+#endif
+}
+// Whether a looked-up problem takes the gathered rules (else the scalar lookup's).
+inline bool band_gather_rules(int level, bool linear, bool path, long long mn) noexcept {
+    return band_gathers(level) && !(linear && path && mn < kBandGatherLinearFrom);
+}
+inline int band_lookup_pct(int level, bool linear, bool path, long long mn) noexcept {
+    if (!band_gather_rules(level, linear, path, mn)) return kBandLookupPctOfMax;
+    if (path) return kBandGatherPathPctOfMax;
+    return (!linear && mn >= kBandGatherAffineLong) ? kBandGatherAffineLongPctOfMax : kBandGatherScorePctOfMax;
+}
 // ... and for affine integer problems under kBandAffineIntLong residues this share: there
 // the full fill runs in int16 lanes itself (the half-width narrowing) and the affine band
 // cell costs about its cell (nighthaven AVX2, DNA int32 affine score, band / full: L300
@@ -1961,8 +2005,46 @@ inline size_t inter_group_tiles(size_t n_elig, size_t W) noexcept {
 // gathers (the InterScoreGatherCells override applies), up to 8 it blends on masks and
 // loses to the own fill from a length of its own, per mode.  Hard fills are not gated
 // by this: there the shared fill replaces the own LINEAR fill, gated by inter_linear_cap.
+// SHORT A against long B, alphabets <= 8, score only, LINEAR LOCAL (a primer, an adapter
+// or a miRNA scanned along a transcript with match / mismatch / gap scores): the cell caps
+// below were measured on pairs about as long as wide, and a pair of few rows is another
+// problem -- its own fill (the per-pair int8 tier, BatchEngine::int8_own_, or the narrowed
+// own kernel past int16's cap) pays a profile and a setup per pair for a handful of rows,
+// the shared kernel nothing.  nighthaven (AVX2), DNA m x L, L = 1000 / 2000 / 5000, 40 M-cell
+// calls, 1 and 6 threads, int16 lanes shared (an int16 batch, and the narrow groups of
+// int32, float32 and double batches with integral parameters) / the route before:
+//   22 rows 2.1-2.2 / 1.6-1.9 / 1.5-1.9, 32 rows 1.7-1.8 / 1.3-1.5 / 1.4-1.5, 48 rows
+//   1.4-1.5 / 1.1-1.3 / 1.0-1.2, 64 rows 1.2-1.3 / 1.05 / 0.86-0.97, 100 rows 1.04 / 0.93 /
+//   0.66-0.86.
+// So up to kScoreShortRowsLinear rows such a group shares whatever its cells, and is not
+// handed to the int8 tier.  AVX2 only (unmeasured elsewhere).  An inter_score_small_cells
+// override still decides alone.
+// NOT extended to the other cases the same sweep showed, each tried and withdrawn:
+//   Global / Glocal on the same rule: int64 (its groups are int32 lanes under int32's cap)
+//   gained 2.0-2.9 linear Global and 1.15-1.45 affine at 22-32 rows, but int32 affine lost
+//   0.72-0.84 at L2000 (int32 lanes against the narrowed saturating own fill), int64 linear
+//   glocal 0.65-0.84, and floating lanes (non-integral parameters) 0.68-0.84 linear.
+//   affine Local: the int8 tier wins (0.3-0.7) but for 22 x 1000 (1.12-1.16).
+// Still open there (TODO.md): float32 affine Global with non-integral parameters past its
+// 220000-cell cap on wide shapes (48-100 x 5000: own 2058-2271 Mcell/s, shared 4190-4364;
+// the own Global kernel's lazy-F crosses every lane on a row far right of the diagonal),
+// which the gate cannot tell from integral parameters, whose own route is the faster one.
+inline constexpr int kScoreShortRowsLinear = 48;
+inline bool score_short_rows_level(int level) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    (void)level;
+    return false;
+#else
+    return level == static_cast<int>(SimdLevel::Avx2);
+#endif
+}
+template <class T>
+inline bool score_short_rows(int M, bool affine, bool local, int level) noexcept {
+    return local && !affine && sizeof(T) == 2 && M <= kScoreShortRowsLinear && score_short_rows_level(level);
+}
 template <class T>
 inline bool inter_score_ok(size_t nalpha, int M, int n, bool affine, bool local, bool single, int level) noexcept {
+    if (nalpha <= 8 && gate_override(Gate::InterScoreSmallCells) < 0 && score_short_rows<T>(M, affine, local, level)) return true;
     const GateTypeCaps& c = gate_caps(level).of<T>();
     const uint32_t aff = local ? (single ? c.score_affine_1 : c.score_affine)
                                : (single ? c.score_affine_g1 : c.score_affine_g);

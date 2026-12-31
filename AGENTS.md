@@ -3329,11 +3329,37 @@ now does too: "Double at long lengths is DENORMAL-bound", in "The soft path").
    `..._fits_...`: three calls at 8 threads and three at 1, bit-equal within each thread count and
    within float32 tolerance across them (the shared fill's byte budget is larger at one
    thread, `inter_pair_fits`, so the route, not the sums, may differ by thread count); the all-refusing
-   batch bit-equal to `soft_precision="double"`). The marks are cleared by `set_params`,
-   `soft_temperature` and `soft_precision`. The streaming `align()` has nothing stored
-   between calls: each pair tries float32 each call. What is left: a training loop calls
-   `set_params` every step, which clears the marks, so an all-refusing batch pays one
-   float32 attempt per PAIR per step (`TODO.md`).
+   batch bit-equal to `soft_precision="double"`). The marks are cleared by
+   `soft_temperature` and `soft_precision`; `set_params` cleared them too until 2026-12-31
+   and now backs them off (item 7). The streaming `align()` has nothing stored between
+   calls: each pair tries float32 each call.
+7. **A refusal is backed off across `set_params`, and a refused attempt stops early
+   (branch `perf/soft-f32-marks`, 2026-12-31).** A training loop calls `set_params` every
+   step, which cleared the marks, so a batch whose pairs refuse float32 paid a failed
+   attempt per pair per step -- and the attempt was dearer than the double pass it
+   precedes, because a refused pair ran its whole backward pass with the exact recount
+   (`sp_count_*`) on every row once over the count budget. nighthaven (AVX2), protein,
+   cheap linear gaps (BLOSUM62 x 0.3, extend 0.3: diffuse pairs), a 64-step loop of
+   `set_params` + `score_and_grad`, float32 class / the same class at
+   `soft_precision="double"`: L1000 linear 2.28-2.30 (1 thread) / 2.02-2.10 (6), L2000
+   1.49 / 1.35, L500 1.40 / 1.59, affine L1000 (x 0.1) 2.10 / 1.83. Two changes:
+   - **Early exit** (`soft_kernel_impl.inl`, float32 only): the bound only grows, so the
+     backward pass returns at the row where it passes the tolerance. The first step after
+     new params: L1000 linear 2.31 -> 1.36, affine 2.09 -> 1.41, L500 1.39 -> 1.13.
+   - **Backoff** (`BatchEngine::f32_backoff_`, `f32_back_`: one byte a pair, allocated
+     when a pair first refuses): a pair refused at a trial keeps its mark through the next
+     2^fails - 1 calls of `set_params` (1, 3, 7, 15, 31), is tried again under the params
+     after those, and forgets its history the first time float32 holds. The same loop:
+     1.03-1.06 (1 thread), 1.02-1.08 (6 threads) of the double batch; a batch that fits
+     float32 is unchanged (0.62-0.77). Deterministic as before: a pair's precision depends
+     on its own data and the call history. What changes for a user: after parameters move
+     from refusing to fitting, a pair runs up to 31 more steps in double (the more
+     accurate pass) before float32 returns. `NWGRAD_SOFT_F32_BACKOFF=0` forgets at every
+     `set_params` as before (the A/B switch). Test:
+     `test_soft_float32.py::test_refusal_backoff_across_set_params` (the schedule read
+     off the bits: a marked pair's result is the double batch's exactly).
+   Not done: the inter-pair soft pass has no early exit (a lane cannot leave its group),
+   and the streaming `align()` still tries every pair every call.
 
 **Measured** (`tools/bench_soft_f32.py`: float32 / double of the SAME class, one binary,
 control arm 0.95-1.06; `scaled_or_log`; DNA = 22 x 50 miRNA-like pairs, DiscrimAlign's
@@ -3628,6 +3654,97 @@ with stored paths), branch / main at L60 / L100 / L200 / L400 / L1000: int32 Glo
 0.63 / 0.75 / 1.00, Local 0.99 / 0.88 / 0.71 / 0.71 / 1.00; linear int32 / int64 0.99-1.01;
 gate off 0.99-1.01 in every cell.  Without stored paths (5 rounds): 0.59-0.84 Global,
 0.71-0.97 Local.  AVX-512, NEON and the targets' sse4 (skynet / wloczykij): not yet timed.
+
+### Short A against long B: linear Local score-only groups stay shared (branch `perf/short-rows`, 2026-12-30)
+
+**Found** by a sweep of the shape the gate sweeps never ran: m x L DNA pairs with m = 22 ..
+250 rows and L = 1000 / 2000 / 5000 columns, score only (`tools/gate_sweep_dna.py` with an
+`s<m>` shape, 40 M-cell calls, arms shared / own / default interleaved; nighthaven, AVX2,
+1 and 6 threads).  The cell caps of `inter_score_ok` were measured on pairs about as long
+as wide; a pair of few rows is another problem: its own fill pays a profile and a setup per
+pair for a handful of rows, the shared kernel nothing.  Most routes were right already
+(median default / best 1.000 over 288 cells at 22 rows).  The one family that was not:
+
+**Linear Local on int16 lanes** -- an int16 batch, and the narrow groups of int32, float32
+and double batches with integral parameters (+1 / -1 / gap 1: a primer, an adapter or a
+miRNA scanned along a transcript).  Two gates sent it to own fills: `int8_own_` (a group
+of rows of >= 32 int8 segments goes to the per-pair int8 tier: L >= 1024 at AVX2), and
+int16's 41000-cell Local cap (22 x 2000 is 46000).  Shared int16 kernel 15400 Mcell/s at 22
+x 1000 against 7400 for the int8 tier and 9900 for the own kernel without it.
+
+**The rule** (`score_short_rows`, `kScoreShortRowsLinear` = 48, simd_levels.hpp): a linear
+Local group of at most 48 rows on int16 lanes shares whatever its cells
+(`inter_score_ok<int16_t>`), and `int8_own_` leaves a linear group of at most 48 rows
+alone (int16 and int32 batches; int64, whose groups are int32 lanes, keeps the tier:
+0.7-1.17).  AVX2 only.  An `inter_score_small_cells` override still decides alone.
+New default / old default, 1 thread | 6 threads, L1000 / L2000 / L5000:
+
+| rows | int16 | int32 | float32, double (integral parameters) |
+|---|---|---|---|
+| 22 | 2.13 1.73 1.45 \| 2.09 1.92 1.87 | 2.22 1.82 1.73 \| 2.17 1.90 1.85 | 1.00 1.66-1.71 1.55-1.76 \| 1.00 1.84-1.91 1.79-1.84 |
+| 32 | 1.80 1.34 1.50 \| 1.74 1.51 1.39 | 1.68 1.49 1.36 \| 1.74 1.58 1.45 | 1.0 1.38-1.51 1.35-1.38 \| 1.0 1.47-1.52 1.39-1.42 |
+| 48 | 1.47 1.08 1.04 \| 1.41 1.21 1.15 | 1.43 1.26 1.17 \| 1.40 1.23 1.15 | 1.34-1.41 1.17-1.21 1.06-1.15 \| 1.37-1.40 1.19-1.22 1.15-1.19 |
+
+(float32 / double at L1000 were under the cap already.)  The 900 other cells of the sweep
+(Global, Glocal, affine, 64 and 100 rows, int64, non-integral parameters): median 1.000, 13
+below 0.93 and 14 above 1.07, the six-thread noise of unchanged routes.  Shorter B (L200-
+L700, where the caps shared and the tier did not run): 0.94-1.07, median 1.001.
+
+**Tried on the same rule and withdrawn** (the first cut exempted Global / Glocal too):
+int64 gained 2.0-2.9 linear Global and 1.15-1.45 affine Global at 22-32 rows (its groups
+are int32 lanes under int32's 14000-cell cap, and its own linear Global fill runs 2850
+Mcell/s on these shapes), but int32 affine lost 0.72-0.84 at L2000 (past int16's quarter
+rule its groups are int32 lanes, slower than the narrowed saturating own fill), int64
+linear glocal 0.65-0.84 and floating lanes (non-integral parameters) 0.68-0.84 linear.  The
+gate has one cap instance per LANE type and no mode beyond local / not, so the int64
+cases cannot be told from int32's own-lane groups, nor glocal from global.
+
+**Holes the sweep found and this does not close** (TODO.md):
+- float32, non-integral parameters, affine Global, past the 220000-cell cap on wide shapes:
+  48-100 x 5000 runs own at 2058-2271 Mcell/s where the shared kernel runs 4190-4364
+  (2.0x).  The own Global kernel's lazy-F crosses every lane on a row that lies far right
+  of the diagonal.  The gate cannot tell these from integral parameters, whose own route
+  (narrowed, 5560) is the faster one.
+- float32 Glocal with non-integral parameters takes Global's caps, and its crossover runs
+  the other way: own wins at L1000 (affine 5029-6056 against 4023-4781 shared, linear
+  5512-6630 against 4219-4949: default shared, 1.25-1.35x lost), shared wins affine at
+  L5000 from 48 rows (3876-4148 against 3241-3329: default own, 1.2x lost).
+- int32 affine Global at L5000 (past int16's quarter rule): int32-lane groups 6910 against
+  the own fill's 5560 (1.11-1.44x), capped out at 8000 cells; at L2000 the own fill wins.
+- affine Local at 100-150 rows x L1000: shared 1.13-1.16 (int16, int32, float32, double).
+
+**Hard gradients and paths on the same shapes: swept, nothing changed.**  DNA m x L, m = 22 /
+48 (L100-L2000) and 22 / 48 / 100 / 200 (L2000-L10000), int16 / int32 / float32 (integral
+and non-integral parameters), three modes, both gap models, arms default / own
+(`fill="striped"`) / shared (`inter_group_bytes` off), 1 and 6 threads and part of a
+12-thread run, 2666 cells, scores equal in all.  To L2000: median default / best 1.000, 39 of 1440 cells over 1.10, all
+at one shape each (48 x 1000 affine Global at 1 thread, 48 x 2000 linear at 6: the byte
+budget's edge).  What the wide shapes look like, for whoever tunes this next:
+- **Linear, one thread** (shared / own; integral parameters): L2000 1.7-2.5 at 22-200
+  rows; L5000 a tie for int16 and float32, 1.3-1.8 for int32 at 22-100 rows and 0.66-0.83
+  at 200; L10000 1.5-3.2 at 22-100 rows, 1.8-2.0 at 200.  Non-integral float32 1.1-1.8.
+  The one-thread budget (`group_small_kb_1`, 16 MiB, from L x L sweeps) lets the default
+  take it to 48 x 10000; it misses at 100 x 10000 (int32 2.7-3.1x, float32 2.3-2.7x lost)
+  and 200 x 10000 (1.8-2.0x).
+- **Linear, 6 threads:** shared wins at 22 x 2000 (1.8-2.5; taken) and, for hard gradients,
+  48 x 2000 (1.1-2.2; not taken; paths 0.9-1.1).  From 100 rows it collapses (0.25-0.5: W
+  pairs' tables against six cores' memory), and at L5000-L10000 int32 reads 0.13-0.77; the
+  budget sends all of those to own fills, rightly.  12 threads (22 rows only were run): the
+  default is own; shared / own 0.5-0.8 but for hard Global int16 / int32 at 22 x 2000 (1.6-1.9).
+- **Affine, integral parameters: a tie** (0.97-1.03 at one thread, 0.87-1.16 at six) at
+  every shape to 200 x 5000; at L10000 the own fill wins from 48 rows (0.56-0.64 at one
+  thread, 0.11-0.14 at six), taken.
+- **Affine, non-integral float32, one thread:** shared 1.3-2.2x at 22-48 x 2000, 22 x 5000
+  and 100 x 2000; own 1.2-4x from 48 x 5000 (Local / Glocal) and 100 x 5000.  The default
+  follows but for 100 x 2000 (runs own: 1.3-1.7x lost) and 48 x 5000 Global (own: 1.18x).
+  Six threads: own everywhere (0.05-0.6), taken.
+
+**Checks.** `tests/Python/test_short_rows.py` (every type, gap model and mode at 22 / 48 /
+49 / 100 rows, integral and non-integral parameters, 1 and 3 threads, an underfilled group:
+the compiled route's scores equal the own fills' bit for bit; every level against
+scalar_fallback): 124 passed.  The sweeps compare every arm's scores: equal in all 2160
+configurations.  nighthaven suite 8821 passed.  The rule is AVX2-gated code: NEON, AVX-512
+and SSE4 run what they ran.
 
 ### The gates after 0.8.0: stale int16 budgets, serial groups, the Scores fill (branch `perf/gates-catchup`, 2026-12-16)
 
@@ -6742,7 +6859,7 @@ AVX-512 runs); a batch's float32
 score-only pairs under the inter-pair score kernel never reach the tier (L500-L1000
 affine float32: the shared kernel takes them first); splitting-Hirschberg paths; Local
 and the semi-global ends; a narrower code table (two bits a cell) for paths with many
-workers; the looked-up scores (protein) want a gather.
+workers.  (The looked-up scores' gather: done, "The band's looked-up scores, gathered" below.)
 
 ### The unit-cost tier: bit-parallel edit distance (branch `perf/bitpar-unit`, 2026-12-24)
 
@@ -7859,6 +7976,135 @@ own batches (hard, integer score-only, banded, streaming) get a lone caller's re
 six threads sharing one batch and one streaming batch do too (the queue, and the readers'
 wait); `align()` while another thread rewrites the caller's lists and params; exceptions
 come back and the batch works after; the switch.
+
+### The band's looked-up scores, gathered (branch `perf/band-gather`, 2026-12-31)
+
+**Why.** With more than 8 letters or a general matrix (`BandJob::sub` 0: protein) the band
+kernel looked each cell's score up in scalar code: three loads and a store a cell beside
+~0.2 cycles for the rest of it, 3-5x a compared cell.  The budget rules answered that by
+keeping protein off the band almost entirely (40 % of the budget, a probe of at most a
+quarter of that: an L1000 pair's probe alone is 7 % of the table).
+
+**What.** At AVX2 and AVX-512 (`NWGRAD_BAND_GATHER`, band_kernel_impl.inl) the row's scores
+come from `band_gather_scores<T>`: `vpgatherdd` / `vpgatherqq` from the block re-laid behind
+the rows in `job.scratch` at a power-of-two row stride (index `(a << sh) | b`; 4-byte
+entries for 2- and 4-byte lanes, 8-byte for 8-byte ones), 16 / 8 / 4 cells a step, the
+tail scalar from the same table.  Values are loaded, never computed: bit-identical.  SSE
+and NEON keep the scalar lookup (no gather).
+
+**The cell.** nighthaven AVX2, band forced, gather / scalar lookup, protein BLOSUM62 (11/1
+and 0/4), int32 and float32 alike, 1 thread: L1000 at 9-26 % of the table 1.07-1.45, L3000
+1.25-1.67; L500 0.91-1.16 (0.91-0.98 under 20 % of the table: rows of ~50 slots, mostly
+tail and setup).  It is still ~2x a compared cell.
+
+**The budget, re-set for a gathered level** (`band_lookup_pct`, `band_gather_rules`,
+simd_levels.hpp; the numbers are in the comment there).  Paths get 50 % of `band_max_pct`
+(25 % of the table), scores 40 % (20 %), affine scores from 2500 residues 52 % (26 %: a
+first cut at 35 % lost 0.90 at 29 % of the table with 6 threads), and the probe may cost
+half the budget, as for compared scores.  Linear paths under 600 residues keep the scalar
+rules (off, in effect): L500 read 0.88-1.06.  Measured under the policy with 40 M-cell
+calls (`p_pband3.py`-style: pairs with d % substitutions and d/3 % indels, traceback
+`auto`, old and new builds interleaved, 1 and 6 threads; new / main, cells where every
+pair was proved):
+
+| | L700 | L1000 | L1500 | L3000 |
+|---|---|---|---|---|
+| affine path, 2 % / 3.5 % | 1.76-1.79 / 1.49-1.53 | 2.09-2.13 / 1.58-1.61 | 1.84-1.86 / 1.45-1.51 | 1.25-1.34 / 3.4-5.9 |
+| linear path, 2 % / 5 % / 7 % | 1.72-1.76 / 1.85-1.89 / 1.80-1.82 | 2.4-2.6 / 2.2-2.4 / 1.9-2.0 | 3.6-4.7 / 3.1-4.1 / 2.5-3.3 | 1.3-1.4 / 3.6-4.5 / 2.8-3.5 |
+| affine score, 2 % (L3000: 2 / 3.5 / 5 %) | 1.3-1.4 | 1.8-1.9 | 1.4-1.5 | 1.3-1.4 / 1.6-1.8 / 1.4-1.6 |
+| linear score, 2 % / 3.5 % / 5 % | 1.57 / 1.77 / 1.40-1.45 | 2.5-2.7 / 2.3-2.9 / 1.8-2.0 | 2.5-2.6 / 2.6-3.0 / 1.5-1.9 | 1.4-1.6 / 1.6-1.9 / 1.4-1.5 |
+
+(L3000 at 2 % the old policy took too: that column's first numbers are the gather alone.)
+Linear paths reach 10 % divergence at L3000 (2.2-2.8) and L1500 (1.4-2.3).  L500: affine
+paths 2 % 1.43-1.48, nothing else taken.  Past the budget nothing changes (1.00).
+**Where it does not pay:** a batch whose pairs straddle the budget (some proved, the rest
+declined after their probe): affine paths L1500 5 % 0.93-1.05 (9-14 of ~20 proved), linear
+scores L1000 7 % 0.95-1.03, affine scores L700-L1500 3.5 % at 6 threads 0.97-1.07.
+
+**A trap in reading these cells.** Protein L500 paths at one thread are TWO-STATE on
+nighthaven, in main and with the band off alike: int32 affine 4130-4270 or 3450-3550
+Mcell/s, linear 7250-7950 or 6280-6320.  The state is mostly a launch's (10 launches of 8
+batch objects each: affine 4 slow, 4 fast, 2 changing once between objects; linear 4 slow),
+and the first A/B of this branch read those cells 0.77-0.87 on that coin alone.  Counters
+(`perf stat`, whole launches): instructions equal to four digits (2.104 G affine, 1.863 G
+linear), cycles 0.84-0.86 G fast against 0.955-0.968 G slow, `mem_load_retired.l1_miss`
+0.008 G against 0.015 G (linear 0.007 / 0.009), L2 misses equal, no L3 misses, no page
+walks.  So it is L1 conflicts, not routing and not the L2.  The reading, unproved: the
+narrowed (int16) fill of a 500-residue protein pair sits at the 48 KB L1D's capacity --
+the profile is 24 rows of exactly 1 KB (31 segments of 16 lanes: six lines in every set
+whatever its address), the Pointers kernel's block twelve rows of 17-25 lines (three to
+four a set), then the code row, the sequence codes and the stack on a 12-way cache -- so
+whether a set overflows depends on where the launch put the small things.  L600 read one
+speed in two launches (3880-3925), L400 3705-3900 with two objects at 4908.
+`NWGRAD_TABLE_SPREAD=1` does not settle it (linear: one launch 7850, one 6320).  Explicit
+`traceback="pointers"` read 3545-3590 and `"grid"` 3480-3590 in two launches each, the
+slow state's speed.  Not fixed: a layout change would move the edge to another length;
+the cure is a smaller working set (fewer block rows for int16, or the profile's unused
+letters left out), unattempted.  Compare builds on these lengths over many launches.
+
+**Checks.** nighthaven (AVX2): suite 8669 passed, `test_adaptive_band.py` 306 passed (its
+row-width test now has protein rows: every row width from one vector to several, every
+type, integral and rounding parameters, scores, paths and gradients against the band off),
+`fuzz_band.py 400` at avx2 / sse4 / sse2: 0 differ (2545 of 3267 tried were proved).  x86
+and aarch64 syntax builds.  **Not run: the AVX-512 form** (solace is away; CI's runners
+sometimes have it) **and its budget is AVX2's, unmeasured there.**  NEON has no gather:
+a per-letter profile for protein rows would be the equivalent, untried.
+
+### Loose ends of 2026-12-30: a two-state cell, sixteen lanes, protein score caps
+
+**The two-state six-thread cell on nighthaven, unresolved.**
+
+Fixture: 12 protein pairs L3000, BLOSUM62 0/4 linear Local, int32, keep_paths, 6 threads
+(`p_state3.py 6 12`). The kernel is `grid_linear_fwd_int<int, Local, ., Best>`.
+
+Observed: within one process the call runs at 26.4k Mcell/s (wall 3.93 ms) or 22.0k
+(4.75 ms), switching in blocks of tens of calls, mostly fast -> slow. In the slow state
+every worker still finishes its two pairs in 3.95 ms; the CALLING thread takes 4.75 ms
+(`/proc/self/task/*/schedstat`), and the call waits for it. perf: that thread has 16.9 %
+of all samples in the kernel against 14.3 % a worker; same instruction count (11.6 G/s),
+IPC 2.91 against 3.3-3.5, `exe_activity.bound_on_loads` 41 per 1k instructions against
+13-20, and FEWER L1 misses (3.9 against 11-17 per 1k), fewer 4K-alias events, equal
+split loads / stores, branch misses, machine clears. Frequency 4.07 GHz in both states.
+
+Ruled out, each by measurement:
+- the pool: `NWGRAD_THREAD_POOL=0` (threads spawned per call) shows both states;
+- the Work buffers: with the sticky lease (each thread keeps its own Work) the state still
+  flips; all the kernel's vectors are 64-byte aligned already;
+- the profile rows aliasing the rolling rows: an experimental build sliding the profile
+  through all 64 cache lines of its page, and with a 4 KiB row stride: 5060-5230 Mcell/s at
+  one thread everywhere (branch `exp/gprof-shift`, local, not for merge);
+- the main thread's stack position: 64 positions over a page under `setarch -R`, one
+  thread: no dip;
+- the pairs: each alone at one thread 1.659-1.675 ms;
+- foreign load: per-CPU utilisation and `ps -eL` show only our six threads, on six cores;
+- page faults / system time: 0 per call;
+- package power limit: 71-74 W throughout, PL1 65 W / PL2 93 W, tau 28 s; no step.
+One thread never shows it (24 launches, 5041-5226 Mcell/s).
+
+Correlations seen, not explained: the state often changes when the calling thread
+migrates between the two hyperthreads of its core (fast on cpu8 / cpu10, slow on cpu9 /
+cpu11 in five of seven observations); pinned to one CPU a core (`taskset -c
+0,2,4,6,8,10`) the first eight launches were all slow, later ones mixed.
+
+Consequence for benchmarking: six-thread cells of this kernel on nighthaven are two-state
+at 1.20x whatever the build. Compare builds with interleaved arms and several launches,
+and read the per-ten-call series, not one best-of-five.
+The wloczykij 32-thread swings of the same family of cells (protein L300 linear Global
+paths) may be the same thing; unchecked.
+
+**Sixteen lanes a multi-pair pass: no gain.**
+
+`bitpar_multi_vec<3>` / `<4>` at AVX2 (branch `perf/bitpar-lanes`, local): 16 against 8
+lanes a pass, L24-L128, paths and scores, 1 and 6 threads: 0.96-1.02 (paths 0.96-0.98
+from L80). Dropped.
+
+**Protein score-only caps on AVX2 re-checked.**
+
+`p_psc.py`, 40-80 M-cell calls, shared / own / default interleaved, int16 / int32 / float32
+/ double (all run the same narrowed kernel: equal speeds), affine: crossover at L100 at 1
+and 6 threads (shared / own L80 1.08-1.17, L100 0.99-1.07, L120 0.92-1.01), default / best
+0.97-1.01 everywhere. Linear: default / best 0.94-0.97 at L60 (+-10 % lengths straddle the
+3800-cell cap), 1.00 elsewhere. Unchanged.
 
 ### Python bindings (`py_exports.cpp`)
 

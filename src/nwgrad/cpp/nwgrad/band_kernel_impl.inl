@@ -191,6 +191,54 @@ template <class T, int W, bool NT>
     store_codes<T, W>(c, dst);
 }
 
+// Sub 0's scores, gathered (AVX2 and up).  The scalar lookup costs three loads and a store
+// a cell against ~0.2 cycles for the rest of the cell, so it was the looked-up band's cost
+// (protein: 3-5x a compared cell).  `tab` is the block re-laid at a power-of-two row
+// stride (index (a << sh) | b) in 4-byte entries for 2- and 4-byte lanes and 8-byte
+// entries for 8-byte ones; 16 / 8 / 4 cells a step, the tail scalar from the same table.
+// Values are loaded, never computed: bit-identical.
+#if defined(__AVX2__)
+#define NWGRAD_BAND_GATHER 1
+template <class T>
+[[gnu::always_inline]] static inline void band_gather_scores(T* dst, const unsigned char* a, const unsigned char* b,
+                                                             int cnt, const unsigned char* tab, int sh) {
+    const __m128i vsh = _mm_cvtsi32_si128(sh);
+    const auto idx8 = [&](int e) {
+        const __m256i ia = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(a + e)));
+        const __m256i ib = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(b + e)));
+        return _mm256_or_si256(_mm256_sll_epi32(ia, vsh), ib);
+    };
+    int e = 0;
+    if constexpr (sizeof(T) == 2) {
+        const int* t32 = reinterpret_cast<const int*>(tab);
+        for (; e + 16 <= cnt; e += 16) {
+            const __m256i g0 = _mm256_i32gather_epi32(t32, idx8(e), 4);
+            const __m256i g1 = _mm256_i32gather_epi32(t32, idx8(e + 8), 4);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + e),
+                                _mm256_permute4x64_epi64(_mm256_packs_epi32(g0, g1), 0xD8));
+        }
+        for (; e < cnt; ++e) {
+            int v; std::memcpy(&v, tab + 4 * ((static_cast<std::size_t>(a[e]) << sh) | b[e]), 4);
+            dst[e] = static_cast<T>(v);
+        }
+    } else if constexpr (sizeof(T) == 4) {
+        const int* t32 = reinterpret_cast<const int*>(tab);
+        for (; e + 8 <= cnt; e += 8)
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + e), _mm256_i32gather_epi32(t32, idx8(e), 4));
+        for (; e < cnt; ++e) std::memcpy(dst + e, tab + 4 * ((static_cast<std::size_t>(a[e]) << sh) | b[e]), 4);
+    } else {
+        const long long* t64 = reinterpret_cast<const long long*>(tab);
+        for (; e + 4 <= cnt; e += 4) {
+            int a4, b4; std::memcpy(&a4, a + e, 4); std::memcpy(&b4, b + e, 4);
+            const __m128i ix = _mm_or_si128(_mm_sll_epi32(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(a4)), vsh),
+                                            _mm_cvtepu8_epi32(_mm_cvtsi32_si128(b4)));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + e), _mm256_i32gather_epi64(t64, ix, 8));
+        }
+        for (; e < cnt; ++e) std::memcpy(dst + e, tab + 8 * ((static_cast<std::size_t>(a[e]) << sh) | b[e]), 8);
+    }
+}
+#endif
+
 template <class T, bool Linear, bool Codes, int Sub, bool Sat, bool NT = false>
 static void band_antidiag(BandJob<T>& job) {
     using V = stdx::native_simd<T>;
@@ -205,7 +253,17 @@ static void band_antidiag(BandJob<T>& job) {
     constexpr int kTables = Linear ? 1 : 3;
     const std::size_t need = rowsz * (3 * kTables + 1) + 2 * W;
     std::vector<T>& sc = *job.scratch;
-    if (sc.size() < need) sc.resize(need);
+    // (Sub 0 with the gather: its table behind the rows, in T units)
+    [[maybe_unused]] int gsh = 0;
+    [[maybe_unused]] std::size_t gelems = 0;
+#ifdef NWGRAD_BAND_GATHER
+    if constexpr (Sub == 0) {
+        while ((std::size_t(1) << gsh) < static_cast<std::size_t>(job.nalpha)) ++gsh;
+        const std::size_t ebytes = sizeof(T) == 8 ? 8 : 4;
+        gelems = ((static_cast<std::size_t>(job.nalpha) << gsh) * ebytes + sizeof(T) - 1) / sizeof(T) + 64;
+    }
+#endif
+    if (sc.size() < need + gelems) sc.resize(need + gelems);
     std::fill(sc.begin(), sc.begin() + static_cast<std::ptrdiff_t>(rowsz * 3 * kTables), NINF);
     // The looked-up scores start at zero: the vector loop reads up to W - 1 slots past a
     // run, and the scratch is reused -- a stale sentinel there (an earlier problem's table
@@ -219,6 +277,20 @@ static void band_antidiag(BandJob<T>& job) {
         for (int tb = 0; tb < kTables; ++tb)
             g[q][tb] = base + rowsz * static_cast<std::size_t>(q * kTables + tb);
     T* sbuf = base + rowsz * static_cast<std::size_t>(3 * kTables);
+#ifdef NWGRAD_BAND_GATHER
+    [[maybe_unused]] unsigned char* gtab = nullptr;
+    if constexpr (Sub == 0) {
+        gtab = reinterpret_cast<unsigned char*>(sc.data() + need);
+        const std::size_t na = static_cast<std::size_t>(job.nalpha);
+        for (std::size_t c = 0; c < na; ++c)
+            for (std::size_t d = 0; d < na; ++d) {
+                const T v = job.blk[c * na + d];
+                unsigned char* at = gtab + (sizeof(T) == 8 ? 8 : 4) * ((c << gsh) | d);
+                if constexpr (sizeof(T) == 2) { const int w = static_cast<int>(v); std::memcpy(at, &w, 4); }
+                else std::memcpy(at, &v, sizeof(T));
+            }
+    }
+#endif
 
     const T go_a = job.go_a, ge_a = job.ge_a, go_b = job.go_b, ge_b = job.ge_b;
     const V vgoA(go_a), vgeA(ge_a), vgoB(go_b), vgeB(ge_b);
@@ -226,8 +298,8 @@ static void band_antidiag(BandJob<T>& job) {
     [[maybe_unused]] const V vzero(T(0)), vone(T(1)), vtwo(T(2)), v4(T(4)), v8(T(8)), v16(T(16)), v32(T(32));
     const unsigned char* ar = job.ar;
     const unsigned char* bb = job.b;
-    const T* blk = job.blk;
-    const std::size_t nalpha = static_cast<std::size_t>(job.nalpha);
+    [[maybe_unused]] const T* blk = job.blk;
+    [[maybe_unused]] const std::size_t nalpha = static_cast<std::size_t>(job.nalpha);
     // Sub 2: one profile row per letter of A (job.prof, row k for code job.prof_code[k]).
     [[maybe_unused]] const T* prof = job.prof;
     [[maybe_unused]] const std::size_t pstride = job.prof_stride;
@@ -304,8 +376,12 @@ static void band_antidiag(BandJob<T>& job) {
         const unsigned char* brow = bb + (j0 - 1);           // code of b_j at brow[e]
         unsigned char* crow = Codes ? job.codes + static_cast<std::size_t>(t) * job.cstride : nullptr;
         if constexpr (Sub == 0) {
+#ifdef NWGRAD_BAND_GATHER
+            if (eh >= el) band_gather_scores<T>(sbuf + el, arow + el, brow + el, eh - el + 1, gtab, gsh);
+#else
             for (int e = el; e <= eh; ++e)
                 sbuf[e] = blk[static_cast<std::size_t>(arow[e]) * nalpha + brow[e]];
+#endif
         }
         // Vectors kb .. ke of the grid hold the row's cells el .. eh.
         const int kb_row = el / W, ke = eh / W;

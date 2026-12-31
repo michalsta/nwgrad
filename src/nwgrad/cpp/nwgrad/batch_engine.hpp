@@ -695,6 +695,7 @@ public:
                 "\" -> \"" + params.matrix.alphabet().symbols() + "\"); construct new pairs instead");
         check_sets_(params);
         params_ = own_params_(params);
+        if (soft_f32_() && soft_f32_backoff_on()) { f32_backoff_(); return; }
         for (auto& f : flags_) f &= static_cast<uint8_t>(~(kScore | kGrad | kStored | kF32Refused));
     }
 
@@ -1426,6 +1427,43 @@ private:
     };
     void forget_f32_refusals_() noexcept {
         for (auto& f : flags_) f &= static_cast<uint8_t>(~kF32Refused);
+        f32_back_.clear();
+    }
+    // set_params() of a float32 soft batch: clears what a params change invalidates, but a
+    // pair's float32 refusal is BACKED OFF, not forgotten.  New params usually refuse the
+    // same pairs (the bound is about how diffuse the pair's mass is), and a refused attempt
+    // costs a good part of a pass: a training loop over a refusing batch paid it for every
+    // pair at every step, 1.3-2.3x the double batch's step (nighthaven, protein L500-L2000,
+    // cheap linear gaps).  Per pair, f32_back_[i] = fails << 5 | rem: a pair refused at a
+    // trial keeps its mark through the next 2^fails - 1 calls of set_params() (1, 3, 7, 15,
+    // 31), is tried again under the params after those, and forgets its history the first
+    // time float32 holds.  Deterministic: a pair's precision depends on its own data and the
+    // call history only.  Results under the mark are the double pass's.
+    void f32_backoff_() {
+        const uint8_t drop = static_cast<uint8_t>(~(kScore | kGrad | kStored));
+        if (f32_back_.empty()) {
+            bool any = false;
+            for (const uint8_t f : flags_) any |= (f & kF32Refused) != 0;
+            if (!any) { for (auto& f : flags_) f &= drop; return; }
+            f32_back_.assign(flags_.size(), 0);
+        }
+        for (size_t i = 0; i < flags_.size(); ++i) {
+            uint8_t f = flags_[i] & drop;
+            uint8_t& b = f32_back_[i];
+            if (f & kF32Refused) {
+                unsigned fails = b >> 5, rem = b & 31u;
+                if (rem > 0) {
+                    if (--rem == 0) f &= static_cast<uint8_t>(~kF32Refused);   // the next call tries float32
+                } else {                                                       // refused at a trial
+                    if (fails < 5) ++fails;
+                    rem = (1u << fails) - 1;
+                }
+                b = static_cast<uint8_t>(fails << 5 | rem);
+            } else {
+                b = 0;
+            }
+            flags_[i] = f;
+        }
     }
     // A stored pair's forward-backward: float32 unless the pair refused it before
     // (kF32Refused), and a refusal remembered.  Deterministic: the pair's path depends on
@@ -1652,6 +1690,7 @@ private:
     std::vector<int>     guide_;            // pair i: m+1 entries at oa_[i] + i
     std::vector<double>  score_;
     std::vector<uint8_t> flags_;
+    std::vector<uint8_t> f32_back_;   // float32 soft batches: each pair's refusal backoff (f32_backoff_); empty until a pair refuses
     std::shared_ptr<const OwnedParams> params_;
     // The params the PENDING guides belong to, except kLazy ones (the params current at
     // resolution): the params the last full call scored -- score_only_(), or a soft call
@@ -3934,7 +3973,7 @@ private:
             narrow_job_ids_(ids, real, W, L, job);
             if (!inter_score_ok<NI>(alpha_->size(), L.M, L.n, GM == GapModel::Affine, AM == AlignMode::Local,
                                     s_.n_threads == 1, nbackend) ||
-                int8_own_(nbackend, L.nb.data(), static_cast<int>(real), w.full))   // rows the int8 tier takes
+                int8_own_(nbackend, L.nb.data(), static_cast<int>(real), L.M, w.full))   // rows the int8 tier takes
                 return false;
             const size_t sz = static_cast<size_t>(L.n + 1) * W;
             if constexpr (GM == GapModel::Linear) {
@@ -4052,7 +4091,7 @@ private:
                 // (int8_own_: a group of long rows the per-pair int8 tier would take; the
                 // int8 groups' pairs, <= 127 columns, are never that long)
                 if (!inter_score_ok<T>(alpha_->size(), M, n, GM == GapModel::Affine, AM == AlignMode::Local, s_.n_threads == 1, PL.backend) ||
-                    int8_own_(PL.backend, nb.data(), static_cast<int>(real), w.full)) {   // short pairs only
+                    int8_own_(PL.backend, nb.data(), static_cast<int>(real), M, w.full)) {   // short pairs only
                     for (size_t l = 0; l < real; ++l) own(ids[l]);
                     return;
                 }
@@ -4405,12 +4444,20 @@ private:
     // (they are what the shared kernel is for, and an int8 form of it is a separate tier).
     // The test itself is out of line (score8_own in simd_levels.cpp): this TU's inline
     // budget (see Aligner::score_i8_).
+    // Not a linear group of few rows (M: its longest A; score_short_rows, simd_levels.hpp):
+    // there the per-pair tier's profile and setup cost more than its 16-64 cells a step
+    // win back, and the shared kernel is 1.4-2.2x faster (int64, whose groups are int32
+    // lanes, keeps the tier: 0.7-1.17).
     template <class Al>
-    bool int8_own_(int backend, const int* nb, int real, const Al&) const {
+    bool int8_own_(int backend, const int* nb, int real, int M, const Al&) const {
         if constexpr (!nw_is_int<T> || AM != AlignMode::Local) {
-            (void)backend; (void)nb; (void)real; return false;
+            (void)backend; (void)nb; (void)real; (void)M; return false;
         } else {
             if (tracked_ || backend < 0 || !Al::int_narrow_env()) return false;
+            if constexpr (GM == GapModel::Linear && sizeof(T) <= 4) {
+                if (M <= kScoreShortRowsLinear && score_short_rows_level(backend) &&
+                    gate_override(Gate::InterScoreSmallCells) < 0) return false;
+            }
             const auto f = level_kernels(backend).score8_own;
             if (!f) return false;
             const NwIntBound<T>& ib = params_->ib;

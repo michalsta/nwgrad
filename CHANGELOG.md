@@ -247,14 +247,27 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   40 residues on SSE4. Protein Local alignments with paths or gradients keep the shared
   fill further: 1.1-1.2x at 140-160 residues on AVX2 with one thread, 1.2-1.4x at 160-250
   on SSE4.
+- Protein Global alignments of related sequences run on the adaptive band far more often
+  on AVX2 and AVX-512: the band's score lookups are gathered there, and its budget was
+  re-set to match. 700-3000 residues at 2-7 % divergence: paths 1.5-5x, scores 1.3-2.9x
+  (linear gaps gain most). Results are bit for bit the same.
 - Soft batches on AVX2 keep the shared pass further: linear gaps 1.16-1.30x at 160-200
   residues, affine 1.07-1.26x at 230-300 residues with one thread and 1.26x at 140
   (float32) with several.
+- Soft training loops on float32 batches whose pairs do not fit float32 (long pairs with
+  cheap gaps, very low temperatures) no longer pay a failed float32 attempt for every pair
+  at every `set_params()`: a step was 1.4-2.3x the double batch's and is now 1.02-1.08x.
+  A pair that float32 refused is retried after 1, 3, 7, 15, then every 31 parameter
+  updates, and runs in double meanwhile.
 - Paths of unit-cost (edit distance) Global DNA alignments: 1.1-1.15x from 300 residues.
 - Unit-cost (edit distance) Global alignments on AVX2 no longer run 1.37x slower in about
   one process in four: the bit-parallel kernel's state arrays came from malloc at 16-byte
   alignment, and some placements made its 32-byte stores straddle cache lines. They are
   now 64-byte aligned.
+- Scanning a short sequence along long ones (up to 48 residues against 1000 or more, DNA
+  or RNA, linear gaps, Local, score only, integral scores such as +1 / -1) is 1.4-2.2x
+  faster on AVX2 for int16, int32 and, from 2000 columns, float batches: such groups now
+  stay on the shared kernel.
 - Batches of short unit-cost (edit distance) Global pairs: the bit-parallel pass now runs
   several pairs at once in the vector lanes one pair left idle. Paths of 40-100-residue
   pairs 1.4-1.6x on AVX2 (1.1-1.3x at SSE4), 130-200 residues 1.1x; scores of 200-residue

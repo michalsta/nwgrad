@@ -146,25 +146,28 @@ def test_path_and_gradient_match_pointers(dtype, gap, tb, style):
 
 @pytest.mark.parametrize("dtype", list(CLASSES))
 @pytest.mark.parametrize("gap", ["affine", "linear"])
-@pytest.mark.parametrize("style", ["affine", "general", "frac"])
+@pytest.mark.parametrize("style", ["affine", "general", "frac", "protein", "protein_frac"])
 def test_every_row_width(dtype, gap, style):
     """Band rows of every width from one vector to several, either side of each vector
     edge: near-identical pairs whose length difference steps one residue at a time (the
     band's diagonals are [min(0, D) - w, max(0, D) + w]).  The kernel has a form of its own
     for narrow rows (vectors on a fixed grid, the row's ends trimmed inside the first and
     the last), so the ends must land on every lane."""
-    if style == "frac" and not dtype.startswith("float"):
+    if style.endswith("frac") and not dtype.startswith("float"):
         pytest.skip("integral parameters only")
     rng = np.random.default_rng(zlib.crc32(repr((dtype, gap, style)).encode()))
+    # "protein": 20 letters, so the scores are looked up cell by cell (gathered where the
+    # level has a gather: its vector steps and scalar tail must meet every row width too).
+    alpha = AA if style.startswith("protein") else DNA
     A, B = [], []
     for d in range(0, 76):
         for L in (37, 150):
-            a = "".join(rng.choice(list(DNA), L))
-            blk = "".join(rng.choice(list(DNA), d))
+            a = "".join(rng.choice(list(alpha), L))
+            blk = "".join(rng.choice(list(alpha), d))
             cut = int(rng.integers(0, L + 1))
             b = list(a[:cut] + blk + a[cut:])
             for k in rng.integers(0, len(b), 2):
-                b[k] = str(rng.choice(list(DNA)))
+                b[k] = str(rng.choice(list(alpha)))
             b = "".join(b)
             if (d + L) % 2:
                 a, b = b, a         # D < 0 as well
@@ -173,6 +176,10 @@ def test_every_row_width(dtype, gap, style):
     if style == "frac":
         m = np.where(np.eye(4, dtype=bool), 2.25, -3.5)
         p = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet=DNA), 4.1, 0.7, 3.3, 0.9)
+    elif style == "protein":
+        p = nwgrad.AlignParams(BLOSUM62, 11.0, 1.0, 9.0, 2.0)
+    elif style == "protein_frac":
+        p = nwgrad.AlignParams(BLOSUM62, 10.0, 1.0 / 3.0, 9.0, 1.0) * 0.3
     else:
         p = dna_params(style)
     for tb, keep, grad in ((None, False, "none"), ("pointers", True, "hard")):
