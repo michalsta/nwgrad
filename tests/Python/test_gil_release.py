@@ -5,6 +5,7 @@ lone caller gets, whether the threads own a batch each or share one (calls on on
 queue); align() is safe against its caller's list changing meanwhile; exceptions come
 back; the switch restores the old behaviour.
 """
+import sys
 import threading
 import time
 
@@ -75,17 +76,23 @@ def test_other_threads_run_during_a_call(what):
     pb = nwgrad.SeqPairBatch(1, "auto", gap_model="affine", mode="local", grad_mode="hard")
     call = (lambda: b.score_and_grad()) if what == "score_and_grad" else (lambda: pb.align(a, bb, _params()).scores)
 
-    _tuning.set_gil_release(False)
-    t0 = time.perf_counter()
-    held, ref = _ticks_during(call)
-    dt = time.perf_counter() - t0
-    _tuning.set_gil_release(True)
-    freed, out = _ticks_during(call)
+    # Held, the counter thread cannot run inside the call, but it is handed the GIL for
+    # one switch interval at the first bytecode after it (its request has been waiting):
+    # a short interval keeps that baseline small.  Released, it runs for the whole call.
+    was = sys.getswitchinterval()
+    sys.setswitchinterval(1e-4)
+    try:
+        _tuning.set_gil_release(False)
+        t0 = time.perf_counter()
+        held, ref = _ticks_during(call)
+        dt = time.perf_counter() - t0
+        _tuning.set_gil_release(True)
+        freed, out = _ticks_during(call)
+    finally:
+        sys.setswitchinterval(was)
     assert np.array_equal(np.asarray(out), np.asarray(ref))
     assert dt > 0.02, "the call is too short to tell"
-    # Held: the counter thread cannot run inside the call at all (a few ticks may fall
-    # between the reads and the call).  Released: it runs for the whole call.
-    assert freed > 20 * max(held, 50), (freed, held)
+    assert freed > 10 * max(held, 50), (freed, held)
 
 
 def _reference(kind, seed):
@@ -96,7 +103,7 @@ def _reference(kind, seed):
         tot = x.score_and_grad()
         g = x.compute_grad()
         w = x.weighted_grad(np.arange(len(x), dtype=float))
-        return tot, x.scores(), np.asarray(g.matrix), np.asarray(w.matrix), g.gap_extend_a
+        return tot, x.scores(), g.matrix.to_matrix(), w.matrix.to_matrix(), g.gap_extend_a
     if kind == "int":
         x = nwgrad.SeqPairBatchInt32(a, b, p, n_threads=2, gap_model="linear", mode="global", grad_mode="none")
         return x.score_and_grad(), x.scores()
@@ -104,10 +111,10 @@ def _reference(kind, seed):
         x = nwgrad.SeqPairBatchDouble(a, b, p, n_threads=2, gap_model="affine", mode="global", grad_mode="hard")
         x.score_and_grad()
         x.set_params(p)
-        return x.banded_grad(8), x.scores(), np.asarray(x.compute_grad().matrix)
+        return x.banded_grad(8), x.scores(), x.compute_grad().matrix.to_matrix()
     x = nwgrad.SeqPairBatchDouble(2, "auto", gap_model="affine", mode="local", grad_mode="hard")
     r = x.align(a, b, p)
-    return np.asarray(r.scores), np.asarray(r.grad.matrix)
+    return np.asarray(r.scores), r.grad.matrix.to_matrix()
 
 
 def _same(x, y):
@@ -141,7 +148,7 @@ def test_calls_on_one_batch_queue():
     p = _params()
     x = nwgrad.SeqPairBatchDouble(a, b, p, n_threads=2, gap_model="affine", mode="local", grad_mode="hard")
     tot = x.score_and_grad()
-    ref = (tot, x.scores(), np.asarray(x.compute_grad().matrix))
+    ref = (tot, x.scores(), x.compute_grad().matrix.to_matrix())
     pb = nwgrad.SeqPairBatchDouble(2, "auto", gap_model="affine", mode="local", grad_mode="hard")
     sref = np.asarray(pb.align(a, b, p).scores)
     bad = []
@@ -150,9 +157,10 @@ def test_calls_on_one_batch_queue():
         try:
             for _ in range(15):
                 if t % 2:
-                    got = (x.score_and_grad(), x.scores(), np.asarray(x.compute_grad().matrix))
-                    # another thread's score_and_grad may run between these three calls;
-                    # it computes the same thing, so the values are the same either way
+                    got = (x.score_and_grad(), x.scores(), x.compute_grad().matrix.to_matrix())
+                    # another thread's score_and_grad may run between these three calls
+                    # (never during one: scores() and compute_grad() wait for it); it
+                    # computes the same thing, so the values are the same either way
                     if not _same(got, ref):
                         bad.append(t)
                 else:

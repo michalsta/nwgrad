@@ -75,10 +75,12 @@ template <> struct type_caster<SeqViews> {
 // things for free, and both are kept here by other means:
 // - Calls on ONE batch did not overlap.  A BatchCall takes the batch's slot (waiting, GIL
 //   already released, while another thread's call on the same batch runs), so they still
-//   run one after the other.  Only the computing calls take it: a thread that reads or
-//   changes a batch (its settings, set_params, scores(), a pair view) while another
+//   run one after the other.  The batch's set_params, scores(), grads(), cigars() and
+//   drop_paths() wait for it too (BatchTouch: one atomic load when no call is in flight
+//   anywhere, which is always so in a single-threaded program).  Nothing else does: a
+//   thread that changes a batch's settings or uses one of its pair views while another
 //   thread's call on that batch runs is a data race now, as with any unsynchronised
-//   object; the docstrings say so.
+//   object; the class docstring says so.
 // - Nothing the call reads could change under it.  The batch owns its params and its
 //   pairs; align() takes sequences and params from the caller, so it copies the params
 //   and holds its own references to the str objects before releasing (below).
@@ -90,9 +92,29 @@ namespace gil_detail {
 struct Slots { std::mutex m; std::condition_variable cv; std::vector<const void*> busy; };
 inline std::atomic<Slots*> g_slots{nullptr};
 inline std::atomic<int> g_on{-1};
+// Computing calls in flight, in any thread.  Raised under the GIL before it is released,
+// lowered after the call's slot is free: a thread that holds the GIL and reads 0 knows
+// that no call is running and that none can start before it lets the GIL go.
+inline std::atomic<int> g_heavy{0};
 // A forked child has one thread: whatever slots the parent's other threads held are
 // held by nobody there.  Start afresh (the old table is leaked: its mutex may be locked).
-inline void after_fork_child() noexcept { g_slots.store(new (std::nothrow) Slots, std::memory_order_release); }
+inline void after_fork_child() noexcept {
+    g_slots.store(new (std::nothrow) Slots, std::memory_order_release);
+    g_heavy.store(0, std::memory_order_release);
+}
+inline void take(Slots* t, const void* key) {
+    std::unique_lock<std::mutex> lk(t->m);
+    t->cv.wait(lk, [&] { return std::find(t->busy.begin(), t->busy.end(), key) == t->busy.end(); });
+    t->busy.push_back(key);
+}
+inline void give(Slots* t, const void* key) noexcept {
+    {
+        std::lock_guard<std::mutex> lk(t->m);
+        auto it = std::find(t->busy.begin(), t->busy.end(), key);
+        if (it != t->busy.end()) t->busy.erase(it);
+    }
+    t->cv.notify_all();
+}
 inline Slots* slots() {   // called under the GIL
     Slots* s = g_slots.load(std::memory_order_acquire);
     if (!s) {
@@ -126,23 +148,37 @@ struct BatchCall {
     explicit BatchCall(const void* k) : key(k) {
         if (!gil_detail::on()) return;
         gil_detail::Slots* t = gil_detail::slots();
+        gil_detail::g_heavy.fetch_add(1, std::memory_order_acq_rel);
+        struct Undo { bool armed = true; ~Undo() { if (armed) gil_detail::g_heavy.fetch_sub(1, std::memory_order_acq_rel); } } undo;
         rel.emplace();
-        std::unique_lock<std::mutex> lk(t->m);
-        t->cv.wait(lk, [&] { return std::find(t->busy.begin(), t->busy.end(), key) == t->busy.end(); });
-        t->busy.push_back(key);
+        gil_detail::take(t, key);
         s = t;
+        undo.armed = false;
     }
     ~BatchCall() {
         if (!s) return;
-        {
-            std::lock_guard<std::mutex> lk(s->m);
-            auto it = std::find(s->busy.begin(), s->busy.end(), key);
-            if (it != s->busy.end()) s->busy.erase(it);
-        }
-        s->cv.notify_all();
+        gil_detail::give(s, key);
+        gil_detail::g_heavy.fetch_sub(1, std::memory_order_acq_rel);
     }   // then rel's destructor takes the GIL back
     BatchCall(const BatchCall&) = delete;
     BatchCall& operator=(const BatchCall&) = delete;
+};
+// A call that keeps the GIL but must not overlap a computing call on the same batch.
+struct BatchTouch {
+    gil_detail::Slots* s = nullptr;
+    const void* key;
+    explicit BatchTouch(const void* k) : key(k) {
+        if (gil_detail::g_heavy.load(std::memory_order_acquire) == 0) return;   // the usual case
+        gil_detail::Slots* t = gil_detail::slots();
+        {
+            nb::gil_scoped_release rel;     // wait for the slot without the GIL
+            gil_detail::take(t, key);
+        }
+        s = t;
+    }
+    ~BatchTouch() { if (s) gil_detail::give(s, key); }
+    BatchTouch(const BatchTouch&) = delete;
+    BatchTouch& operator=(const BatchTouch&) = delete;
 };
 // A reference of our own to every str of a caller's list (a tuple is immutable, and any
 // other sequence was already copied into a private list by the caster).
@@ -1201,7 +1237,7 @@ static void bind_seq_pair_batch(nb::module_& m, const char* name) {
             "Pair i as a SeqPair view (score, grad, guide_j, aligned(), ...).")
         .def(
             "set_params",
-            [](SPB& self, const AlignParams& params) { self.set_params(params); },
+            [](SPB& self, const AlignParams& params) { BatchTouch touch(&self); self.set_params(params); },
             nb::arg("params"),
             "Set the params of every pair (one alphabet).  Clears the cached scores,\n"
             "gradients and stored paths; guides stay, for banded_grad().")
@@ -1284,10 +1320,16 @@ static void bind_seq_pair_batch(nb::module_& m, const char* name) {
              nb::rv_policy::move,
              "The gradient summed over all pairs (cached; no DP).  Summed in fixed blocks\n"
              "of pairs, so it is bit-reproducible whatever n_threads.")
-        .def("scores", [](const SPB& self) { return numpy_1d(self.scores()); },
+        .def("scores", [](const SPB& self) { BatchTouch touch(&self); return numpy_1d(self.scores()); },
              "The pairs' cached scores as a float64 array, in pair order.  Runs no\n"
              "alignment; raises if any pair has no valid score.")
-        .def("cigars", &SPB::cigars, nb::kw_only(),
+        // Through the member pointers, as the plain .def(&SPB::...) did (see SeqPair's
+        // score_and_grad below for why a direct call must not appear in this unit).
+        .def("cigars",
+             [plain = &SPB::cigars](const SPB& self, bool extended, bool soft_clip) {
+                 BatchCall call(&self);
+                 return (self.*plain)(extended, soft_clip);
+             }, nb::kw_only(),
              nb::arg("extended") = false, nb::arg("soft_clip") = false,
              "Every pair's cigar() as a list of str, in pair order (built in parallel).\n"
              "Needs stored paths (score_and_grad(keep_paths=True)); raises if any pair\n"
@@ -1311,6 +1353,7 @@ static void bind_seq_pair_batch(nb::module_& m, const char* name) {
         .def(
             "grads",
             [](const SPB& self) {
+                BatchTouch touch(&self);
                 const size_t N = self.size();
                 const size_t n = static_cast<size_t>(self.alphabet().size());   // throws if empty
                 const bool tr = self.tracked();
@@ -1363,7 +1406,7 @@ static void bind_seq_pair_batch(nb::module_& m, const char* name) {
             "Results are identical either way.  Changing it drops the stored hard\n"
             "gradients (scores and guides stay): run score_and_grad() or banded_grad()\n"
             "again.  No effect on an untracked batch or on soft gradients.")
-        .def("drop_paths", &SPB::drop_paths,
+        .def("drop_paths", [plain = &SPB::drop_paths](SPB& self) { BatchTouch touch(&self); (self.*plain)(); },
              "Free the stored alignment paths (score_and_grad(keep_paths=True)).")
         .def("_inter_plan",
              [](SPB& self, bool score_only) {
