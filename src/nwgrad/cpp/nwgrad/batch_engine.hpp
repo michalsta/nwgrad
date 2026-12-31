@@ -150,6 +150,11 @@ struct InterScoreGate {
                         // of the batch.  SIZE_MAX (never) while the pass's score gate is overridden:
                         // the override then decides alone, as the sweeps' shared arm and the plan
                         // tests expect.
+    // A refused group is cut whatever its share: the pass has under two groups a thread
+    // (BatchEngine::ensure_plan_; inter_few_groups, simd_levels.hpp).  Whole, such a group
+    // is one task running its pairs' own fills in a row: 64 DNA L200 pairs, score only, at
+    // 6 threads were 4 tasks, 95 us against 65 with a task a pair (nighthaven, 2026-12-31).
+    bool few = false;
 };
 // The groups of one pass (T's, or the narrow NI's): tiles (inter_group_tiles), and for
 // score only the score gate's old routing kept (gate: the pass's inter_score_ok, or none
@@ -265,7 +270,7 @@ inline double inter_big_cut_shares() noexcept {
                 // faster schedule even with many groups (nighthaven AVX2, 300 pairs of L1000 at
                 // 6 threads, score only, 9 reps twice, groups kept / a task a pair: 0.86-0.93,
                 // DNA and protein, Local and Global, int32 and float32; 2026-12-19).
-                if (M * n >= (size_t(1) << 18) || cut(old, g, e)) {
+                if (M * n >= (size_t(1) << 18) || gate.few || cut(old, g, e)) {
                     for (size_t k = g; k < e; ++k) gated.push_back(old[k].i);
                     return;
                 }
@@ -3148,6 +3153,10 @@ private:
         return inter_few_groups(gc, gmax, oc, omax, pmax, thr,
                                 inter_few_groups_f(static_cast<size_t>(alpha_->size()), gc / static_cast<double>(pairs), rows));
     }
+    // InterScoreGate::few: a score-only pass of `pairs` pairs has under two groups a thread.
+    bool few_pass_(bool rows, size_t pairs, size_t W) const noexcept {
+        return rows && s_.n_threads > 1 && inter_few_groups_on() && pairs < 2 * W * static_cast<size_t>(s_.n_threads);
+    }
     struct InterPlan {
         int default_backend = -1000, hb_cutoff = -1;   // what it was built for
         unsigned gate_epoch = ~0u;                      // ... and under which gate overrides
@@ -3471,7 +3480,8 @@ private:
             inter_plan_cut(nkeys, static_cast<size_t>(KN.template of<NI>().inter_w),
                            InterScoreGate{(rows && KN.template of<NI>().inter_score) ? &inter_score_ok<NI> : nullptr,
                                           static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
-                                          s_.n_threads == 1, P.nbackend, true, cut, big},
+                                          s_.n_threads == 1, P.nbackend, true, cut, big,
+                                          few_pass_(rows, nkeys.size(), static_cast<size_t>(KN.template of<NI>().inter_w))},
                            P.nelig, P.ngroups, (own_narrows || (wide_rows_own && wide_from == 0)) ? P.other : rest, P.other);
             // (the pairs the cut left over are asked float_rows_own_ too: an under-filled
             // int16 group's pairs otherwise fell through to T's floating groups)
@@ -3533,7 +3543,8 @@ private:
         inter_plan_cut(keys, static_cast<size_t>(inter_w_(K)),
                        InterScoreGate{(rows && has_inter_score_(K) && linear_fill_ok_(K)) ? &inter_score_ok<T> : nullptr,
                                       static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, AM == AlignMode::Local,
-                                      s_.n_threads == 1, P.backend, nw_is_int<T>, cut, big},
+                                      s_.n_threads == 1, P.backend, nw_is_int<T>, cut, big,
+                                      few_pass_(rows, keys.size(), static_cast<size_t>(inter_w_(K)))},
                        P.elig, P.groups, P.other, P.other);
         if (few_groups_(rows, {{&P.elig, &P.groups}, {&P.nelig, &P.ngroups}}, P.other)) {
             P.other.insert(P.other.end(), P.elig.begin(), P.elig.end());
