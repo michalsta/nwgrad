@@ -227,6 +227,10 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - **Windows** (below), including building from source with MinGW-w64.
 
 ### Performance
+- Linear-gap paths and hard gradients of pairs of about 1000-2500 residues (`traceback`
+  `"auto"` / `"grid"`): 1.15-1.4x faster for the integer types and 1.03-1.24x for float32
+  on AVX2 (the exact traceback's blocks are split once more instead of being re-filled by
+  the scalar fill). Results are unchanged bit for bit.
 - Soft gradients of short pairs with affine gaps (`grad_mode="soft"`, the shared pass):
   9-18 % faster on AVX2 when the B sequences have an even length (e.g. 22 x 50: float32
   1.08x, double 1.11x) and 7-8 % for odd lengths at ~100 rows. Results are unchanged bit
@@ -291,6 +295,31 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   40 residues on SSE4. Protein Local alignments with paths or gradients keep the shared
   fill further: 1.1-1.2x at 140-160 residues on AVX2 with one thread, 1.2-1.4x at 160-250
   on SSE4.
+- Streaming `align()`, score only, on many short pairs (from 256 pairs a thread): the
+  call is cut into chunks that the workers score as stored batches, so it gets the int8
+  and narrowed kernels and plans on every thread. 100k miRNA pairs: int16 0.80 of the
+  time at one thread and 0.74 at six, float32 0.51 / 0.58, int64 0.18 / 0.28 (AVX2); on
+  SSE4 0.32-0.67 at one thread and 0.36-0.49 at sixteen. Protein float32 / int32 / int64
+  0.53-0.74. Scores are unchanged. `NWGRAD_STREAM_CHUNKS=0` turns it off.
+  Hard-gradient streaming over alphabets of up to 8 letters takes the same chunks
+  (float32, double, int32, int64; one parameter set): 100k miRNA pairs 0.59-0.65 of the
+  time for float32 and int32, 0.38 for double (AVX2), 0.24-0.38 at sixteen threads on
+  SSE4; scores and gradients are the same bytes. Score-only chunked calls from Python
+  no longer build per-pair lists on the calling thread: a further 0.91 at one thread and
+  0.65-0.73 at six to twelve (AVX2).
+- Fixed: a header-only build (no `simd_levels.cpp` linked) could not link
+  `score_and_grad()` on a batch (an undefined reference to `bitpar_precompute`).
+- Stored paths take their own size: a batch that keeps paths used `len_a + len_b` words
+  a pair whatever the path (288 bytes a 22 x 50 pair), now the few words of the path
+  itself: 24 MB less per 100k miRNA pairs, and `score_and_grad(keep_paths=True)` on
+  them is 0.84-0.88 of the time at six threads (0.94-0.98 at one). `cigars()` on many
+  pairs no longer slows down with threads: 100k pairs 7.5 -> 3.4 ms at six threads, 5.7
+  -> 4.0 at one.
+- Building a batch and the first call on it are faster for many short pairs: the batch's
+  arrays are no longer zero-filled on one thread at construction, and the first call's
+  plan sorts the pairs by length with two counting passes. 100k miRNA pairs, construction
+  plus first call: score only 27.0 -> 19.3 ms at one thread and 20.8 -> 13.1 at six; hard
+  gradients 49.4 -> 42.5 and 28.9 -> 19.0. Later calls are unchanged.
 - Protein Global alignments of related sequences run on the adaptive band far more often
   on AVX2 and AVX-512: the band's score lookups are gathered there, and its budget was
   re-set to match. 700-3000 residues at 2-7 % divergence: paths 1.5-5x, scores 1.3-2.9x

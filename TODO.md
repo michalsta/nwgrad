@@ -871,6 +871,13 @@ several threads.
   fill.  Sweep int16 / int32 over 22 / 48 / 100 / 200 x L and fit a row-length rule as for
   the float lanes (`score_row_cap`).  And AVX-512 / NEON for both.
 
+- **Linear Grid, the scalar base block** (2026-12-31): `grid_base_linear` is scalar, and the
+  blocks on the path are 2 / kGridK of each level's cells.  With 32 x 32 base blocks the
+  share is small from ~1030 rows, but 520-1000 rows still fill 6 % of the table scalar
+  (16 x 16 blocks or 64 lines gain integers 1.06-1.19 there and cost floats 0.84-0.97).  A
+  striped linear base block (as `grid_base_striped` for affine) is the real fix.  Also:
+  non-narrowable int32 / int64 below hb_cutoff never take Grid (`grid_ok_`: floats have a
+  floor of their own); Grid wins there from ~300 rows (1.1-1.5x at 300-500, affine).
 - **Integer score gate, what is left** (2026-12-31, after `perf/ragged-mask`): (1) m x L
   shapes with m <= 48 lose in the shared kernel from 500 columns at SSE4 (0.81-0.92) and
   s22 x 1000 on AVX2 is the other way (shared 1.14, routed own): a row-length rule for the

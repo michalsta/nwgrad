@@ -127,6 +127,10 @@ public:
     void grads_into(double* matrices, double* gaps) const;
     BatchResult align(const std::vector<ProblemInstance>& problems, const AlignParams& params,
                       int band = 0, int kernel = kBackendAuto, const StreamTracks& st = {}) const;
+    // align() of plain pairs (no band, guides or tracks) straight from two lists of views,
+    // where the engine takes it that way (BatchEngine::stream_views); false: call align().
+    bool align_views(const std::vector<std::string_view>& seqs_a, const std::vector<std::string_view>& seqs_b,
+                     const AlignParams& params, int kernel, BatchResult& out) const;
 
     // ── Settings ─────────────────────────────────────────────────────────────
     const BatchSettings& settings() const;
@@ -393,6 +397,12 @@ inline BatchResult SeqPairBatchT<T>::align(const std::vector<ProblemInstance>& p
                                            const AlignParams& params, int band, int kernel,
                                            const StreamTracks& st) const {
     return visit([&](const auto& e) { return e.align_stream(problems, params, band, kernel, st); });
+}
+template<class T>
+inline bool SeqPairBatchT<T>::align_views(const std::vector<std::string_view>& seqs_a,
+                                          const std::vector<std::string_view>& seqs_b,
+                                          const AlignParams& params, int kernel, BatchResult& out) const {
+    return visit([&](const auto& e) { return e.stream_views(seqs_a, seqs_b, params, kernel, out); });
 }
 
 template<class T> inline const BatchSettings& SeqPairBatchT<T>::settings() const {
