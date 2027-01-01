@@ -176,16 +176,20 @@ def test_global_and_glocal_on_equals_off(cn, mode, scale, gap, prove_switch):
 @pytest.mark.parametrize("gap", ["affine", "linear"])
 @pytest.mark.parametrize("kernel", TIER_LEVELS)
 def test_glocal_takes_the_tier_and_refuses_sunk_scores(kernel, gap, prove_switch):
+    # Scale 7, 1500 residues: G = 2 * 7 * 1500 = 21000 and the ramp's headroom fit int16
+    # together (at scale 9 they do not, and the pair is not eligible at all).
     rng = np.random.default_rng(23)
     A, B = _pairs(rng, 2, 1500)
     I32 = nwgrad.SeqPairBatchInt32
     E._grid_prove_stats(True, 1)
-    _run(I32, A, B, _params(9), "glocal", "none", "auto", kernel=kernel, gap=gap)
+    _run(I32, A, B, _params(7), "glocal", "none", "auto", kernel=kernel, gap=gap)
     assert E._grid_prove_stats(True) == (2, 0)
-    # G = 2 * 9 * 1500 = 27000: an unrelated pair's score is below G - 32768 = -5768
-    A2, B2 = _sunk(rng, 1, 1500)
+    # No letter in common: the optimum gaps all of A, about -14 * 1500 = -21000, below
+    # G - 32768 = -11768.  The proof fails and the wide fill answers.
+    A2 = ["".join(rng.choice(list("AC"), size=1500))]
+    B2 = ["".join(rng.choice(list("GT"), size=1540))]
     E._grid_prove_stats(True, 0)
-    off = _run(I32, A2, B2, _params(9), "glocal", "hard", "auto", kernel=kernel, gap=gap)
+    off = _run(I32, A2, B2, _params(7), "glocal", "hard", "auto", kernel=kernel, gap=gap)
     E._grid_prove_stats(True, 1)
-    assert _run(I32, A2, B2, _params(9), "glocal", "hard", "auto", kernel=kernel, gap=gap) == off
+    assert _run(I32, A2, B2, _params(7), "glocal", "hard", "auto", kernel=kernel, gap=gap) == off
     assert E._grid_prove_stats(True) == (1, 1)

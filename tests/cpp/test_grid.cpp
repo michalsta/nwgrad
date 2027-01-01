@@ -751,6 +751,29 @@ TEST_CASE("The proving int16 Grid, Global and Glocal", "[grid][traceback][prove]
         if (A.size() < 350 || B.size() < 350) continue;
         if (t % 5 == 3) { B.clear(); for (std::size_t i = 0; i < A.size(); ++i) B += kAA[aa(rng)]; }   // unrelated
         if (t % 6 == 2) A = A + A.substr(0, 180);                                                       // a long end gap
+        // A path that truly sinks below lowest(): unrelated sequences, a match worth 1, a
+        // mismatch that is never taken and extends of 40 and 45, so the optimum is all gaps,
+        // about -(40 + 45) * 500 = -42500, while the borders (45 * 501, 40 * 501) and G (500)
+        // fit the type.  The problem is eligible, every int16 value along that path is
+        // clamped, and only the proof sends it to the wide fill: a build that accepts every
+        // proof returns a clamped score here.
+        if (t % 6 == 4) {
+            std::array<double, 400> deep{};
+            for (int i = 0; i < 20; ++i)
+                for (int j = 0; j < 20; ++j) deep[i * 20 + j] = i == j ? 1.0 : -200.0;
+            AlignParams pd(SubstMatrix(deep.data()));
+            pd.gap_open_a = 3; pd.gap_extend_a = 40; pd.gap_open_b = 2; pd.gap_extend_b = 45;
+            AlignParams pdl = pd;
+            pdl.gap_open_a = 0; pdl.gap_open_b = 0;
+            std::string DA, DB;
+            for (int i = 0; i < 500; ++i) { DA += kAA[i % 10]; DB += kAA[10 + (i * 7) % 10]; }   // no letter in common
+            for (int kern : grid_backends()) {
+                check_grid<GapModel::Affine, AlignMode::Global, int32_t>(DA, DB, pd, kern, 16, n_grid);
+                check_grid<GapModel::Affine, AlignMode::Glocal, int32_t>(DA, DB, pd, kern, 16, n_grid);
+                check_grid<GapModel::Linear, AlignMode::Global, int32_t>(DA, DB, pdl, kern, 16, n_grid);
+                check_grid<GapModel::Linear, AlignMode::Glocal, int32_t>(DA, DB, pdl, kern, 16, n_grid);
+            }
+        }
         for (int kern : grid_backends()) {
             if (kern != kBackendScalar && !is_avx512(kern)) ++n_simd;
             check_grid<GapModel::Affine, AlignMode::Global, int32_t>(A, B, p, kern, 16, n_grid);
