@@ -1881,12 +1881,13 @@ NB_MODULE(nwgrad_ext, m) {
               return r;
           }, nb::arg("reset") = false, nb::arg("count").none() = nb::none());
     // The proving int16 Grid's counters (tests): (runs, failed proofs).
-    m.def("_grid_prove_stats", [](bool reset) {
+    m.def("_grid_prove_stats", [](bool reset, nb::handle mode) {
               Score8Stats& st = grid_prove_stats();
               const auto r = std::make_pair(st.runs.load(), st.overflows.load());
               if (reset) { st.runs.store(0); st.overflows.store(0); }
+              if (!mode.is_none()) { grid_prove_mode().store(nb::cast<int>(mode)); grid_prove_pred().clear(); }   // -1 env, 0 off, 1 on
               return r;
-          }, nb::arg("reset") = false);
+          }, nb::arg("reset") = false, nb::arg("mode").none() = nb::none());
     // The float route's counters (tests): (score, ptr, grid, gridbase, band).
     // Float narrowing (aligner.hpp): own fills adopted from an integer aligner, and lanes of
     // int16 groups run for a floating batch (counted while `count` is on).

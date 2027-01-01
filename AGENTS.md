@@ -1985,6 +1985,54 @@ and fill, path and hard; `test_grid.cpp` "floating auto takes Grid below hb_cuto
   narrowing.  It ties only where the tables leave L2 (6 threads L200: 1.04 / 0.99).  The
   walk over score tables, by equality, is what makes the shared fill cheap; leave it.
 
+**The proving int16 Grid: long Local affine paths (branch `perf/grid-prove16`, 2027-01-01).**
+An int32 / int64 (or float32, through its integer route) Local affine problem that int16's
+a-priori bound refuses -- DNA 2 / -4, 4 + 2k past ~L5000, BLOSUM62 11 + k past ~L2300 -- ran
+its Grid traceback in its own lanes: 3800 Mcell/s on AVX2, where the same pair's score-only
+call runs 8700.  It now runs the int16 Grid in the saturating regime and PROVES the result
+afterwards (`Aligner::narrow_viterbi_`, `grid_prove_ok_`, `grid_prove_`): a failed proof runs
+the wide fill, so the path, score and gradient are the wide fill's to the bit either way.
+- **What refused it was the ramp, not the scores.**  The integer Grid forward's fused
+  prefix-max carry forms open + (l * seg + s) * ge_a over the whole row: 20000 for a DNA
+  L10000 row at ge = 2, whatever the scores.  `GridFwdJob::lane_ramp` (grid_kernel_impl.inl)
+  keeps the ramp local to a lane (at most seg * ge_a) and decays the lanes' exclusive prefix
+  max by seg * ge_a a hop (a serial W-step scalar scan, once a row).  The same Y wherever
+  neither form clamps: a value of lane l is worth (l' - l) * seg * ge_a less in lane l''s units.
+- **The proof** (Local, every gap parameter >= 0; comment in `grid_solve`).  Saturating
+  operations are monotone, so a stored value is never below the true one; M >= 0 and X, Y >=
+  -(go + ge), so nothing true is near the bottom and a bottom-clamped carry never wins; the
+  best M cell of the top level bounds every value of the rectangle.  The largest sum any
+  kernel of the run forms is a value plus a ramp: a lane's at the top level, a rectangle's in
+  the levels and base blocks below, whose rectangles are no wider than a lane of the top one
+  (kGridK = 32 column sets against 8 or 16 lanes).  So best <= 32767 - head, head = (seg + 4 W
+  + 64) * ge_a + go_a + ge_a + 1, means nothing clamped anywhere and every value is the wide
+  fill's integer; the walk then takes the wide fill's steps, ties included.  A mutant that
+  accepts every proof fails the C++ case at its first clamped pair.
+- **Where**: affine Local, Full, untracked, one-pass Grid (`grid_ok_`, `grid_splits_`: past
+  hb_cutoff), Pointers-class traceback, sse2 / sse4 / AVX2 (AVX-512's int16 Grid is not its
+  fast one and AArch64 is untimed: both off), head <= 16000 (half the range left to scores).
+  `NWGRAD_GRID_PROVE=0` / `_grid_prove_stats(mode=0)` turn it off (A/B in one binary).
+- **The predictor** (`GridProvePred`, simd_levels.hpp; one a process, a mutex a pair): a
+  failed proof costs the top level's forward, about a quarter of the wide fill.  A pair that
+  failed is remembered by its dimensions (a repeated batch presents the same pairs) and let
+  pass 1, 3, 7, ... 255 times before it is tried again; a pair not in the table is held off
+  only while it is as long as the last failure.  Two earlier forms were wrong, both found by
+  the fleet's protein L10000 fixture (two pairs of one length, scores 32302 and lower): a
+  blind skip count held off an unrelated DNA batch for its whole timing, and a length-only
+  rule made the two pairs take turns spoiling each other (0.93 of the old speed).  Per-thread
+  state was wrong too (the engine's pooled workers each learned the batch anew), and the
+  first table's hash put pairs a few residues apart in one slot.
+- **Measured** (`p_gp.py`, fleet fixtures, 1 thread, Mcell/s off -> on; cigars, scores and
+  hard gradients hashed equal in every cell, int32 / int64 / float32 batches alike):
+  nighthaven AVX2 DNA L10000 Local path 3822-3857 -> 7294-7318 (1.89-1.91x), L6000 3741 ->
+  7094 (1.90x), protein L10000 (one of its two pairs fits) 3812 -> 4762 (1.25x); wloczykij
+  sse4 DNA L10000 738 -> 1455 (1.97x), L6000 722 -> 1383 (1.92x), protein L10000 724 -> 915
+  (1.26x).  Global, Glocal, L1000-L3000 and every pair int16 already held: 0.99-1.02.
+- Not done: Global / Glocal (their values go negative with the length: the bottom needs an
+  argument of its own, as the int16p tier's G), linear gaps (`grid_linear_fwd_int` has the
+  same ramp), AVX-512 and NEON, and pairs whose score passes int16's top (protein past
+  ~L9000 at 3.2 a residue): a rebased lane would be the next step there.
+
 ### Linear gaps: Pointers and Hirschberg (2026-10-05)
 
 - **`traceback="pointers"` for linear** (`viterbi_linear_ptr`): one direction byte per

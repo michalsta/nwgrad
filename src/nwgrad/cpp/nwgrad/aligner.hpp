@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -1737,8 +1738,7 @@ struct Aligner {
             if (!tb_auto_ && tb_ == TracebackMode::Scores) return false;
             const int backend = (backend_ == kBackendAuto) ? global_default_backend() : backend_;
             if (backend == kBackendScalar) return false;
-            struct Scratch { Aligner<GM, AM, AlignBand::Full, N> al; DpBufferT<N> buf; std::vector<N> blk, gaps;
-                             unsigned prove_skip = 0, prove_streak = 0; };   // the proving Grid's back-off
+            struct Scratch { Aligner<GM, AM, AlignBand::Full, N> al; DpBufferT<N> buf; std::vector<N> blk, gaps; };
             Scratch& sc = nw_pooled_scratch<Scratch>();   // (kept across a batch's calls)
             NwIntBound<N> nb;
             const N* nblk = nullptr;
@@ -1765,7 +1765,7 @@ struct Aligner {
             bool prove = false;
             if (int_bound_why_<N, false>(nb) < 0) {
                 if (!grid_prove_ok_<N>(nb, backend, cls)) return false;
-                if (sc.prove_skip > 0) { --sc.prove_skip; return false; }   // held off after failed proofs
+                if (!grid_prove_pred().admit(m_, n_)) return false;   // held off after a failed proof
                 prove = true;
             }
             if constexpr (kFloatN) {
@@ -1825,11 +1825,10 @@ struct Aligner {
                     gs.runs.fetch_add(1, std::memory_order_relaxed);
                     if (na.grid_prove_failed_ || !na.grid_) {
                         gs.overflows.fetch_add(1, std::memory_order_relaxed);
-                        sc.prove_streak = std::min(255u, 2 * sc.prove_streak + 1);   // skip 1, 3, 7, ... 255
-                        sc.prove_skip = sc.prove_streak;
+                        grid_prove_pred().report(m_, n_, false);
                         return false;
                     }
-                    sc.prove_streak = 0;
+                    grid_prove_pred().report(m_, n_, true);
                 }
             }
             if (!prove) {
@@ -6195,7 +6194,8 @@ private:
             // gains): the best M cell is exact or the type's top, every other value is at
             // most it, and the largest sum any kernel of this run forms is a value plus its
             // ramp -- a lane's here, a rectangle's in the levels below, whose rectangles are
-            // no wider than a lane of this one.  So with the best cell under the top by that
+            // no wider than a lane of this one (the kernel saves at least one column set, the
+            // last at each lane's final segment).  So with the best cell under the top by that
             // ramp nothing clamped, and every value is the wide fill's.  Nothing clamps at
             // the bottom: a Local value is >= -(go + ge), the sentinel-derived ones stay below.
             if (grid_prove_ && grid_find_best_) {
