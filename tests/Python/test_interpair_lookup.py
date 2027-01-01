@@ -49,15 +49,16 @@ def _cases():
                 yield t, kind, na
 
 
-def _run(t, kind, na, gm, mode, grad, level):
+def _run(t, kind, na, gm, mode, grad, level, long=False):
     rng = np.random.default_rng(na * 31 + len(kind) + len(t) + len(mode) + len(gm))
     alpha = ALPHA[na]
     m = _matrix(kind, na, rng)
     go = 0.0 if gm == "linear" else 3.0
     p = nwgrad.AlignParams(nwgrad.SubstMatrix(m, alphabet=alpha), go, 1.0, go + 1.0, 2.0)
     n = 90
-    A = ["".join(rng.choice(list(alpha), int(k))) for k in rng.integers(0, 25, n)]
-    B = ["".join(rng.choice(list(alpha), int(k))) for k in rng.integers(28, 36, n)]
+    la, lb = ((0, 25), (28, 36)) if not long else ((30, 71), (60, 101))
+    A = ["".join(rng.choice(list(alpha), int(k))) for k in rng.integers(*la, n)]
+    B = ["".join(rng.choice(list(alpha), int(k))) for k in rng.integers(*lb, n)]
     out = []
     for fill, kern in (("striped", "scalar_fallback"), ("interpair", level)):
         b = CLS[t](A, B, p, gap_model=gm, mode=mode, grad_mode=grad, n_threads=2,
@@ -83,4 +84,18 @@ def test_lookup_forms_match_own_fill(t, kind, na, gm, mode, grad, level):
     gates = {g: None for g in _tuning.GATES if g not in ("soft_f32_min_cells", "linear_striped_min_n")}
     with _tuning.override(**gates):
         own, shared = _run(t, kind, na, gm, mode, grad, level)
+    assert own == shared
+
+
+@pytest.mark.parametrize("level", LEVELS)
+@pytest.mark.parametrize("gm", ["affine", "linear"])
+@pytest.mark.parametrize("mode", ["global", "local", "glocal"])
+@pytest.mark.parametrize("t", list(CLS))
+def test_byte_table_codes_in_blocks(t, gm, mode, level):
+    """The byte table's A and B codes are transposed a block of lanes at a time (x86): A of
+    30-70 and B of 60-100 residues give every lane count several whole blocks, a last block
+    moved back to end at the group's shortest sequence, and a ragged tail built lane by lane."""
+    gates = {g: None for g in _tuning.GATES if g not in ("soft_f32_min_cells", "linear_striped_min_n")}
+    with _tuning.override(**gates):
+        own, shared = _run(t, "int8", 4, gm, mode, "hard", level, long=True)
     assert own == shared

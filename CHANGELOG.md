@@ -228,6 +228,9 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 
 ### Performance
 
+- Short DNA / RNA pairs with small integer scores (the inter-pair fills' byte-table
+  lookup): paths and hard gradients 1.02-1.09x on AVX2 and 1.02-1.05x at SSE4, from a
+  cheaper per-group setup. Results unchanged.
 - Linear-gap Local and Glocal paths and hard gradients of long int32 / int64 pairs (from
   about 4100 residues at one thread, 1700 with six) run the Grid traceback in int16 lanes
   where int16 holds the pair, as affine ones did: 1.8x on AVX2 (DNA L6000 Local 5590 ->

@@ -9,6 +9,7 @@ low length gate, across scalar types, gap models, integer and non-representable
 parameters, related / unrelated / lopsided pairs.  The counters (_band_stats) show the
 band really ran, proved and declined, so no branch passes vacuously.
 """
+import os
 import zlib
 
 import numpy as np
@@ -18,6 +19,12 @@ import nwgrad
 from nwgrad import _tuning
 from nwgrad import nwgrad_ext as E
 from nwgrad.matrices import BLOSUM62
+
+# The band is a simd tier.  conftest's NWGRAD_FORCE_KERNEL=scalar_fallback sweep hands every
+# call the scalar backend, where it never runs: the counters these tests read stay 0 and
+# each comparison would be of one fill with itself.
+pytestmark = pytest.mark.skipif(os.environ.get("NWGRAD_FORCE_KERNEL", "").strip() == "scalar_fallback",
+                                reason="the adaptive band does not run on the scalar backend")
 
 DNA = "ACGT"
 AA = "ACDEFGHIKLMNPQRSTVWY"
