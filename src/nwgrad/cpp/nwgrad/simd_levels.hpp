@@ -992,6 +992,9 @@ inline constexpr int kScoreInt16pMinSegs = 32;
 // ... and the row from which its linear (lazy-F, one row) kernel runs BEFORE the a-priori
 // narrowing, for every integer type: from there it beats the narrowed int16 linear kernel.
 inline constexpr int kScoreInt16pLinearFirstSegs = 64;
+// Local affine rows of this many columns run the proving scan ahead of the narrowing at 16
+// lanes (score16_try_impl has the measurements).
+inline constexpr int kScoreInt16pLocalAffineFirstCols = 1500;
 // The shortest row gate 1 looks at (kScoreInt16pMinSegs segments of 8 lanes): the caller's
 // inline test, so short pairs pay no call.
 inline constexpr int kScoreInt16pMinCols = 256;

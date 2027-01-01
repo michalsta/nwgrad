@@ -98,19 +98,32 @@ static void score16_striped(Score16Job& job) {
             V h = i16p_adds(vH, ld(P + k));
             if constexpr (Local) h = stdx::max(h, vzero);
             if constexpr (Linear) {
-                h = stdx::max(h, i16p_subs(up, vgeB));
+                // Local: every H is >= 0 (the clamp; row 0 and the padding are 0), so H - ge
+                // cannot leave int16 at the bottom and a PLAIN subtraction is the saturating
+                // one bit for bit.  It matters because the loop is port-bound, not
+                // chain-bound: seven vector operations a segment, and on Intel cores the
+                // saturating ones and the maxes issue on two ports (p01) where a plain
+                // subtract has a third (nighthaven, perf: 3.4 cycles a segment = 7 / 2).
+                // Then the chain: gcc re-associated Local's clamp onto it (it wrote max(F, 0)
+                // first: max, max, subtract a segment on the loop-carried F).  carry_pin keeps
+                // what does not read F off it: a max and a subtract a segment.
+                if constexpr (Local) h = carry_pin(stdx::max(h, up - vgeB));
+                else                 h = stdx::max(h, i16p_subs(up, vgeB));
                 h = stdx::max(h, vF);
                 st(Hc + k, h);
                 if constexpr (Local) vmax = stdx::max(vmax, h);
-                vF = i16p_subs(h, vgeA);   // h >= vF, so max(vF - ge, h - ge) is h - ge
+                // h >= vF, so max(vF - ge, h - ge) is h - ge
+                if constexpr (Local) vF = h - vgeA;
+                else                 vF = i16p_subs(h, vgeA);
             } else {
                 V x = ld(X + k);
                 h = stdx::max(h, x);
                 h = stdx::max(h, vF);
                 st(Hc + k, h);
                 if constexpr (Local) vmax = stdx::max(vmax, h);
-                const V hoB = i16p_subs(h, vgoeB);
-                const V hoA = Sym ? hoB : i16p_subs(h, vgoeA);
+                // Local: H >= 0 and go + ge <= 32767, so the opens out of H are plain too.
+                const V hoB = Local ? V(h - vgoeB) : i16p_subs(h, vgoeB);
+                const V hoA = Sym ? hoB : Local ? V(h - vgoeA) : i16p_subs(h, vgoeA);
                 st(X + k, stdx::max(i16p_subs(x, vgeB), hoB));
                 vF = stdx::max(i16p_subs(vF, vgeA), hoA);
             }
@@ -243,7 +256,9 @@ static void score16_scan(Score16Job& job) {
             h = stdx::max(h, ld(X + k));
             if constexpr (Local) h = stdx::max(h, vzero);
             st(Hc + k, h);
-            vT = stdx::max(i16p_subs(vT, vgeA), i16p_subs(h, vgoeA));
+            // Local: h >= 0 and go + ge <= 32767, so this open is a plain subtraction (a
+            // third port on Intel cores; the saturating ones and the maxes share two).
+            vT = stdx::max(i16p_subs(vT, vgeA), Local ? V(h - vgoeA) : i16p_subs(h, vgoeA));
         }
         // The F entering each lane's first segment.
         V vC = i16p_shift_in(vT, sat16(int(left) - goe_a));
@@ -251,13 +266,24 @@ static void score16_scan(Score16Job& job) {
         V vF = vC;
         for (int s = 0; s < seg; ++s) {
             const std::size_t k = static_cast<std::size_t>(s) * W;
-            const V h = stdx::max(ld(Hc + k), vF);
+            const V hp = ld(Hc + k);
+            const V h = stdx::max(hp, vF);
             st(Hc + k, h);
             if constexpr (Local) vmax = stdx::max(vmax, h);
-            const V hoB = i16p_subs(h, vgoeB);
-            const V hoA = Sym ? hoB : i16p_subs(h, vgoeA);
-            st(X + k, stdx::max(i16p_subs(ld(X + k), vgeB), hoB));
-            vF = stdx::max(i16p_subs(vF, vgeA), hoA);
+            if constexpr (Local) {
+                // Plain opens (H >= 0), and F's taken from the H of pass 1 alone:
+                // F' = max(F - ge, max(hp, F) - goe) = max(F - ge, hp - goe), since
+                // F - goe <= F - ge (go >= 0).  That open does not read F, so the
+                // loop-carried chain is a subtraction and a max (through h it was a max
+                // more); carry_pin keeps gcc from folding it back.
+                st(X + k, stdx::max(i16p_subs(ld(X + k), vgeB), h - vgoeB));
+                vF = stdx::max(i16p_subs(vF, vgeA), carry_pin(V(hp - vgoeA)));
+            } else {
+                const V hoB = i16p_subs(h, vgoeB);
+                const V hoA = Sym ? hoB : i16p_subs(h, vgoeA);
+                st(X + k, stdx::max(i16p_subs(ld(X + k), vgeB), hoB));
+                vF = stdx::max(i16p_subs(vF, vgeA), hoA);
+            }
         }
         std::swap(Hp, Hc);
         if constexpr (Local) {
