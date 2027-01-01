@@ -3659,7 +3659,13 @@ private:
             // 0.94-0.97 for the float32 and int32 classes (nighthaven, one binary, the switch
             // on / off, two runs), where the walk is a few per cent of the call -- cause not
             // found, and such cells vary between launches, so it may not be the loop itself.
-            if (inter_w_ != 0 && affine_s_walk()) {
+            // Not Global at the SSE levels: on a Piledriver (wloczykij) Global PATHS of 60-200
+            // residues read 0.92-0.97 with it (Global hard gradients 1.03-1.08, Glocal and
+            // Local paths 1.06-1.33, and an Alder Lake gains on all of them from the same
+            // machine code); cause not found.
+            if (inter_w_ != 0 && affine_s_walk() &&
+                (AM != AlignMode::Global ||
+                 !level_is_sse(backend_ == kBackendAuto ? global_default_backend() : backend_))) {
                 const T* const vm = buf.VM.data();
                 const T* const vx = buf.VX.data();
                 const T* const vy = buf.VY.data();
