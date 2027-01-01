@@ -918,3 +918,13 @@ several threads.
   loading it (the stall that cost the int16 lookup 20 % at AVX2); DNA rows (under 16
   symbols) keep the byte loop.  (6) The own striped profile builds a row for every letter
   of the alphabet (24 for BLOSUM62) though A uses at most 20.
+
+## The proving int16 Grid, what is left (2027-01-01)
+
+Every mode and both gap models now (AGENTS.md, "The proving int16 Grid").  (1) AVX-512 (its
+int16 Grid lost to int32's at 32 lanes when last timed) and NEON: off, untimed.  (2) Pairs
+whose values do not fit: Local scores past int16's top (protein from ~L9000), Global / Glocal
+whose per-residue gain bound G plus the ramp passes it (protein past ~L5500): a rebased lane.
+(3) The predictor keys on (m, n) only: two different pairs of the same dimensions in one
+batch, one fitting and one not, share an entry.  (4) Global / Glocal's proof is checked only
+after the whole walk (the score); a failing pair costs a full int16 Grid, not a quarter.
