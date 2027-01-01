@@ -2240,6 +2240,29 @@ inline bool inter_score_ok(size_t nalpha, int M, int n, bool affine, ScoreGateMo
                                               affine ? aff : (local ? c.score_linear : c.score_linear_g));
     return static_cast<size_t>(M + 1) * static_cast<size_t>(n + 1) <= cap;
 }
+// An int64 batch's narrow groups run at int32 lanes, and the int32 row's caps over alphabets
+// above 8 were re-fit (2026-12-31) against the int32 OWN score kernel: pairs too wide for
+// int16.  An int64 pair whose parameters int16 holds runs its own score narrowed twice, at
+// int16 lanes, which beats the int32-lane group from the old caps on: nighthaven AVX2,
+// protein L100 Global score, int64, 1 thread, own -> group Mcell/s: affine 5382 -> 4291,
+// linear 5620 -> 5100 (the fleet cell that found it).  So such a batch has caps of its own
+// under the int32 row's, from a sweep of +-10 % lengths (nighthaven, AVX2 and forced to
+// sse4, 1 thread, protein, Mcell/s group -> own): AVX2 affine L80 a tie, L100 4340 -> 5225,
+// L130 5089 -> 6796; linear L60 4673 -> 3427, L80 a tie, L100 5166 -> 5876, L130 5310 ->
+// 7411 (8180 cells: L80 shares, L100 does not); SSE4 affine L40 2761 -> 2176, L60 3092 ->
+// 3193, L80 3286 -> 3988 (2100); linear L60 3785 -> 3028, L80 3881 -> 4218 (4600).  The
+// other levels' rows were not re-fit.  An override of the gather cap decides alone.
+inline bool inter_score_ok_i64own16(size_t nalpha, int M, int n, bool affine, ScoreGateMode mode, bool single, int level) noexcept {
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    if (nalpha > 8 && gate_override(Gate::InterScoreGatherCells) < 0) {
+        size_t cap = SIZE_MAX;
+        if (level == static_cast<int>(SimdLevel::Avx2)) cap = 8180;
+        else if (level == static_cast<int>(SimdLevel::Sse4)) cap = affine ? 2100 : 4600;
+        if (static_cast<size_t>(M + 1) * static_cast<size_t>(n + 1) > cap) return false;
+    }
+#endif
+    return inter_score_ok<std::int32_t>(nalpha, M, n, affine, mode, single, level);
+}
 // Global score only, alphabets <= 8: the pair's own fill runs the adaptive band
 // (Aligner::band_score_), which the shared score kernel never reaches, so a pair the band
 // can take leaves the shared kernel from min(len A, len B) >= score_small_band (_lin) on,
