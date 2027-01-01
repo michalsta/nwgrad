@@ -324,12 +324,28 @@ def test_long_linear_rows_come_first_for_every_type():
             E._score16_stats(True)
             assert getattr(nwgrad, fn + ty)(a, b, p) == want
             assert E._score16_stats() == (runs, 0), (fn, ty)
-    for fn in ("sw_score_affine", "nw_score_affine"):
-        want = getattr(nwgrad, fn + "_double")(a, b, p)
-        for ty, runs in (("_int16", 0), ("_int32", 0), ("_int64", 1)):
+    # Affine: Global keeps its own kernels at int16 / int32 at every length; Local does too
+    # below kScoreInt16pLocalAffineFirstCols (1500 columns), and from there, at 16 lanes
+    # (AVX2), the scan runs first for every type.
+    avx2 = nwgrad.simd_isa() == "avx2"
+    a2, b2 = _long_pair(rng, 1000)
+    a3, b3 = _long_pair(rng, 1900)
+    assert len(b2) < 1500 <= len(b3)
+    # int64 (whose a-priori narrowing is to int32 lanes) takes the tier first from 32 int16
+    # segments; it is asserted on the first pair only.  For the two shorter ones the count
+    # depends on the level's lane count (1000 columns are 31 segments of 32 lanes) and, in
+    # Global, on whether the adaptive band answers first (its predictor is a process's).
+    for fn, aa, bb, first, i64 in (("nw_score_affine", a, b, False, 1), ("nw_score_affine", a3, b3, False, None),
+                                   ("sw_score_affine", a2, b2, False, None), ("sw_score_affine", a3, b3, avx2, None)):
+        want = getattr(nwgrad, fn + "_double")(aa, bb, p)
+        for ty, runs in (("_int16", int(first)), ("_int32", int(first)), ("_int64", i64)):
             E._score16_stats(True)
-            assert getattr(nwgrad, fn + ty)(a, b, p) == want
-            assert E._score16_stats() == (runs, 0), (fn, ty)
+            assert getattr(nwgrad, fn + ty)(aa, bb, p) == want
+            st = E._score16_stats()
+            if runs is None:
+                assert st[1] == 0 and st[0] in (0, 1), (fn, ty, len(bb))
+            else:
+                assert st == (runs, 0), (fn, ty, len(bb))
 
 
 def test_narrow_off_and_the_env_switch():

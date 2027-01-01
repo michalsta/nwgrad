@@ -227,6 +227,31 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - **Windows** (below), including building from source with MinGW-w64.
 
 ### Performance
+
+- int16 Local linear-gap paths and hard gradients take the Grid traceback from 1000 rows
+  on AVX2 and 700 at SSE levels (was 1500): 1.1-1.4x there, and steady from launch to
+  launch where the table fill was not.
+- int64 score-only batches over protein whose parameters fit int16 no longer share at int32
+  lanes past ~L90 (a 10-25 % loss the gather-cap re-fit had introduced at L100-L170).
+- Affine-gap paths and hard gradients of short pairs (inter-pair fills): 1.01-1.14x on AVX2
+  (miRNA-sized pairs most), from the same locals-only traceback walk as the linear one.
+
+- Linear-gap paths and hard gradients of short pairs (those whose traceback walks the score
+  table): 1.03-1.17x on AVX2, 1.1-1.4x on older x86.  The walk keeps the table's strides, the
+  extend and the matrix block in locals and steps the cell index instead of recomputing it.
+  Same walk, same results.
+- Local affine score-only calls on long integer pairs (1500 columns or more, AVX2) run the
+  proving int16 scan ahead of the narrowed kernel: 1.03-1.24x.
+
+- Local score-only through the int8 and int16 tiers (unrelated or long pairs): 1.05-1.24x
+  on AVX2 (linear gaps 1.07-1.24x, affine 1.05-1.15x).  Two of the loop's saturating
+  subtractions are plain ones there (H is never negative in Local), and the zero clamp no
+  longer sits on the loop-carried gap value.  Scores are bit-identical.
+- **The shared float32 soft pass over protein by rows**: groups of 64 rows or more (SSE4,
+  AVX2) take each row's weights from a per-letter profile and sum the match posteriors per
+  (lane, letter) before they reach the counts, where both were done one lane-cell at a time.
+  Protein soft steps of 70-160 residues, float32: 1.10-1.13x (affine), 1.21-1.24x (linear)
+  on AVX2.  Results agree to float32 tolerance, as the soft path always has.
 - **Long Local affine paths and hard gradients** of integer and float32 batches (pairs past
   int16's a-priori bound: DNA from about 5000 residues, protein from about 2300) run the Grid
   traceback in int16 lanes and prove the result afterwards: 1.9x on AVX2 and SSE4 (DNA

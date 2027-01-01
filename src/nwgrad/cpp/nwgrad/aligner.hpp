@@ -2693,9 +2693,22 @@ private:
     //    instructions but protein L1200 Local read 1.025 / 1.024 at 6 threads (control 1.001,
     //    PR #49 e498fa2) -- more memory traffic per pair with 6 workers -- so the conservative
     //    floor, pending nighthaven's L1000-1500 re-check at 1 and 6 threads.
+    //    RE-CHECKED 2027-01-01, after linear Grid's 32 x 32 base blocks: Local from 1000 rows.
+    //    nighthaven AVX2, paths, +-7 % lengths, Grid / table fill, 1 | 6 threads: DNA L700
+    //    1.01 | 0.99, L850 1.12 | 1.08, L1000 1.17 | 1.11, L1200 1.30 | 1.26, L1400 1.37 |
+    //    1.32; protein L700 0.84 | 0.90, L850 0.96 | 0.97, L1000 1.01 | 1.03, L1200 1.10 |
+    //    1.10, L1400 1.20 | 1.29.  The table fill at these rows also has launch-dependent
+    //    slow states that Grid has not (DNA L1000 Local paths: ~5050 Mcell/s in most launches,
+    //    4630 in one of five, 3300-3800 in one of fifteen, by 30x the memory-ordering
+    //    machine clears; the fleet harness read one as a 0.71 regression).
     //  * sse2 / sse4: the same floors.  Instructions alone favour Grid from L600 (wloczykij sse4,
     //    Grid / H table: Global protein 0.84 at L800, 0.82 at L1000; Local 0.83-0.84; DNA
     //    0.74-0.82), but the H fill runs at a higher IPC there and AVX2's clock shows it.
+    //    Local from 700 (2027-01-01).  Grid / what `auto` ran below the floor, paths:
+    //    nighthaven forced to sse4, 1 thread: DNA L550 1.12, L700 1.25, L850 1.26, L1000 1.41,
+    //    L1200 1.64; protein L550 0.92, L700 0.99, L850 0.99, L1000 1.07, L1200 1.34;
+    //    wloczykij (Piledriver), 1 | 8 threads: DNA L550 1.25 | 1.23, L700 1.37 | 1.34, L850
+    //    1.40 | 1.46; protein L550 1.09 | 1.03, L700 1.18 | 1.23, L850 1.20 | 1.38.
     //  * AVX-512: off until solace measures it.  NEON: off (spot, a009f6e: int16 Global L1000
     //    `auto` 1.039 protein / 1.011 DNA against main's H table).
     // Every other type: hb_cutoff (int32 / float32 / double 0.23-1.00 on nighthaven).
@@ -2707,7 +2720,8 @@ private:
             return std::numeric_limits<int>::max();
 #else
             if (backend == static_cast<int>(SimdLevel::Avx512)) return std::numeric_limits<int>::max();
-            return AM == AlignMode::Local ? 1500 : 800;
+            if (AM != AlignMode::Local) return 800;
+            return level_is_sse(backend) ? 700 : 1000;
 #endif
         }
     }
@@ -3496,6 +3510,49 @@ private:
     void walk_linear_impl(const DpBuffer& buf, Emit& emit) const {
         int i = (AM == AlignMode::Global) ? m_ : best_i_;
         int j = (AM == AlignMode::Global) ? n_ : best_j_;
+        if constexpr (!Tr) {
+            // The H walk over a row-major or an inter-pair table, with everything it reads
+            // held in locals: the cell's index moves by a fixed step a move (no multiply, no
+            // layout test a read), the cell's value is the predecessor read of the move
+            // before, and the extend, the matrix block and the codes are loaded once (emit
+            // stores through pointers, so through `this` each was reloaded a step).  The same
+            // tests in the same order on the same values as the loop below: the same walk.
+            if (!pointers_ && !tables_striped_ && linear_h_walk()) {
+                const T* const H = buf.H.data();
+                const size_t w = inter_w_ ? static_cast<size_t>(inter_w_) : size_t(1);
+                const size_t S = inter_w_ ? static_cast<size_t>(inter_stride_) : static_cast<size_t>(stride_);
+                const size_t dL = w, dU = S * w, dD = dU + dL;
+                size_t p = (static_cast<size_t>(i) * S + static_cast<size_t>(j)) * w +
+                           (inter_w_ ? static_cast<size_t>(inter_lane_) : size_t(0));
+                const T geb = static_cast<T>(params_->gap_extend_b);
+                const T* const blk = blkT_;
+                const auto* const ai = a_idx_.data();
+                const auto* const bi = b_idx_.data();
+                const size_t na = static_cast<size_t>(nalpha_);
+                T h = H[p];
+                while (true) {
+                    if (i == 0 && j == 0) break;
+                    if constexpr (AM == AlignMode::Glocal) if (i == 0) { if (sgt_bb_<SG>()) break; }
+                    if constexpr (AM == AlignMode::Local) if (h <= 0.0) break;
+                    int k;
+                    T hn;
+                    if (i > 0 && j > 0 &&
+                        h == (hn = H[p - dD]) + blk[static_cast<size_t>(ai[i - 1]) * na + static_cast<size_t>(bi[j - 1])]) {
+                        k = 0;
+                    } else if (i > 0 && (j == 0 || h == H[p - dU] - geb)) {
+                        if constexpr (AM == AlignMode::Glocal) if (j == 0 && sgt_ab_<SG>()) break;
+                        k = 1;
+                    } else {
+                        k = 2;
+                    }
+                    emit(k, i, j);
+                    if (k == 0)      { --i; --j; p -= dD; h = hn; }
+                    else if (k == 1) { --i; p -= dU; h = H[p]; }
+                    else             { --j; p -= dL; h = H[p]; }
+                }
+                return;
+            }
+        }
         while (true) {
             if (i == 0 && j == 0) break;
             if constexpr (AM == AlignMode::Glocal) if (i == 0) { if (sgt_bb_<SG>()) break; }   // row 0: a free start
@@ -3668,6 +3725,76 @@ private:
 
         int i = best_i_, j = best_j_;
         TBTable tbl = best_tbl_;
+        if constexpr (!Ptr && !Tr && !SGR) {
+            // Score tables in the inter-pair layout, untracked: the walk with
+            // its state in locals, as walk_linear_impl's -- the tables' data pointers loaded
+            // once (through buf they were reloaded a move: the path sink's stores may alias
+            // them), the cell's index stepped by a fixed amount a move instead of recomputed
+            // (cell_index: a layout test and two multiplies).  The same tests in the same
+            // order on the same values as the loop below: the same walk, ties included.
+            // Inter-pair tables only (short pairs, where the walk is 15-50 % of a path call).
+            // On own fills' row-major tables it LOST: Glocal paths of 150-300 residues
+            // 0.94-0.97 for the float32 and int32 classes (nighthaven, one binary, the switch
+            // on / off, two runs), where the walk is a few per cent of the call -- cause not
+            // found, and such cells vary between launches, so it may not be the loop itself.
+            // Not Global at the SSE levels: on a Piledriver (wloczykij) Global PATHS of 60-200
+            // residues read 0.92-0.97 with it (Global hard gradients 1.03-1.08, Glocal and
+            // Local paths 1.06-1.33, and an Alder Lake gains on all of them from the same
+            // machine code); cause not found.
+            if (inter_w_ != 0 && affine_s_walk() &&
+                (AM != AlignMode::Global ||
+                 !level_is_sse(backend_ == kBackendAuto ? global_default_backend() : backend_))) {
+                const T* const vm = buf.VM.data();
+                const T* const vx = buf.VX.data();
+                const T* const vy = buf.VY.data();
+                const size_t w = static_cast<size_t>(inter_w_);
+                const size_t S = static_cast<size_t>(inter_stride_);
+                const size_t dL = w, dU = S * w, dD = dU + dL;
+                size_t p = (static_cast<size_t>(i) * S + static_cast<size_t>(j)) * w + static_cast<size_t>(inter_lane_);
+                while (true) {
+                    if (i == 0 && j == 0) break;
+                    if constexpr (AM == AlignMode::Local) {
+                        if (tbl == TBTable::M) { if (vm[p] <= 0.0) break; }
+                    } else {
+                        if (i == 0) {
+                            if constexpr (AM == AlignMode::Glocal) if (sgt_bb_<SGR>()) break;
+                            emit_border_run_(emit, TBTable::Y, i, j);
+                            break;
+                        }
+                        if (j == 0) {
+                            if constexpr (AM == AlignMode::Glocal) if (sgt_ab_<SGR>()) break;
+                            emit_border_run_(emit, TBTable::X, i, j);
+                            break;
+                        }
+                    }
+                    if      (i == 0) tbl = TBTable::Y;
+                    else if (j == 0) tbl = TBTable::X;
+                    TBTable prev;
+                    if (tbl == TBTable::M) {
+                        const size_t k = p - dD;
+                        prev = argmax(vm[k], vx[k], vy[k]);
+                        emit(TBTable::M, i, j, false);
+                        --i; --j; p = k;
+                    } else if (tbl == TBTable::X) {
+                        const size_t k = p - dU;
+                        prev = argmax(nw_sub(nw_sub(vm[k], go_b), ge_b),
+                                      nw_sub(vx[k], ge_b),
+                                      nw_sub(nw_sub(vy[k], go_b), ge_b));
+                        emit_gap_(emit, TBTable::X, i, j, prev != TBTable::X);
+                        --i; p = k;
+                    } else {
+                        const size_t k = p - dL;
+                        prev = argmax(nw_sub(nw_sub(vm[k], go_a), ge_a),
+                                      nw_sub(nw_sub(vx[k], go_a), ge_a),
+                                      nw_sub(vy[k], ge_a));
+                        emit_gap_(emit, TBTable::Y, i, j, prev != TBTable::Y);
+                        --j; p = k;
+                    }
+                    tbl = prev;
+                }
+                return;
+            }
+        }
         while (true) {
             if (i == 0 && j == 0) break;
             // Ptr: the cell's packed byte, read once for whichever state the walk is in

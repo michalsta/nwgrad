@@ -525,6 +525,9 @@ TEST_CASE("auto takes Grid for linear gaps past hb_cutoff", "[grid][traceback][l
     for (int i = 0; i < 800; ++i) A += kAA[aa(rng)];
     for (char c : A) B += aa(rng) < 5 ? kAA[aa(rng)] : c;
     const std::string S = A.substr(0, 300);
+    std::string A2, B2;   // 1100 rows: past int16 Local's floor
+    for (int i = 0; i < 1100; ++i) A2 += kAA[aa(rng)];
+    for (char c : A2) B2 += aa(rng) < 5 ? kAA[aa(rng)] : c;
     for (int kern : grid_backends()) {
         const bool simd = kern != kBackendScalar;
         Aligner<GapModel::Linear, AlignMode::Global, AlignBand::Full, float> g, gp, sh;
@@ -540,7 +543,7 @@ TEST_CASE("auto takes Grid for linear gaps past hb_cutoff", "[grid][traceback][l
         REQUIRE(l.score() == lp.score());
         REQUIRE(l.alignment() == lp.alignment());
         // int16: per-level floors (linear_grid_min_rows): x86 below AVX-512 Global from 800 rows,
-        // Local from 1500; A has 800 rows
+        // Local from 1000 (AVX2) or 700 (sse2 / sse4); A has 800 rows, A2 1100
         Aligner<GapModel::Linear, AlignMode::Global, AlignBand::Full, int16_t> g16, g16s;
         Aligner<GapModel::Linear, AlignMode::Local, AlignBand::Full, int16_t> l16;
         run(g16, TracebackMode::Default, kern, A, B);
@@ -552,7 +555,19 @@ TEST_CASE("auto takes Grid for linear gaps past hb_cutoff", "[grid][traceback][l
         REQUIRE(g16.ran_grid() == (simd && !is_avx512(kern)));
 #endif
         REQUIRE_FALSE(g16s.ran_grid());
-        REQUIRE_FALSE(l16.ran_grid());
+        REQUIRE(l16.ran_grid() == (simd && level_is_sse(kern)));
+        Aligner<GapModel::Linear, AlignMode::Local, AlignBand::Full, int16_t> l16s;
+        run(l16s, TracebackMode::Default, kern, A.substr(0, 600), B);
+        REQUIRE_FALSE(l16s.ran_grid());
+        Aligner<GapModel::Linear, AlignMode::Local, AlignBand::Full, int16_t> l16b, l16p;
+        run(l16b, TracebackMode::Default, kern, A2, B2); run(l16p, TracebackMode::Pointers, kern, A2, B2);
+#if defined(__aarch64__) || defined(_M_ARM64)
+        REQUIRE_FALSE(l16b.ran_grid());
+#else
+        REQUIRE(l16b.ran_grid() == (simd && !is_avx512(kern)));
+#endif
+        REQUIRE(l16b.score() == l16p.score());
+        REQUIRE(l16b.alignment() == l16p.alignment());
         Aligner<GapModel::Linear, AlignMode::Glocal, AlignBand::Full, double> c, cp;
         run(c, TracebackMode::Default, kern, A, B); run(cp, TracebackMode::Pointers, kern, A, B);
         REQUIRE(c.ran_grid() == simd);

@@ -888,6 +888,22 @@ several threads.
   0.85-0.87 of the shared arm although inside the cap: something else routes them
   (the plan's share-of-a-thread rule?), not looked into.
 
+- **The Local proving kernels, what is left** (2027-01-01, AGENTS "The Local proving
+  kernels"): (1) DONE on AVX2 the same day (Local affine rows of 1500 columns or more take
+  the scan first, every integer type); left: the same question at 32 lanes (AVX-512) and on
+  NEON, unmeasured; at 8 lanes (Piledriver sse4) the scan loses.  (2) The
+  scan's `X - ge_b` stays saturating; in Local X >= -(go_b + ge_b), so it is plain whenever
+  go_b + 2 ge_b <= 32768 (a per-problem flag, untried).  (3) AVX-512 and NEON untimed for
+  this change (the tiers are off on AArch64).  (4) The same port count applies to the
+  saturating int16 D/X score kernel and the inter-pair int8 kernel in Local: unexamined.
+- **The shared soft pass by rows, what is left** (2027-01-01, AGENTS "The shared float32
+  soft pass over protein, by rows"): (1) AVX-512 and NEON are off, unmeasured: time
+  `p_softab.py`-style off / on there (16 float lanes should favour it; on the M1 gcc may
+  build the transposes lane by lane).  (2) Groups under 64 rows and every double group keep
+  the cell-by-cell loops: the profile alone (without the per-letter posterior rows) might pay
+  from ~30 rows, untried.  (3) The posterior rows accumulate in double because a lane's
+  factor can leave float32's range; a per-lane exponent would let them stay float32 and skip
+  the convert (15 % of the kernel at L60).
 - **Gather caps after the by-letter profile, what is left** (2026-12-31,
   `perf/inter-profile-shuffle`): (1) AVX-512 and NEON were not re-swept (solace and spot
   away): their caps for alphabets over 8 letters are now too low (`p_gsw.py`-style sweep:

@@ -653,6 +653,10 @@ struct InterSoftJobT {
     // (l*(M+1) + i)*4 (W*(M+1)*4).
     const uint32_t* const* rs = nullptr;
     const F* const* rw = nullptr;
+    // Alphabets over 8 letters, untracked: inter_soft_big_scratch<F>(n, nalpha, W) values of
+    // F, 64-byte aligned, for the weight profile and the per-letter posterior rows
+    // (inter_soft_impl.inl, IsBigRows).  Null: the kernel gathers and scatters cell by cell.
+    F* big = nullptr;
 };
 using InterSoftJob  = InterSoftJobT<double>;
 using InterSoftJobF = InterSoftJobT<float>;
@@ -880,6 +884,25 @@ inline bool soft_double_ftz() noexcept {
     static const int64_t v = env_nonneg_int("NWGRAD_SOFT_DOUBLE_FTZ");
     return v != 0;   // unset (-1): the default, on
 }
+// The shared soft pass over alphabets of 9-32 letters by rows (inter_soft_impl.inl,
+// IsBigRows): NWGRAD_SOFT_BIG_ROWS=0 keeps the cell-by-cell gather and scatter (A/B).
+inline constexpr int kSoftBigRowsMin = 64;   // rows of the group's longest A
+inline bool soft_big_rows() noexcept {
+    static const int64_t v = env_nonneg_int("NWGRAD_SOFT_BIG_ROWS");
+    return v != 0;   // unset (-1): on
+}
+// The linear H walk with its state in locals (Aligner::walk_linear_impl):
+// NWGRAD_LINEAR_H_WALK=0 keeps the generic loop (A/B; read once a process).
+inline bool linear_h_walk() noexcept {
+    static const int64_t v = env_nonneg_int("NWGRAD_LINEAR_H_WALK");
+    return v != 0;   // unset (-1): on
+}
+// The affine score-table walk with its state in locals (Aligner::walk_affine_impl):
+// NWGRAD_AFFINE_S_WALK=0 keeps the generic loop (A/B; read once a process).
+inline bool affine_s_walk() noexcept {
+    static const int64_t v = env_nonneg_int("NWGRAD_AFFINE_S_WALK");
+    return v != 0;   // unset (-1): on
+}
 // The int8 score tier (Aligner::score_i8_, score8_kernel_impl.inl): score_int8 /
 // NWGRAD_INT8.  0: never; 1 (the default): Local only, skipped after a problem that
 // overflowed
@@ -988,6 +1011,9 @@ inline constexpr int kScoreInt16pMinSegs = 32;
 // ... and the row from which its linear (lazy-F, one row) kernel runs BEFORE the a-priori
 // narrowing, for every integer type: from there it beats the narrowed int16 linear kernel.
 inline constexpr int kScoreInt16pLinearFirstSegs = 64;
+// Local affine rows of this many columns run the proving scan ahead of the narrowing at 16
+// lanes (score16_try_impl has the measurements).
+inline constexpr int kScoreInt16pLocalAffineFirstCols = 1500;
 // The shortest row gate 1 looks at (kScoreInt16pMinSegs segments of 8 lanes): the caller's
 // inline test, so short pairs pay no call.
 inline constexpr int kScoreInt16pMinCols = 256;
@@ -2311,6 +2337,29 @@ inline bool inter_score_ok(size_t nalpha, int M, int n, bool affine, ScoreGateMo
                                               affine ? aff : (local ? c.score_linear : c.score_linear_g));
     return static_cast<size_t>(M + 1) * static_cast<size_t>(n + 1) <= cap;
 }
+// An int64 batch's narrow groups run at int32 lanes, and the int32 row's caps over alphabets
+// above 8 were re-fit (2026-12-31) against the int32 OWN score kernel: pairs too wide for
+// int16.  An int64 pair whose parameters int16 holds runs its own score narrowed twice, at
+// int16 lanes, which beats the int32-lane group from the old caps on: nighthaven AVX2,
+// protein L100 Global score, int64, 1 thread, own -> group Mcell/s: affine 5382 -> 4291,
+// linear 5620 -> 5100 (the fleet cell that found it).  So such a batch has caps of its own
+// under the int32 row's, from a sweep of +-10 % lengths (nighthaven, AVX2 and forced to
+// sse4, 1 thread, protein, Mcell/s group -> own): AVX2 affine L80 a tie, L100 4340 -> 5225,
+// L130 5089 -> 6796; linear L60 4673 -> 3427, L80 a tie, L100 5166 -> 5876, L130 5310 ->
+// 7411 (8180 cells: L80 shares, L100 does not); SSE4 affine L40 2761 -> 2176, L60 3092 ->
+// 3193, L80 3286 -> 3988 (2100); linear L60 3785 -> 3028, L80 3881 -> 4218 (4600).  The
+// other levels' rows were not re-fit.  An override of the gather cap decides alone.
+inline bool inter_score_ok_i64own16(size_t nalpha, int M, int n, bool affine, ScoreGateMode mode, bool single, int level) noexcept {
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    if (nalpha > 8 && gate_override(Gate::InterScoreGatherCells) < 0) {
+        size_t cap = SIZE_MAX;
+        if (level == static_cast<int>(SimdLevel::Avx2)) cap = 8180;
+        else if (level == static_cast<int>(SimdLevel::Sse4)) cap = affine ? 2100 : 4600;
+        if (static_cast<size_t>(M + 1) * static_cast<size_t>(n + 1) > cap) return false;
+    }
+#endif
+    return inter_score_ok<std::int32_t>(nalpha, M, n, affine, mode, single, level);
+}
 // Global score only, alphabets <= 8: the pair's own fill runs the adaptive band
 // (Aligner::band_score_), which the shared score kernel never reaches, so a pair the band
 // can take leaves the shared kernel from min(len A, len B) >= score_small_band (_lin) on,
@@ -2839,6 +2888,16 @@ inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W,
 // soft call abort on macOS (gcc's emulated TLS; see inter_soft_impl.inl).
 // The affine pass rounds its two row strides (n + 1 and n + 2 vectors) up to an even count
 // at 256 bits (rows of whole 64-byte lines), one vector more a row: hence n + 2 and n + 3.
+// The extra scratch of InterSoftJobT::big, in values of F: W * nalpha rows of np doubles
+// (R), nalpha blocks of W * np weights (Q), the lanes' B codes (W * np bytes, to whole
+// lines) and nalpha ints; np = n rounded up to whole blocks of W columns.
+template <class F>
+inline size_t inter_soft_big_scratch(int n, int nalpha, int W) {
+    const size_t np = static_cast<size_t>((n + W - 1) / W * W), blk = static_cast<size_t>(W) * np;
+    const size_t bytes = static_cast<size_t>(W) * nalpha * np * sizeof(double) + static_cast<size_t>(nalpha) * blk * sizeof(F) +
+                         (blk + 63) / 64 * 64 + static_cast<size_t>(nalpha) * sizeof(int) + 64;
+    return (bytes + sizeof(F) - 1) / sizeof(F);
+}
 inline size_t inter_soft_scratch(int n, int M, int W) {
     return (3 * static_cast<size_t>(M + 1) * (n + 2) + static_cast<size_t>(M + 1) * (n + 3) +
             18 * static_cast<size_t>(n + 3) + 2 * static_cast<size_t>(M + 1)) * W;
