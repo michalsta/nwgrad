@@ -203,6 +203,9 @@ static void inter8_score_affine(InterJobT<int8_t>& J) noexcept {
     const C cm(J);
     const auto sub = cm.sub();
     const int n = J.n, M = J.M;
+    // Ragged: the column mask only past the shortest lane's end (see inter_score_affine).
+    [[maybe_unused]] int nmin = n;
+    if constexpr (Ragged) for (int l = 0; l < I8W; ++l) nmin = std::min(nmin, J.nb[l]);
     const bool local = J.align_mode == 1, glocal = J.align_mode == 2;
     iv8* D = reinterpret_cast<iv8*>(J.VM);
     iv8* X = reinterpret_cast<iv8*>(J.VX);
@@ -238,7 +241,7 @@ static void inter8_score_affine(InterJobT<int8_t>& J) noexcept {
             D[j] = dn; X[j] = x;
             dd = du; lmx = mx; ly = y;
             if (local) {
-                if constexpr (Ragged) rb = ivmax(rb, ((iv8_splat(j) <= cm.nbv) ? mv : z));
+                if constexpr (Ragged) { if (j > nmin) rb = ivmax(rb, ((iv8_splat(j) <= cm.nbv) ? mv : z)); else rb = ivmax(rb, mv); }
                 else rb = ivmax(rb, mv);
             }
         }
@@ -255,6 +258,9 @@ static void inter8_score_linear(InterJobT<int8_t>& J) noexcept {
     const C cm(J);
     const auto sub = cm.sub();
     const int n = J.n, M = J.M;
+    // Ragged: the column mask only past the shortest lane's end (see inter_score_affine).
+    [[maybe_unused]] int nmin = n;
+    if constexpr (Ragged) for (int l = 0; l < I8W; ++l) nmin = std::min(nmin, J.nb[l]);
     const bool local = J.align_mode == 1, glocal = J.align_mode == 2;
     iv8* H = reinterpret_cast<iv8*>(J.VM);
     const iv8 z = {};
@@ -281,7 +287,7 @@ static void inter8_score_linear(InterJobT<int8_t>& J) noexcept {
             H[j] = v;
             d = up; lh = v;
             if (local) {
-                if constexpr (Ragged) rb = ivmax(rb, ((iv8_splat(j) <= cm.nbv) ? v : z));
+                if constexpr (Ragged) { if (j > nmin) rb = ivmax(rb, ((iv8_splat(j) <= cm.nbv) ? v : z)); else rb = ivmax(rb, v); }
                 else rb = ivmax(rb, v);
             }
         }

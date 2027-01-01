@@ -231,6 +231,31 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   `"auto"` / `"grid"`): 1.15-1.4x faster for the integer types and 1.03-1.24x for float32
   on AVX2 (the exact traceback's blocks are split once more instead of being re-filled by
   the scalar fill). Results are unchanged bit for bit.
+- Soft gradients of short pairs with affine gaps (`grad_mode="soft"`, the shared pass):
+  9-18 % faster on AVX2 when the B sequences have an even length (e.g. 22 x 50: float32
+  1.08x, double 1.11x) and 7-8 % for odd lengths at ~100 rows. Results are unchanged bit
+  for bit.
+- Batches of short protein pairs (alphabets over 8 letters) are faster in every output:
+  the shared kernels' query profile is built letter by letter with the striped kernels'
+  shuffle lookup, and that lookup no longer stalls on its own tables. BLOSUM62 pairs on
+  AVX2, 1 thread, against the previous build: score-only 2.4x at 20 residues, 2.0x at 30,
+  1.7x at 40, 1.5x at 60, 1.1x at 100; alignment paths 1.6x / 1.5x / 1.4x / 1.3x / 1.1x;
+  hard gradients 1.26-1.28x up to 60 residues. On SSE4 (Piledriver) score-only 1.5x at
+  20-40 residues. Results are unchanged bit for bit.
+- Protein batches of 60-300 residues now stay on the shared kernels where those win (the
+  gates between shared and own fills were re-measured on AVX2 and SSE4): linear-gap paths
+  and gradients 1.1-2.0x at 60-200 residues with int16 or int32 scores, score-only 1.1-2x at
+  60-150 residues (int32 scores too wide for int16: from 40 residues), float32 score-only
+  1.1-1.25x at 200-250 residues.
+- `nwgrad._tuning`: an override of a linear gather cap (`inter_linear_*_gather_cells`,
+  `inter_global_linear_*`) now replaces the compiled cap, as the other gates' overrides do;
+  it could only lower it before, so `None` did not lift the cap.
+- Score-only Local batches whose pairs differ in length (`grad_mode="none"`, the shared
+  kernel): 1.26-1.6x faster on AVX2 for pairs of 200 residues and up with integer or
+  integral parameters and for real-valued affine ones, 1.14-1.66x at SSE4. int16 batches
+  (and int32 / integral float ones that fit int16) now keep that kernel to ~500 x 500
+  (affine) and ~750 x 750 (linear) on AVX2 instead of ~200 x 200: 1.1-1.6x there. Scores
+  unchanged.
 - float32 / double score-only batches of DNA-sized alphabets with non-integral parameters,
   Local and Glocal: whether a pair runs the shared kernel is now decided by the length of
   B rather than by the cell count, and Glocal no longer borrows Global's thresholds. A

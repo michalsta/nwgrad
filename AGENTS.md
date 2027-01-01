@@ -4881,6 +4881,280 @@ rows but costs float32 0.84-0.94 at 520-1000; more lines a level (`NWGRAD_GRID_K
 affine 0.75-0.99 everywhere.  Both knobs stay (`NWGRAD_GRID_BASE_CELLS`, `NWGRAD_GRID_K`:
 measuring only).  A striped linear base block would remove the scalar share at every
 size (TODO.md).
+### Shared score kernels: the ragged mask past the shortest lane only (branch `perf/ragged-mask`, 2026-12-31)
+
+**Found** while refitting the integer score gate: `tools/gate_sweep_dna.py`'s m x L shapes
+said the shared kernel won Local to ~1000 columns, its `sq` shape that it lost from L300.
+The difference was the fixture, not the shape: the m x L batches have EQUAL lengths, `sq` is
++-10 %.  One batch, int16 affine Local, the shared arm: 8100 Mcell/s on 270-330 residue
+pairs, 12100 on exactly 300 x 300 (nighthaven).  A group of mixed B lengths runs the
+`Ragged` instantiation, whose Local best masks each lane's columns past its own end: a
+broadcast of j, a compare against the lanes' lengths and an and, at EVERY column, beside
+the kernel's dozen operations.
+
+**Now** (`inter_score_affine`, `inter_score_affine_pos`, `inter_score_linear`; the int8
+kernels `inter8_score_*` the same) the mask is applied only at columns past `nmin`, the
+group's shortest B: up to there every lane's column is real.  The plan sorts by length, so
+that is the last few columns of the row.  Values unchanged (the mask kept every lane up
+to nmin anyway).  The shared TABLE fills have the same mask and were tried too: 0.98-1.01
+(the fill is bound by its stores), reverted.  The int8 kernels: 1.00-1.01.
+
+**Measured** (nighthaven AVX2, score only, Local, the shared arm, 1 thread, Mcell/s, +-10 %
+squares; equal-length and m x L batches 0.96-1.03, the own arm 0.94-1.01):
+
+| | L100 | L200 | L300 | L500 | L1000 |
+|---|---|---|---|---|---|
+| int16 / float32 / double integral, affine | 1.10 | 8110 -> 11329 (1.40) | 8201 -> 11409 | 8213 -> 11558 | 1.00 |
+| the same, linear | 1.03-1.05 | 10680 -> 16678 (1.56) | 10777 -> 16916 | 10913 -> 17399 | 10669 -> 17023 |
+| float32 real-valued, affine | 1.14 | 3234 -> 4311 (1.33) | 3235 -> 4297 | 3251 -> 4318 | 3222 -> 4259 |
+| double real-valued, affine | 1.04 | 1534 -> 1928 (1.26) | 1525 -> 1930 | 1524 -> 1924 | 1517 -> 1913 |
+| float32 / double real-valued, linear | 1.01-1.02 | 1.01-1.02 | 1.01 | 0.99-1.01 | 0.99-1.00 |
+
+wloczykij (Piledriver, sse4), the same arm: int16 and float32 (integral) affine 1.29 / 1.17
+/ 1.16 / 1.16 / 1.14 at L100 / 150 / 200 / 300 / 500, linear 1.65 / 1.19 / 1.24 / 1.20 /
+1.23; L100 squares run shared by default there, so that is 1.27-1.66x on the default route.
+
+**The int16 Local caps, re-set.**  41000 cells (~L200) dated from 2026-12-16, when the
+shared kernel lost past L200 on ragged batches and a first raise had sunk a mixed batch
+(half 22 x 50, half long pairs of random length): both were the mask.  After it
+(gate_sweep_dna.py, +2 / -4 with 4 + 2k and +1 / -1 with 2 + k, shared / own, 1 and 6
+threads alike):
+- AVX2: +-10 % squares affine 1.40 / 1.29 / 1.20 / 1.12 / 1.08 at L200 / 250 / 300 / 400 /
+  500, 0.87-1.04 at L600-L850; linear 1.64 / 1.42 / 1.30 / 1.29 / 1.21 at L200 / 300 / 400 /
+  500 / 700 and 1.02-1.10 at L1000; m x L (m 22-200) 1.1-2.2 to 1000 columns; the mixed
+  batch affine 1.26-1.31 / 1.06-1.12 at L200 / L300 and 0.99-1.05 from L400, linear 1.49 /
+  1.28 / 1.11-1.27 / 1.15-1.20 / 1.04 at L200 / 300 / 400 / 500 / 700, 0.59-1.00 at L1000;
+  lengths L/2..2L the same (linear L1000 0.93).  -> `score_small_local` 262144 (2^18, where
+  the plan sends a pair to a task of its own anyway), `score_small_local_lin` 600000.
+  Default / better arm before: below 0.93 in 20-23 of 88 cells per (type, gap model); after,
+  2-8 of ~135 (1 and 6 threads; the rest: linear squares at L850-L1000, past the cap, and
+  single cells), geomean 0.995-1.015.
+- SSE4 (wloczykij; nighthaven forced): affine squares 1.25 / 1.11 / 1.09 / 1.07 and 1.15 /
+  1.08 / 1.06 / 1.06 at L200 / 300 / 400 / 500, mixed and L/2..2L 1.00-1.18 -> 262144; linear
+  squares 1.20 / 1.07 / 1.08 / 1.06 and 1.30 / 1.20 / 1.15 / 1.13, mixed 0.93-0.99 at L400-L700
+  on Piledriver -> 130000.  m x L with m <= 48 loses from 500 columns under either cap
+  (0.81-0.92), as before: a row-length rule as the floats' would take it (TODO.md).
+- int32 pairs inside int16's quarter rule take these (their narrowed groups).  int32's own
+  caps stay: at int32 lanes the shared kernel loses from L400 (0.55-0.86).  SSE2, AVX-512 and
+  NEON unchanged (unmeasured with the new mask; the mask change itself is level-blind).
+- The float caps of `perf/score-row-caps` were refit on nothing: re-swept on the new kernel
+  (AVX2, and SSE4 forced), default below 0.93 of the better arm in 1 of 352 and 7 of 512 cells.
+
+**A lesson for the sweeps**: an arm's speed depended on whether the fixture's lengths were
+equal, by 1.4x.  `gate_sweep_dna.py`'s `s<m>` and `sqx` shapes are equal-length, `sq`, `mix`
+and `wide` are not; fit a gate on both kinds.
+
+**Tests.** `tests/Python/test_ragged_mask.py`: A one letter repeated, whose code is also
+the padding's, so an unmasked padded column extends the match and the score exceeds its
+closed form (match x min(len A, len B)); B lengths stepping by 1, 2, 3 so that the first
+masked column is exercised; every type, both gap models, the int8 tier and past it,
+4- and 20-letter alphabets (the mask blends and the profile), shared / own / default
+routes; FIVE pairs a length (with sixteen, every group of up to 16 lanes held one length
+and the first form of this test passed a planted bug at SSE and for the floats).  The
+mutant `j > nmin + 1` (one column late, both kernel files): 96 of its 96 padded-column
+cases fail at avx2, sse4 and sse2; the true build passes.  Identity old against new build: 91824 score values of ragged batches (150 random
+configurations: lengths 8-260, spreads 0-40 %, both alphabets, all types, three modes), 32544
+float and 13928 integer values of the long-row probes: 0 differ.
+
+### Shared affine soft pass: rows of whole cache lines (branch `perf/soft-stride`, 2026-12-31)
+
+**Found** by accident, timing the soft pass on equal against mixed B lengths (looking for
+the ragged mask's cost, which the soft pass does not have): lengths 49-51 ran FASTER than
+exactly 50.  By length, equal-length batches, the affine shared pass (nighthaven, AVX2,
+Mcell/s, double, 22 rows): 44: 550, 45: 632, 46: 564, 47: 637, 48: 548, 49: 617, 50: 555,
+51: 653 ... every EVEN B length 7-19 % slower than its odd neighbours, at float32 and
+double, at 22, 40 and 100 rows.  The linear pass: flat.
+
+**Counters** (double, 22 x 50 against 22 x 51, per cell): instructions 25.6 / 25.5, cycles
+8.0 / 7.1, L1 misses 0.20 / 0.23, 4 KB aliasing ~0.01 both, store-forward blocks 0;
+`resource_stalls.sb` (store buffer full) 2.4 / 1.1.  Same code, the stores drain slower.
+
+**Cause, as far as an experiment shows it.**  The pass's tables are rows of 32-byte vectors
+at 256 bits: the three forward tables stride by n + 1 vectors, the weights and the seven
+rolling rows by n + 2.  With an odd stride, successive rows begin at alternating halves of
+a cache line.  A build with the strides padded by an environment switch (st / w2 rounded
+up to 1, 2 or 4 vectors) settled it: tables even -> every even n as fast as the odd ones;
+tables forced odd -> every n slow; both strides even -> best at every n (at 100 rows odd n
+gains 8 % from the second stride); rounding to 4 at 256 bits adds nothing.  At 128 bits
+(sse4 forced; 4 vectors a line) rounding to 4 gains 1-6 %, to 2 nothing.  WHY a row that is
+not a whole number of lines stalls the store buffer is not identified.
+
+**Now** `inter_soft_affine` rounds both strides up to an even number of vectors where a
+vector is 32 bytes (AVX2: rows of whole 64-byte lines); `inter_soft_scratch` allows one
+vector more a row.  At 512 bits nothing changes (every stride is whole lines).  **Not at
+128 bits**: the first form rounded to 4 vectors there (1-6 % on nighthaven forced to sse4)
+and wloczykij (Piledriver, 4-way 16 KB L1D) LOST wherever the padded stride became a
+multiple of 256 bytes: 40 rows, n = 60 / 61 / 62 (stride 1024 B) 0.76 / 0.75 / 0.77 float32
+and 0.72 / 0.70 / 0.74 double; 100 rows, n = 94 (1536 B) 0.94 / 0.92; every other length
+0.97-1.03.  Rows a multiple of four lines apart collide in a 4-way L1 (the `spread_rows`
+lesson), and a quarter of all lengths would land there.  So SSE and NEON keep the strides
+they had.  The linear pass keeps its strides (no effect either way: measured).  Results
+are bit-identical (only addresses move): 199524 soft scores, gradient entries and gap
+sums of 120 random configurations (both alphabets, three modes, both gap models, float32
+and double, temperatures 0.5-2), old against new build, 0 bits differ.
+
+**Measured** (nighthaven, old -> new build, best of 3 alternated, 1 thread, geomean over
+B lengths n = 44-57 / 60-69 / 94-107 at 22 / 40 / 100 rows, Mcell/s):
+
+| AVX2 | 22 rows, even n | 40 rows, even | 100 rows, even | 100 rows, odd | 22 / 40 rows, odd |
+|---|---|---|---|---|---|
+| float32 affine | 811 -> 885 (1.09) | 834 -> 963 (1.155) | 783 -> 894 (1.14) | 836 -> 897 (1.07) | 1.000 / 0.999 |
+| double affine | 561 -> 623 (1.11) | 562 -> 652 (1.16) | 457 -> 538 (1.175) | 502 -> 541 (1.08) | 0.969 / 0.981 |
+| linear, both | 0.998-1.002 | | | | |
+
+22 x 50 Local, the miRNA shape: float32 820 -> 887, double 562 -> 622.  With a busy loop on
+a distant core (nighthaven's stores are slower while the package sleeps, "Two timing
+hazards") and at 6 threads, double: even n 1.12-1.18 (1 thread) and 1.13-1.17 (6), odd n at
+100 rows 1.08, odd n at 22-40 rows 0.97-0.99.  Lengths where a stride is a multiple of 4096
+bytes (n = 126, 127) and of 2048 (n = 62, 63): new >= old at every one (double 22 x 126:
+381-428 -> 508-511).
+
+**The one loss is placement, not the strides**: double at odd n and 22-40 rows reads
+0.97-0.98 against the old build, at equal instructions (25.56 against 25.52 a cell), while
+the experiment binary with the same two strides (chosen at run time) read 1.00 there
+(644 against 646).  Whole-process cycles, six launches each, 22 x 51: old 3.67-3.82 G, new
+3.75-3.83 G, experiment 3.67-3.77 G.  See "Code placement"; not chased.
+
+**Not affected** (the same length sweep): the shared hard fills (float32, double, affine
+and linear, Local and Global) and the shared score-only kernels are flat in n; the
+per-pair soft kernel ripples 2-3 % with the vector tail (period 4 / 8), no stride effect.
+
+### The per-lane profile, letter by letter; lookup planes in registers (branch `perf/inter-profile-shuffle`, 2026-12-31)
+
+**Found** by profiling the fleet cells nwgrad led by the least (`nighthaven-all9`: protein
+L100 score-only and paths, 1.09-1.45x the best competitor).  `perf` on nighthaven (AVX2,
+symbols build, int16 lanes, BLOSUM62): in the shared score kernel
+`InterCommon::build_profile` took 31.5 % of the samples beside the kernel's 64 %; in every
+own-fill protein cell `striped_profile_build` took 14-20 %.  Three changes, each
+bit-identical (values are loaded, never computed):
+
+1. **The shared kernels' profile is built letter by letter** (`build_profile_by_letter`,
+   inter_kernel_impl.inl; alphabets over 8 letters and up to 32, the lane types whose row
+   lookup is a shuffle: int16 and 4-byte lanes from SSSE3 / NEON, every type at AVX-512).
+   The old build looped lanes x letters with a scalar `d[j] = pr[bl[j]]` per row of n
+   elements, plus per-lane bookkeeping of which letters each A uses.  Now the lanes' B codes
+   are laid end to end once (W rows of np, the pad as letter 0) and each letter that ANY
+   lane's A uses is one `striped_profile_row_idx` call over all of it: W * np elements, a
+   whole number of vectors, no tail.  A lane gets rows for the union's letters (at protein
+   lengths: the letters it uses anyway); `row_profile` reads through the same per-lane
+   offsets.  The first form tried called the shuffle lookup per (lane, letter): it rebuilt
+   the lookup's tables 16 x 20 times a group for rows of n elements and LOST at short
+   lengths (shared score 0.85 / 0.89 / 0.97 at L20 / 30 / 40, 1.07-1.08 at L60-L150).
+2. **The int16 lookup's byte planes stay in registers** (`striped_lookup_i16`,
+   kernels_impl.inl; from 16 symbols).  The planes (low / high bytes of the row's 32
+   entries) were written byte by byte on the stack and then loaded 16 at a time: no store
+   forwards to such a load, and `perf annotate` had 20 % of the build's samples on that
+   one `vmovdqa`.  Now entries 0-15 come from the row and entries 16.. from the row's last
+   16 (an overlapping window: nothing is read past the row) moved down by one byte shuffle
+   (`kLookupDown`).  A first cure -- the row copied into a zeroed table, split from there
+   -- stalled the same way and was a LOSS: own route 0.85-0.97 on nighthaven, 0.71-0.91 on
+   wloczykij.  Under 16 symbols (DNA): the byte loop, as before.
+3. **The 4-byte lookup (float32 / int32 lanes) likewise** takes its planes straight from
+   the row (x86 below AVX-512 and NEON; AVX-512 still copies into its table).
+
+**Measured**, new / old throughput (`p_ips3.py`-style: protein, BLOSUM62 11 + k and 4k,
++-10 % lengths with 30 % substitutions and the fleet's L100 / L300 fixtures; score-only,
+path, hard gradient; Global and Local, affine and linear; 1 thread; alternated processes,
+best of 2 rounds; every cell's result hashed: 1008 cells per host, 0 differ).  int16 lanes
+(integral parameters: every class runs them):
+
+| | L20 | L30 | L40 | L60 | L100 | L150 | L300 |
+|---|---|---|---|---|---|---|---|
+| nighthaven AVX2, default route: score | 2.39 | 2.04 | 1.70 | 1.47 | 1.10 | 1.05 | 1.01 |
+| path | 1.63 | 1.49 | 1.38 | 1.31 | 1.12 | 1.05 | 1.00 |
+| hard | 1.26 | 1.27 | 1.28 | 1.26 | 1.11 | 1.05 | 0.99 |
+| nighthaven, own fills only: score / path | 1.31 / 1.08 | 1.30 / 1.07 | 1.21 / 1.08 | 1.15 / 1.09 | 1.08 / 1.05 | 1.05 / 1.03 | 1.01 / 1.02 |
+| nighthaven, shared only: score / path | 2.26 / 1.54 | 2.11 / 1.53 | 1.79 / 1.43 | 1.48 / 1.29 | 1.21 / 1.12 | 1.14 / 1.08 | 1.03 / 1.02 |
+| wloczykij sse4, default route: score | 1.51 | 1.56 | 1.47 | 1.28 | 1.12 | 0.99 | 1.00 |
+| path / hard | 1.22 / 1.10 | 1.27 / 1.15 | 1.25 / 1.17 | 1.17 / 1.13 | 1.05 / 1.05 | 1.02 / 1.02 | 1.01 / 1.00 |
+| wloczykij, own fills only: score | 1.21 | 1.17 | 1.12 | 1.06 | 1.02 | 1.01 | 1.01 |
+
+(Those are before the cap re-fit below, which moves L60-L300 score-only and linear cells
+further.)  Real-valued float32 (4-byte lanes), nighthaven: shared score 1.62 / 1.39 / 1.26
+/ 1.18 / 1.10 at L20 / 30 / 40 / 60 / 100, own score 1.19 / 1.17 / 1.11 / 1.05 / 1.04; of
+that the 4-byte planes alone gave float32 up to 1.20 (own, L20) and nothing lost; double
+(no shuffle below AVX-512) 1.00.
+
+**Skynet builds disturb wloczykij's timings**: skynet is its guest, and a 40-job C++ build
+there during one sweep round made Piledriver's own-route column read 0.86 at L30 and 1.52
+at L150.  The "not both at once" rule covers builds, not only timing runs.
+
+**The linear cap's override could only lower it** (`inter_linear_cap`, simd_levels.hpp): the
+`inter_linear_*_gather_cells` / `inter_global_linear_*` overrides were min-ed with the
+compiled `linear_gather`, so `None` ("no cap") left the compiled cap standing, and every
+sweep's "every cap off" arm (gate_sweep.py's `inter`, mine) read shared = own for linear
+pairs past it.  The shared linear fill had therefore never been measured beyond L60-L75
+(4000-6000 cells) for the integer types.  An override now REPLACES the compiled cap, as
+every other gate's does (of the two that can apply, the smaller).
+
+**The gather caps, re-fit** (`kGateCapsAvx2`, `kGateCapsSse4`; alphabets over 8 letters).
+`p_gsw.py`: per cell three arms in one process, interleaved -- every inter cap off, every
+pair its own fill, the compiled default -- protein +-10 % lengths L40..L300, score-only and
+hard, affine and linear, Global and Local, 1 and 6 threads (8 on wloczykij), 10^7 cells x
+threads a call; lane kinds: int16 (integral parameters), real-valued float32 and double,
+int32 with parameters int16 cannot hold.  own / shared time, 1 thread (6 threads within
+0.05 of it unless noted):
+
+| AVX2 (nighthaven) | L40 | L60 | L80 | L100 | L120 | L150 | L200 | L250 | L300 |
+|---|---|---|---|---|---|---|---|---|---|
+| int16 score affine Global / Local | 2.56 / 2.49 | 1.88 / 1.81 | 1.53 / 1.52 | 1.34 / 1.39 | 1.19 / 1.25 | 1.07 / 1.11 | 0.95 / 0.97 | 0.86 / 0.89 | 0.79 / 0.82 |
+| int16 score linear Global / Local | 2.81 / 2.83 | 1.99 / 2.00 | 1.60 / 1.62 | 1.37 / 1.39 | 1.20 / 1.24 | 1.05 / 1.08 | 0.89 / 0.91 | 0.79 / 0.81 | 0.73 / 0.75 |
+| int16 hard linear Global / Local | 1.84 / 2.02 | 1.77 / 2.04 | 1.61 / 1.86 | 1.48 / 1.69 | 1.44 / 1.56 | 1.34 / 1.49 | 1.15 / 1.30 | 1.07 / 1.14 | 1.00 / 1.08 |
+| float32 score affine Global / Local | 2.83 / 2.94 | 2.15 / 2.18 | 1.85 / 1.76 | 1.61 / 1.53 | 1.48 / 1.39 | 1.35 / 1.24 | 1.24 / 1.14 | 1.17 / 1.06 | 1.11 / 1.00 |
+| float32 score linear Global / Local | 3.06 / 2.19 | 2.02 / 1.45 | 1.54 / 1.11 | 1.28 / 0.90 | 1.11 / 0.78 | 0.94 / 0.66 | 0.79 / 0.55 | 0.71 / 0.49 | 0.64 / 0.45 |
+| float32 hard linear Global / Local | 1.82 / 2.03 | 2.45 / 1.85 | 2.21 / 1.61 | 1.62 / 1.44 | 1.44 / 1.37 | 1.26 / 1.24 | 1.07 / 1.10 | 0.98 / 0.95 | 0.91 / 0.81 |
+| int32 score affine Global / Local | 3.03 / 1.82 | 1.96 / 1.40 | 1.54 / 1.17 | 1.29 / 1.06 | 1.14 / 0.99 | 1.05 / 0.94 | 0.92 / 0.86 | 0.86 / 0.83 | 0.82 / 0.80 |
+| int32 score linear Global / Local | 3.58 / 2.07 | 1.96 / 1.53 | 1.66 / 1.27 | 1.39 / 1.12 | 1.22 / 1.02 | 1.06 / 0.91 | 0.92 / 0.84 | 0.85 / 0.79 | 0.79 / 0.75 |
+| int32 hard linear Global / Local | 2.24 / 2.71 | 2.63 / 1.99 | 1.81 / 1.71 | 1.68 / 1.67 | 1.50 / 1.51 | 1.38 / 1.31 | 1.29 / 1.22 | 1.31 / 1.18 | 1.43 / 1.24 |
+| int32 hard affine Global / Local | 2.38 / 2.29 | 2.23 / 2.27 | 2.12 / 2.08 | 1.98 / 1.95 | 1.85 / 1.83 | 1.62 / 1.68 | 1.46 / 1.60 | 1.38 / 1.54 | 1.33 / 1.48 |
+
+At 6 threads the hard fills leave the cache from L200 (int16 / int32 linear at L300 0.59-
+1.03, affine at L200 0.2-0.5): the byte budget's business, which already stops them.
+Double: its caps hold (score affine crosses at L80-L100, hard linear at L120-L150).
+New AVX2 caps, in cells (M+1)(n+1), each between two sweep lengths (the geometric mean
+length): int16 score affine and linear, both modes 30350 (L150 in, L200 out; were 10300 /
+3800), hard linear 75560 (4000); float32 score affine Local 75560, Global 110000 (31000),
+score linear Local 8180 (3800), Global 18270 (10300), hard linear 50450 (20000); int32
+score affine Local 12220, Global 18270 (1700: it never shared), score linear Local 12220,
+Global 30350 (3800), hard linear 75560 (4000), and its one-thread table budget 12288 KiB as
+float32's (2048: the int32 own fills that budget was set against now run narrowed, and a
+pair that reaches int32's gate cannot narrow).
+
+SSE4: nighthaven forced to the level and wloczykij (Piledriver) agree in direction and
+differ in degree (Piledriver's own integer score kernels cross one or two lengths sooner,
+its float ones later); the nearer crossover is taken.  float32 score affine Local 50450,
+Global 110000 (6600), score linear 4330 / 12220 (1700 / 3800), hard linear 50450 (20000);
+int16 score affine 50450 (14700), score linear 18270 (3800), hard linear 200000 (4000:
+shared wins 1.45-1.9x through L300 on both hosts; the byte budget ends it); int32 score
+affine 30350 (0 / 1700), score linear 8180 (3800 / 1700).  SSE2, AVX-512 and NEON keep
+their tables: unmeasured (solace and spot were away), and since the build got cheaper
+there too, their caps are now too LOW rather than wrong.
+
+**Validated** by the same sweep on the re-fit build: the default's speed against the better
+arm's, geomean over the 44 cells of each (level, threads, lanes, output), before -> after.
+nighthaven AVX2, 1 thread: int16 hard 0.869 -> 0.993, score 0.893 -> 0.996; int32 hard
+0.795 -> 0.991, score 0.834 -> 0.997; float32 score 0.970 -> 1.000, hard 0.987 -> 0.998;
+6 threads: int16 score 0.896 -> 0.996, hard 0.896 -> 0.968; int32 score 0.826 -> 0.991, hard
+0.862 -> 0.981; float32 score 0.951 -> 0.985.  nighthaven as sse4, 1 thread: int16 hard
+0.815 -> 1.000, score 0.907 -> 0.994; float32 score 0.927 -> 1.000; int32 score 0.848 ->
+0.974 (held back for Piledriver); 6 threads the same picture (0.832 -> 0.965, 0.903 ->
+0.990, 0.922 -> 1.000, 0.838 -> 0.970).  wloczykij, 1 thread: int16 hard 0.816 -> 1.008,
+score 0.955 -> 0.998; float32 score 0.836 -> 0.978, hard 0.933 -> 0.965; int32 score 0.913
+-> 1.003; 8 threads: int16 hard 0.808 -> 0.948, float32 score 0.864 -> 0.984, int32 score
+0.875 -> 0.979.  Cells still under 0.95 are at L200-L300: hard linear fills the byte budget
+stops although they still win (int16 L250-L300: 0.60-0.87 at 6 threads on the SSE4 level,
+0.79-0.87 on AVX2), Piledriver's affine hard fills at 8 threads and L200-L250 (0.50-0.61:
+the SSE table budget is nighthaven's, as before this branch), and float32 on Piledriver at
+L250-L300.  At 6 threads the hard affine cells read 0.87-0.92 at L100-L200 with the SAME
+plan as the open arm (checked: 776 vs 767 ns a pair at L80, identical `_inter_plan()`):
+scatter between arms of ~40 ms calls, not a gate.
+
+**Tests.** `test_interpair_profile.py` gained lanes whose A's share no letter (none of them
+the alphabet's first; a one-letter A): the union's extra rows must change nothing.
+`test_profile_build.cpp` (the lookup against its definition, every type and level): a
+planted off-by-one in the plane shift (`kLookupDown + (31 - nalpha)`) fails its int16 case.
+Suites: nighthaven Python 9229 passed / 100 skipped on every build of the branch; skynet
+`[profile]` at sse4 / sse2.  AVX-512 and NEON: compiled (gcc, aarch64 cross), not run.
 
 ### The int8 score tier (branch `proto/int8`, 2026-11-07)
 

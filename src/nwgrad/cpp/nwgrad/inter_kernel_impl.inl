@@ -459,6 +459,7 @@ struct InterCommon {
         const int np = (n + IW - 1) / IW * IW;   // whole W-blocks: row_profile reads past n
         std::vector<int>& qo = qoff_buf();
         qo.assign(static_cast<size_t>(IW) * na, -1);
+        if (kProfileByLetter && na <= 32) { build_profile_by_letter(qo, np); return; }
         size_t rows = 0;
         for (int l = 0; l < IW; ++l) {
             int* o = qo.data() + static_cast<size_t>(l) * na;
@@ -486,6 +487,58 @@ struct InterCommon {
                 for (int j = nl; j < np; ++j) d[j] = pr[0];   // ragged pad, then the block's tail
                 at += static_cast<size_t>(np);
             }
+        }
+        qp = qd; qoff = qo.data(); npad = np;
+    }
+    // The same profile built letter by letter where the row lookup is a shuffle (the
+    // striped build's striped_profile_row_idx: int16 and 4-byte types from SSSE3 / NEON,
+    // every type at AVX-512; up to 32 letters).  The lookup's tables are a letter's, not a
+    // lane's, and it writes whole vectors only: called per (lane, letter) it rebuilt them
+    // 16 x 20 times a group for rows of n elements and left a scalar tail each time (protein
+    // L30: 10 % SLOWER than the scalar loop; L60-L150 4-8 % faster).  So the lanes' B codes
+    // are laid end to end once (IW rows of np, the pad as letter 0: pr[0], what the scalar
+    // form writes there) and each letter any lane's A uses is ONE lookup over all of it, a
+    // whole number of vectors (np is a multiple of IW).  A lane gets a row for every letter
+    // of the union, which at protein lengths is the letters it uses anyway; row_profile
+    // reads through the same per-lane offsets.  Bit patterns moved, never values.
+    static constexpr bool kProfileByLetter =
+#if defined(NWGRAD_PROFILE_AVX512)
+        true;
+#elif defined(NWGRAD_PROFILE_SHUFFLE)
+        std::is_same_v<T, std::int16_t> || sizeof(T) == 4;
+#else
+        false;
+#endif
+    void build_profile_by_letter(std::vector<int>& qo, int np) {
+        const int na = J.nalpha, n = J.n;
+        bool used[32] = {};
+        for (int l = 0; l < IW; ++l) {
+            const unsigned char* al = J.a[l];
+            for (int i = 0; i < J.m[l]; ++i) used[al[i]] = true;
+            if (J.m[l] < J.M) used[0] = true;
+        }
+        size_t nu = 0;
+        for (int c = 0; c < na; ++c) nu += used[c];
+        const size_t blk = static_cast<size_t>(IW) * np;       // one letter: every lane's row
+        const size_t elems = nu * blk;
+        if (nu == 0 || static_cast<uint64_t>(elems) * sizeof(T) > static_cast<uint64_t>(J.prof_max)) return;
+        std::vector<T>& q = q_buf();
+        const size_t idx_elems = (blk + sizeof(T) - 1) / sizeof(T);   // the codes, in q's own tail
+        if (q.size() < elems + idx_elems) q.resize(elems + idx_elems);
+        T* qd = q.data();
+        unsigned char* idx = reinterpret_cast<unsigned char*>(qd + elems);
+        for (int l = 0; l < IW; ++l) {
+            const int nl = J.nb ? J.nb[l] : n;
+            unsigned char* d = idx + static_cast<size_t>(l) * np;
+            if (nl > 0) std::memcpy(d, J.b[l], static_cast<size_t>(nl));   // an empty B may be a null pointer
+            if (np > nl) std::memset(d + nl, 0, static_cast<size_t>(np - nl));
+        }
+        size_t at = 0;
+        for (int c = 0; c < na; ++c) {
+            if (!used[c]) continue;
+            striped_profile_row_idx(qd + at, J.blk + static_cast<size_t>(c) * na, idx, blk, na);
+            for (int l = 0; l < IW; ++l) qo[static_cast<size_t>(l) * na + c] = static_cast<int>(at + static_cast<size_t>(l) * np);
+            at += blk;
         }
         qp = qd; qoff = qo.data(); npad = np;
     }
@@ -949,6 +1002,13 @@ static void inter_score_affine(InterJobT<T>& J) noexcept {
     const C cm(J);
     const auto sub = cm.sub();
     const int n = J.n, M = J.M;
+    // Ragged (lanes of mixed B length): the columns up to the shortest lane's end are real in
+    // every lane, so the Local best needs its column mask only past them -- and a group's B
+    // lengths are neighbours in the plan's order, so that is a few columns of the row.  (The
+    // mask on every column, a broadcast, a compare and an and, cost a quarter of the kernel:
+    // int16 affine Local, pairs of 300 +-10 %, 8100 Mcell/s against 12000 on equal lengths.)
+    [[maybe_unused]] int nmin = n;
+    if constexpr (Ragged) for (int l = 0; l < W; ++l) nmin = std::min(nmin, J.nb[l]);
     const bool local = J.align_mode == 1, glocal = J.align_mode == 2;
     ivd* VM = reinterpret_cast<ivd*>(J.VM);
     ivd* VX = reinterpret_cast<ivd*>(J.VX);
@@ -1012,7 +1072,7 @@ static void inter_score_affine(InterJobT<T>& J) noexcept {
             lm = mv; lx = x; ly = y;
             if (local) {
                 ivl keep = live;
-                if constexpr (Ragged) keep &= (z + static_cast<T>(j)) <= cm.nbv;
+                if constexpr (Ragged) { if (j > nmin) keep &= (z + static_cast<T>(j)) <= cm.nbv; }
                 vbest = ivmax(vbest, ivsel(keep, ivmax(mv, ivmax(x, y)), z));
             }
         }
@@ -1029,6 +1089,13 @@ static void inter_score_linear(InterJobT<T>& J) noexcept {
     const C cm(J);
     const auto sub = cm.sub();
     const int n = J.n, M = J.M;
+    // Ragged (lanes of mixed B length): the columns up to the shortest lane's end are real in
+    // every lane, so the Local best needs its column mask only past them -- and a group's B
+    // lengths are neighbours in the plan's order, so that is a few columns of the row.  (The
+    // mask on every column, a broadcast, a compare and an and, cost a quarter of the kernel:
+    // int16 affine Local, pairs of 300 +-10 %, 8100 Mcell/s against 12000 on equal lengths.)
+    [[maybe_unused]] int nmin = n;
+    if constexpr (Ragged) for (int l = 0; l < W; ++l) nmin = std::min(nmin, J.nb[l]);
     const bool local = J.align_mode == 1, glocal = J.align_mode == 2;
     ivd* H = reinterpret_cast<ivd*>(J.VM);
     const ivd z = {};
@@ -1078,7 +1145,7 @@ static void inter_score_linear(InterJobT<T>& J) noexcept {
             lh = v;
             if (local) {
                 ivl keep = live;
-                if constexpr (Ragged) keep &= (z + static_cast<T>(j)) <= cm.nbv;
+                if constexpr (Ragged) { if (j > nmin) keep &= (z + static_cast<T>(j)) <= cm.nbv; }
                 vbest = ivmax(vbest, ivsel(keep, v, z));
             }
         }
@@ -1110,6 +1177,13 @@ static void inter_score_affine_pos(InterJobT<T>& J) noexcept {
     const C cm(J);
     const auto sub = cm.sub();
     const int n = J.n, M = J.M;
+    // Ragged (lanes of mixed B length): the columns up to the shortest lane's end are real in
+    // every lane, so the Local best needs its column mask only past them -- and a group's B
+    // lengths are neighbours in the plan's order, so that is a few columns of the row.  (The
+    // mask on every column, a broadcast, a compare and an and, cost a quarter of the kernel:
+    // int16 affine Local, pairs of 300 +-10 %, 8100 Mcell/s against 12000 on equal lengths.)
+    [[maybe_unused]] int nmin = n;
+    if constexpr (Ragged) for (int l = 0; l < W; ++l) nmin = std::min(nmin, J.nb[l]);
     const bool local = J.align_mode == 1, glocal = J.align_mode == 2;
     ivd* D = reinterpret_cast<ivd*>(J.VM);
     ivd* X = reinterpret_cast<ivd*>(J.VX);
@@ -1166,7 +1240,7 @@ static void inter_score_affine_pos(InterJobT<T>& J) noexcept {
             dd = du; lmx = mx; ly = y;
             if (local) {
                 ivl keep = live;
-                if constexpr (Ragged) keep &= (z + static_cast<T>(j)) <= cm.nbv;
+                if constexpr (Ragged) { if (j > nmin) keep &= (z + static_cast<T>(j)) <= cm.nbv; }
                 vbest = ivmax(vbest, ivsel(keep, MOnly ? mv : dn, z));
             }
         }

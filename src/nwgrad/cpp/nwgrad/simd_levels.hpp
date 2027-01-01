@@ -1736,10 +1736,10 @@ inline constexpr GateLevelCaps kGateCapsSse    { {       6600,     1700,      20
 // Local affine L60 1.16, L80 0.91.  The caps had all been 1900 cells (L43): the default ran at
 // 0.67-0.80 of the groups at L40-L60, and an int64 batch with narrow parameters at 0.49-0.63
 // at L60-L100 (its groups take the byte-table lookup: 9500 Mcell/s against 6200).
-inline constexpr GateLevelCaps kGateCapsAvx2   { {      31000,     3800,      20000,     3072,      12288,       4700,     220000, kGateNoCap,      31000,      10300,      31000,      31000,          0, 600, 300 },   // float32 (band: 2026-12-24, below)
+inline constexpr GateLevelCaps kGateCapsAvx2   { {      75560,     8180,      50450,     3072,      12288,       4700,     220000, kGateNoCap,     110000,      18270,      75560,     110000,          0, 600, 300 },   // float32 (band: 2026-12-24, below; gather caps: 2026-12-31, "profile by letter")
                                                  {       6600,     1700,      20000,     3072,      12288,       1900, kGateNoCap, kGateNoCap,       6600,       6600,       6600,       6600,      30000, 350,   0 },   // double (small_glob_lin, band: 2026-12-24)
-                                                 {      10300,     3800,       4000,     1280,       1536,      41000,    1000000, kGateNoCap,      10300,       3800,      10300,      10300,     600000 },   // int16 (2026-12-16, below; score_*: 2026-12-30, "protein score-only")
-                                                 {       1700,     3800,       4000,     2560,       2048,       5000,       8000, kGateNoCap,       1700,       3800,       1700,       1700,      14000, 0, 0, 8000 },   // int32 (small_*: 2026-12-27, below)
+                                                 {      30350,    30350,      75560,     1280,       1536,     262144,    1000000, kGateNoCap,      30350,      30350,      30350,      30350,     600000, 0, 0, 600000 },   // int16 (2026-12-16, below; gather caps: 2026-12-31, "profile by letter")
+                                                 {      12220,    12220,      75560,     2560,      12288,       5000,       8000, kGateNoCap,      18270,      30350,      12220,      18270,      14000, 0, 0, 8000 },   // int32 (small_*: 2026-12-27, below; gather caps, group_kb_1: 2026-12-31, "profile by letter")
                                                  {       3800,     1700,       2500,     3072,      12288,       2800,       1900, kGateNoCap,       3800,       1700,       3800,       3800 },
                                                  3584, 20480, 46000,   // soft: 2026-12-30, "kSoftLinearCellsAvx2One" below
                                                  { 1000, 2000, 0, 5000 }, { 0, 0, 0, 0 }, 16384, 125000 };
@@ -1878,6 +1878,21 @@ inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8
 //     The mixed
 //     batch that lost under the first raise (miRNA + DNA L300-500, Local 1.15-1.24) is the
 //     Local cap's business: with 41000 it runs as before (mix shape, default / best 0.94-1.0).
+//   score_small_local re-set 2026-12-31, 41000 -> 262144 affine / 600000 linear
+//     (score_small_local_lin).  The shared kernels' ragged column mask had been applied at
+//     every column (a broadcast, a compare and an and beside the Local best: 8100 Mcell/s on
+//     +-10 % lengths against 11400-12100 on equal ones); it now runs only past the shortest
+//     lane's end, and the losses that set 41000 went with it.  gate_sweep_dna.py, +2 / -4 with
+//     4 + 2k and +1 / -1 with 2 + k, shared / own, 1 and 6 threads alike: +-10 % squares
+//     affine 1.40 / 1.29 / 1.20 / 1.12 / 1.08 at L200 / 250 / 300 / 400 / 500, 0.87-1.04 at
+//     L600-L850 (both arms one route from 2^18 cells at one thread); linear 1.64 / 1.42 /
+//     1.30 / 1.29 / 1.21 at L200 / 300 / 400 / 500 / 700, 1.02-1.10 at L1000; m x L (m 22-200)
+//     1.1-2.2 to L1000; the mixed batch that sank the first raise (half 22 x 50, half 0.6-1.67
+//     L) affine 1.26-1.31 / 1.06-1.12 at L200 / L300 and 0.99-1.05 from L400, linear 1.49 /
+//     1.28 / 1.11-1.27 / 1.15-1.20 / 1.04 at L200 / 300 / 400 / 500 / 700 and 0.59-1.00 at
+//     L1000; lengths L/2..2L the same (linear L1000 0.93).  int32 pairs that pass int16's
+//     quarter rule take this row (their narrowed groups); int32's own caps stay (its kernel
+//     at int32 lanes loses from L400: 0.55-0.86).
 //   group_kb / group_kb_1 (hard and path fills; protein and DNA of +-10 % lengths, shared /
 //     own speed with the own fill now the Scores one, Aligner::auto_scores_): 6 threads the
 //     shared fill wins to L130 against the old own fill (1.2-2.0x) and collapses from L200
@@ -1931,12 +1946,33 @@ inline constexpr GateLevelCaps kGateCapsNeon   { {      10300,     1700,       8
 // SSE2 keeps "never" (unmeasured).
 inline constexpr GateLevelCaps kGateCapsSse4 = [] {
     GateLevelCaps c = kGateCapsSse;
-    c.i16.score_small_local = 41000; c.i16.score_small_global = 41000;
-    c.i16.score_affine = c.i16.score_affine_g = c.i16.score_affine_1 = c.i16.score_affine_g1 = 14700;
-    c.i16.score_linear = c.i16.score_linear_g = 3800;
+    c.i16.score_small_local = 262144; c.i16.score_small_global = 41000;
+    // Local re-set 2026-12-31 with the ragged mask past the shortest lane only (it had cost
+    // the shared kernel 1.14-1.66x on +-10 % lengths here): wloczykij (Piledriver) and
+    // nighthaven forced to sse4, shared / own: affine squares 1.25 / 1.11 / 1.09 / 1.07 and
+    // 1.15 / 1.08 / 1.06 / 1.06 at L200 / 300 / 400 / 500, mixed and L/2..2L batches 1.00-1.18;
+    // linear squares 1.20 / 1.07 / 1.08 / 1.06 and 1.30 / 1.20 / 1.15 / 1.13, but mixed batches
+    // 0.93-0.99 at L400-L700 on Piledriver (nighthaven 1.02-1.05) -> linear 130000 (~L360).
+    // m x L with m <= 48 loses from 500 columns under either cap (0.81-0.92), as before.
+    c.i16.score_small_local_lin = 130000;
+    // (those two caps, 14700 and 3800, were re-set on 2026-12-31: at the lambda's end)
     // float32 Global over <= 8 letters (2026-12-24, below): the own striped kernels win
     // without the band here, related and unrelated pairs alike.
     c.f32.score_small_global = 70000; c.f32_small_global_lin = 8000;
+    // Alphabets over 8 letters, re-set 2026-12-31 after the shared kernels' profile went
+    // letter by letter ("The per-lane profile, letter by letter" in AGENTS.md has the sweep:
+    // nighthaven forced to sse4 and wloczykij, every cap off / own fill, +-10 % lengths, real
+    // float32, int16 lanes, int32 lanes too wide to narrow).  Each cap sits between the last
+    // length where the shared kernel won by 5 % at both thread counts on BOTH hosts and the
+    // next; where the hosts differ the nearer crossover is taken (Piledriver's own int
+    // kernels cross 1-2 lengths sooner).  linear_gather had never been swept past its old
+    // value: the override could only lower it.
+    c.f32.score_affine = c.f32.score_affine_1 = 50450; c.f32.score_affine_g = c.f32.score_affine_g1 = 110000;
+    c.f32.score_linear = 4330; c.f32.score_linear_g = 12220; c.f32.linear_gather = 50450;
+    c.i16.score_affine = c.i16.score_affine_g = c.i16.score_affine_1 = c.i16.score_affine_g1 = 50450;
+    c.i16.score_linear = c.i16.score_linear_g = 18270; c.i16.linear_gather = 200000;
+    c.i32.score_affine = c.i32.score_affine_g = c.i32.score_affine_1 = c.i32.score_affine_g1 = 30350;
+    c.i32.score_linear = c.i32.score_linear_g = 8180;
     return c;
 }();
 inline constexpr GateLevelCaps kGateCapsSse2 = [] {
@@ -2230,11 +2266,18 @@ template <class T, bool Global>
 inline size_t inter_linear_cap(size_t nalpha, int level) noexcept {
     const GateTypeCaps& c = gate_caps(level).of<T>();
     if (nalpha <= 8) return c.linear_small == kGateNoCap ? SIZE_MAX : c.linear_small;
+    // An override REPLACES the compiled cap (None, kGateOff: no cap), as every other gate's
+    // does; of two that apply (the type's, Global's) the smaller.  Until 2026-12-31 an
+    // override could only lower the compiled cap, so no sweep's "every cap off" arm ran the
+    // shared linear fill past it: every linear table read shared = own from there.
     const uint32_t def = c.linear_gather;
-    size_t cap = def == kGateNoCap ? SIZE_MAX : def;
-    auto take = [&cap](Gate g) {
+    size_t cap = SIZE_MAX;
+    bool any = false;
+    auto take = [&cap, &any](Gate g) {
         const int64_t o = gate_override(g);
-        if (o >= 0 && static_cast<size_t>(o) < cap) cap = static_cast<size_t>(o);
+        if (o < 0) return;
+        any = true;
+        if (o != kGateOff && static_cast<size_t>(o) < cap) cap = static_cast<size_t>(o);
     };
     if constexpr (std::is_integral_v<T>) take(Gate::InterLinearIntGatherCells);
     else if constexpr (std::is_same_v<T, float>) take(Gate::InterLinearF32GatherCells);
@@ -2243,6 +2286,7 @@ inline size_t inter_linear_cap(size_t nalpha, int level) noexcept {
         if constexpr (std::is_integral_v<T>) take(Gate::InterGlobalLinearIntCells);
         else if constexpr (std::is_same_v<T, float>) take(Gate::InterGlobalLinearF32Cells);
     }
+    if (!any) cap = def == kGateNoCap ? SIZE_MAX : def;
     return cap;
 }
 // Whether a pair of lengths (la, lb) may join a shared group on `level`: its W lanes'
@@ -2722,9 +2766,11 @@ inline bool inter_pair_fits(size_t la, size_t lb, bool affine, bool soft, int W,
 // maxima, and 11 more rows for the letter masks (<= 8), the two ragged column masks and
 // the gathered match row — kept here and NOT in thread_local vectors, which made every
 // soft call abort on macOS (gcc's emulated TLS; see inter_soft_impl.inl).
+// The affine pass rounds its two row strides (n + 1 and n + 2 vectors) up to an even count
+// at 256 bits (rows of whole 64-byte lines), one vector more a row: hence n + 2 and n + 3.
 inline size_t inter_soft_scratch(int n, int M, int W) {
-    return (3 * static_cast<size_t>(M + 1) * (n + 1) + static_cast<size_t>(M + 1) * (n + 2) +
-            18 * static_cast<size_t>(n + 2) + 2 * static_cast<size_t>(M + 1)) * W;
+    return (3 * static_cast<size_t>(M + 1) * (n + 2) + static_cast<size_t>(M + 1) * (n + 3) +
+            18 * static_cast<size_t>(n + 3) + 2 * static_cast<size_t>(M + 1)) * W;
 }
 
 // Whole-row banded kernel for the GuideBanded path.  viterbi_affine_simd (in
