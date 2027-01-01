@@ -530,8 +530,8 @@ struct InterCommon {
         for (int l = 0; l < IW; ++l) {
             const int nl = J.nb ? J.nb[l] : n;
             unsigned char* d = idx + static_cast<size_t>(l) * np;
-            std::memcpy(d, J.b[l], static_cast<size_t>(nl));
-            std::memset(d + nl, 0, static_cast<size_t>(np - nl));
+            if (nl > 0) std::memcpy(d, J.b[l], static_cast<size_t>(nl));   // an empty B may be a null pointer
+            if (np > nl) std::memset(d + nl, 0, static_cast<size_t>(np - nl));
         }
         size_t at = 0;
         for (int c = 0; c < na; ++c) {
