@@ -1887,6 +1887,34 @@ ties, guide, gradient).
 - Tests: `test_grid.cpp` `[linear]` (every mode x type x backend, ties, 0.1 / 0 / negative
   extends, int16 both regimes, one-column / narrow / short sequences, cutoff 1, `auto`
   routing), `test_grid.py` (batch, every type and mode, grid and auto).
+- **int16 Local floor: 1000 rows on AVX2 and 700 at sse2 / sse4, was 1500** (branch
+  `perf/linear-grid-local-floor`, 2027-01-01).  Two findings led to it.  (1) The fleet re-run read DNA
+  L1000 Local linear int16 paths at 0.71 of the previous tree.  It was no regression: on
+  BOTH trees that cell has three launch-dependent states, ~5050 Mcell/s in most launches,
+  ~4630 in one of five, 3300-3800 in one of fifteen (nighthaven; 40 launches a tree under
+  `setarch -R` with environment padding of 0-9472 bytes; the state follows the padding
+  irregularly, and neither the hash seed nor `NWGRAD_TABLE_SPREAD` selects it).  Counters, slow
+  against fast launches: memory-ordering machine clears 5-8 M against 0.15-0.3 M per 2 s,
+  loads-bound cycles x3-4, cache and TLB misses equal.  Only the linear code-table fill at
+  this size has it: Glocal (Grid at 800 rows) reads 7240-7300 in every launch, an int32
+  batch (Grid, narrowed) 5330-5350, protein L300 steady.  Cause not established; what
+  fits: the fill keeps ~11 streams of ~2.2 KB alive beside the arriving code row, the edge
+  of a 12-way L1, and an L1 eviction under an in-flight load raises that clear.  (2) Grid
+  at those rows is as fast or faster, and has no such state.  Paths, +-7 % lengths, Grid /
+  table fill (best launches), nighthaven AVX2 1 | 6 threads: DNA L700 1.01 | 0.99, L850 1.12
+  | 1.08, L1000 1.17 | 1.11, L1200 1.30 | 1.26, L1400 1.37 | 1.32; protein L700 0.84 |
+  0.90, L850 0.96 | 0.97, L1000 0.975 | 1.03, L1200 1.10 | 1.10, L1400 1.20 | 1.29; forced
+  sse4, 1 thread: DNA L850 1.26, L1000 1.41, L1200 1.64; protein L850 0.99, L1000 1.07,
+  L1200 1.34.  With the floor at 1000, the fleet cell over 14 launches, old -> new: paths
+  4624-5135 -> 5332-5360 (one launch 4718), hard gradients 3472-5153 -> 5333-5362.
+  Protein at exactly L1000 gives up 2.5 % against the table fill's best launch.  The SSE
+  levels take 700: on wloczykij (Piledriver) Grid beats what `auto` ran from L550 on (1 | 8
+  threads: DNA L550 1.25 | 1.23, L700 1.37 | 1.34, L850 1.40 | 1.46, L1000 1.08-1.21 with
+  the floor at 1000 splitting it; protein L550 1.09 | 1.03, L700 1.18 | 1.23, L850 1.20 |
+  1.38), and nighthaven forced to sse4 agrees from L700 (DNA 1.25, protein 0.99; L550
+  protein 0.92).  Global / Glocal (800 rows), AVX-512 and NEON (never) unchanged.
+  `test_grid.cpp` pins the floors per level (600 rows: never; 800: the SSE levels only;
+  1100: every x86 level below AVX-512).
 
 **Grid's base block, striped (branch `proto/grid-base-simd`, 2026-11-10).**  `grid_base`
 re-filled every base rectangle with the scalar Pointers fill (a loop-carried Y, three code
@@ -2028,6 +2056,84 @@ and fill, path and hard; `test_grid.cpp` "floating auto takes Grid below hb_cuto
   0.05 GB vs 0.79 GB pointers, 6.0 GB H).  Opt-in: `auto` never picks it for linear. Tests: optimal score (exact on the
   integral fixture), real alignment, `g·params == score`; a mutation forcing the middle
   split fails 10 of them.
+
+### The linear H walk with its state in locals (branch `perf/linear-h-walk`, 2027-01-01)
+
+**Why.** The short linear-gap path cells are the thinnest left against competitors (fleet
+run of 2026-12-31: DNA L100 Global linear path 1.04-1.09x WFA2, miRNA 1.10x SeqAn3, protein
+L100 1.13x), and the walk is 46 % of DNA L100's time and 77 % of miRNA's.  Its profile has no
+hot spot: twenty sites at 2-6 %, multiplies and stack reloads.  Each step read H through
+`cell_index` (a layout test and one or two multiplies a read, two or three reads a step)
+and reloaded through `this` whatever `emit` might have written: the strides, the lane, the
+extend (and its cast), the matrix block, the code pointers.
+
+**What.** `walk_linear_impl`, untracked, H table in the row-major or the inter-pair layout
+(`!pointers_ && !tables_striped_`): the cell's index moves by a fixed step a move (dD, dU,
+dL, computed once), the cell's value is the predecessor the previous move read, and the
+extend, the block and the codes sit in locals.  The same tests in the same order on the
+same values, so the same walk, ties included (every path, cigar and gradient hash equal:
+144 cells a host).  Striped tables, direction codes and tracked problems keep the generic
+loop.  `NWGRAD_LINEAR_H_WALK=0` restores it everywhere (read once a process).
+This is NOT the branch-free walk of 2026-12-26 (next section): the branches stay.
+
+**Measured**, one binary, switch on / off, throughput ratio; fixtures of several shapes on
+purpose (the branch-free walk had won on one and lost on the rest): the fleet's miRNA 22 x
+50, DNA L100, protein L100 / L300, synthetic DNA of equal length 60, ragged 60 and 200,
+protein of equal length 150; int16, int32 and float32 classes; path and hard gradient.
+
+| | miRNA | DNA L100 | protein L100 | DNA eq60 / rag60 | protein eq150 |
+|---|---|---|---|---|---|
+| nighthaven AVX2, Global | 1.14-1.17 | 1.10-1.11 | 1.04-1.06 | 1.10-1.14 | 1.04-1.05 |
+| nighthaven AVX2, Glocal | 1.09-1.13 | 1.07-1.11 | 1.04-1.06 | 1.08-1.14 | 1.03-1.05 |
+| nighthaven AVX2, Local | 1.07-1.09 | 1.05-1.09 | 1.03-1.05 | 1.04-1.11 | 1.01-1.03 |
+| wloczykij sse4, Global | 1.25-1.40 | 1.00 | 1.11-1.17 | 1.17-1.40 | 1.08-1.18 |
+| wloczykij sse4, Glocal | 1.17-1.24 | 1.14-1.19 | 1.10-1.12 | 1.11-1.22 | 1.06-1.11 |
+| wloczykij sse4, Local (hard / path) | 1.13-1.15 / 1.03 | 1.19-1.20 / 1.03-1.04 | 1.11-1.12 / 1.01-1.03 | 1.23-1.28 / 1.01 | 1.10-1.12 / 1.02-1.03 |
+
+Some cells read 1.00 (nighthaven: protein L300 and ragged DNA 200 Global at one thread,
+0.999-1.011; wloczykij: DNA L100 Global): presumably their pairs take a route without the
+H-table walk (direction codes, the unit-cost tier), which was not checked cell by cell.  Worst cell of the 288: 0.991.  Six threads on
+nighthaven: the same (miRNA Global 1.13-1.16, DNA L100 1.10-1.12; 0.996 the worst).
+Against the previous build (`p_ips3.py`, protein L20-L300, affine and linear, 336 cells,
+all hashes equal): score-only 0.995-1.001, path 1.02-1.05 and hard 1.01-1.02 in the geomean
+per length (single cells 0.97-1.09).
+
+**Checks.** nighthaven: the Python suite 9390 passed, 104 skipped.
+
+### The affine score-table walk with its state in locals, inter-pair tables only (branch `perf/affine-s-walk`, 2027-01-01)
+
+The same treatment for `walk_affine_impl` over score tables (not codes, untracked, fixed
+ends): the three tables' data pointers loaded once, the cell index stepped a move.  The walk
+is 44 % of the miRNA affine path call (+7 % in `emit_gap_`), 19 % of DNA L100's, 14 % of
+protein L100's (nighthaven, perf, int16 lanes).  `NWGRAD_AFFINE_S_WALK=0` restores the
+generic loop.
+
+**Inter-pair tables only** (`inter_w_ != 0`).  The first form also took own fills' row-major
+tables and measured 0.94-0.97 on Glocal paths of 150-300 residues for the float32 and int32
+classes (one binary, switch on / off; seen in a 3-round run and again in 4 rounds of 0.5 s a
+cell), where the walk is a few per cent of the call; the cause was not found, and cells of
+that size vary between launches by a few per cent, so it may not be the loop itself.
+Restricted, those pairs execute the code they always did.
+
+**Measured** (nighthaven AVX2, one binary, switch on / off, affine gaps, the eight fixtures
+of the linear walk's table, 144 cells, every hash equal, 3 rounds of 0.25 s):
+
+| | miRNA | DNA L100 | protein L100 | DNA eq60 / rag60 | DNA rag200, protein eq150 / L300 (own fills) |
+|---|---|---|---|---|---|
+| Global | 1.10-1.14 | 1.01-1.06 | 1.00-1.02 | 1.02-1.08 | 0.99-1.02 (L300: 0.96-1.05) |
+| Glocal | 1.05-1.09 | 1.02-1.05 | 1.01-1.03 | 1.04-1.07 | 0.99-1.02 |
+| Local | 1.03-1.04 | 1.04-1.05 | 1.02 | 1.04-1.07 | 1.00-1.02 |
+
+(The protein L300 Global cells are own fills on both arms, so their 0.96-1.05 is that
+fixture's launch-to-launch spread.)  Python suite on nighthaven: 9390 passed, 104 skipped.
+
+**Not Global at the SSE levels.**  wloczykij (Piledriver, sse4), the same table, first form:
+Glocal paths 1.06-1.20, Local paths 1.07-1.33, hard gradients 1.01-1.10 in every mode, but
+Global PATHS of 60-200 residues 0.92-0.97 (miRNA 1.05), on the same tests in the same order
+that gain on the Alder Lake; cause not found.  So Global keeps the generic loop when the
+pair's level is sse2 / sse4.  After that (wloczykij): Global 0.98-1.01, Glocal paths
+1.07-1.21, Local paths 1.06-1.33, hard 1.01-1.09; nighthaven unchanged (miRNA Global
+1.09-1.10, DNA L100 1.01-1.05, nothing below 0.98; suite 9390 passed, 104 skipped).
 
 ### The linear path walk without branches: measured, NOT adopted (2026-12-26)
 
@@ -5149,12 +5255,107 @@ L250-L300.  At 6 threads the hard affine cells read 0.87-0.92 at L100-L200 with 
 plan as the open arm (checked: 776 vs 767 ns a pair at L80, identical `_inter_plan()`):
 scatter between arms of ~40 ms calls, not a gate.
 
+**What the re-fit missed: int64 batches that int16 holds** (branch `perf/int64-score-gate`,
+2027-01-01; found by the fleet re-run, whose protein L100 Global score cell at int64 read
+0.80 affine and 0.90 linear of the 2026-12-31 tree while int16 / int32 read 1.37-1.45).
+An int64 batch's shared groups run at int32 lanes, under the int32 row's caps, and those
+were re-fit against the int32 OWN score kernel (pairs too wide for int16).  An int64 pair
+whose parameters int16 holds runs its own score narrowed twice, at int16 lanes, and that
+beats the int32-lane group from about L90 on.  Such a batch now asks
+`inter_score_ok_i64own16` (simd_levels.hpp; `BatchEngine::narrow_score_gate_`, both for
+the plan and for the worker's per-group test): the int32 gate under a cap of its own,
+AVX2 8180 cells (L80 shares, L100 does not), SSE4 2100 affine / 4600 linear; other levels'
+rows were not re-fit and are untouched; an override of the gather cap decides alone.
+The first form restored the pre-re-fit caps (10300 / 3800, SSE4 1700 / 3800) and split the
+L100 affine, L60 linear and SSE4 L40 bands on the wrong side (0.90-0.96 of the better route).
+Measured (nighthaven, protein, +-10 % lengths, 1024 pairs, score only, int64, 1 thread,
+Mcell/s: the 2026-12-31 tree / #133's head / with the gate):
+
+| | L40 | L60 | L80 | L100 | L130 | L170 |
+|---|---|---|---|---|---|---|
+| AVX2 affine Global | 2317 / 3578 / 3570 | 3090 / 3894 / 3873 | 4198 / 4121 / 4109 | 5227 / 4336 / 5606 | 6452 / 5054 / 6784 | 7573 / 7684 / 7782 |
+| AVX2 affine Local | 2216 / 3512 / 3498 | 2894 / 3776 / 3754 | 3883 / 3926 / 3926 | 4737 / 4125 / 5089 | 5653 / 5941 / 5949 | 6830 / 7053 / 7052 |
+| AVX2 linear Global | 3097 / 4355 / 4346 | 3415 / 4691 / 4649 | 4313 / 4821 / 4808 | 5413 / 5171 / 5877 | 6969 / 5312 / 7419 | 8667 / 6834 / 9039 |
+| AVX2 linear Local | 2990 / 4186 / 4183 | 3268 / 4469 / 4476 | 4231 / 4607 / 4605 | 5274 / 4813 / 5725 | 6621 / 7019 / 7026 | 8050 / 8356 / 8372 |
+| sse4 affine Global | 2179 / 2766 / 2762 | 2934 / 3092 / 3200 | 3779 / 3273 / 3994 | 4398 / 3386 / 4537 | 4897 / 3394 / 4997 | 5276 / 4134 / 5350 |
+| sse4 linear Global | 2495 / 3487 / 3482 | 3031 / 3772 / 3816 | 3977 / 3891 / 4220 | 4851 / 5063 / 5055 | 5797 / 5951 / 5951 | 6576 / 6677 / 6670 |
+
+With the gate no cell is under 0.98 of either older build (1 thread); 6 threads (AVX2, gate
+/ #133's head): L100-L170 1.12-1.39 where the route changed, 0.94-1.02 elsewhere (same
+route, 0.4 s cells).  int32 batches: 0.99-1.03 (no code of theirs changed).  Score hashes
+equal in all 48 cells at each level; Python suite on nighthaven 9390 passed, 104 skipped.
+
 **Tests.** `test_interpair_profile.py` gained lanes whose A's share no letter (none of them
 the alphabet's first; a one-letter A): the union's extra rows must change nothing.
 `test_profile_build.cpp` (the lookup against its definition, every type and level): a
 planted off-by-one in the plane shift (`kLookupDown + (31 - nalpha)`) fails its int16 case.
 Suites: nighthaven Python 9229 passed / 100 skipped on every build of the branch; skynet
 `[profile]` at sse4 / sse2.  AVX-512 and NEON: compiled (gcc, aarch64 cross), not run.
+
+### The shared float32 soft pass over protein, by rows (branch `perf/soft-big-rows`, 2027-01-01)
+
+**Found** with perf on nighthaven (AVX2, protein L60, float32, affine Local, shared soft
+pass, 1.93 ns a cell): inside `inter_soft_affine<float>` the per-row weight gather
+(`fill_E`: a byte load, an indexed load and a strided store a lane-cell) held ~15 % of the
+kernel's samples and the match-count scatter after each backward row (`gr[b[j]] +=
+t[j] * f`, a keyed scalar add into memory a lane-cell) ~22 %.
+
+**What.** `IsBigRows` (inter_soft_impl.inl), taken when the caller hands the job
+`InterSoftJobT::big` (scratch of `inter_soft_big_scratch`):
+- **Q**, a per-letter weight profile built once a group as the hard kernels' is
+  (`build_profile_by_letter`): the lanes' B codes end to end, one `striped_profile_row_idx`
+  a letter any lane's A uses.  A row's weights are IW contiguous profile rows transposed
+  into the column vectors (`is_big_fill_E`).
+- **R**, the match posteriors summed per (lane, letter of A) along j, in double: a row's t
+  vectors are transposed back into lane rows and added, times the lane's factor, to the
+  lane's row for its letter (`is_big_add_row`).  Only at the end does each lane's R go
+  through B's letters into the counts (`is_big_finish`): one keyed add per (letter, column)
+  where the old loop made one per (row, column).
+Same terms in another order: tolerance-equal (observed 6e-10 relative on batch sums), as
+everything on the soft path.
+
+**Where it runs** (`SoftGroup::run`, batch_engine.hpp): the FLOAT32 pass, untracked, 9-32
+letters, groups of `kSoftBigRowsMin` = 64 rows or more, SSE4 and AVX2.
+`NWGRAD_SOFT_BIG_ROWS=0` keeps the old loops (read once a process: the A/B switch).  Why
+each limit, all measured (nighthaven, `p_softab.py`: related protein pairs of +-10 % length,
+BLOSUM62 x 0.3, old / new time, one binary, arms alternated, best of 2 rounds):
+- *Short groups lose.*  Ungated, float32 affine 0.87-0.88 at L20, 0.94-0.96 at L30, 1.00 at
+  L40, 1.06 at L60, 1.10-1.12 from L80; linear 0.80 / 0.86 / 0.90 / 0.98 and 1.20-1.24 from
+  L80.  The profile costs ~20 rows of gather and the finish ~20 rows of scatter whatever
+  the number of rows; at L60 the profile shows add 15 % + finish 6 % against the old
+  scatter's 22 %, so R pays only once the finish is spread over more rows.
+- *Double loses or ties*: AVX2 1 thread 1.04-1.11 from L80 but 0.82-0.93 below; forced sse4
+  0.87-0.99 at every length; 6 threads affine 0.88-0.98.  Its 4 (2) lanes make the
+  transposes and the per-lane adds a larger share.  The double kernels are compiled without
+  the code (`kBigRows`).
+- *The first form was 1.5x SLOWER at float32* (0.64): the accumulation as one vector of
+  2 * IW doubles, which AVX2 has no register for; gcc split the convert and the add through
+  the stack.  In halves (`is_big_acc_half`) it is two native registers.
+- AVX-512 and NEON: unmeasured, off (the laptops were away).  SSE2 has no byte shuffle for
+  the profile lookup: off.
+
+**Measured**, gated (one binary, switch off / on; A/A-level cells 0.98-1.02):
+
+| float32, old / new time | L20-L60 | L80 | L100 | L140 |
+|---|---|---|---|---|
+| nighthaven AVX2, affine Global / Local | 0.99-1.02 | 1.11 / 1.11 | 1.10 / 1.10 | 1.11 / 1.13 |
+| nighthaven AVX2, linear Global / Local | 0.99-1.01 | 1.21 / 1.21 | 1.23 / 1.23 | 1.24 / 1.23 |
+| nighthaven forced sse4 (ungated build), affine | | 1.08 | 1.08-1.09 | 1.10 |
+| nighthaven forced sse4 (ungated build), linear | | 1.11-1.12 | 1.12-1.13 | 1.12-1.13 |
+| nighthaven AVX2, 6 threads (ungated build), affine / linear | | 1.08 / 1.20 | 1.10 / 1.22 | 0.99-1.03 / 1.21 |
+| wloczykij sse4 (Piledriver), affine Global / Local | 1.00-1.01 | 1.05 / 1.05 | 1.06 / 1.07 | 1.08 / 1.08 |
+| wloczykij sse4, linear Global / Local | 1.00-1.01 | 1.05 / 1.05 | 1.08 / 1.08 | 1.11 / 1.11 |
+The double class: 0.98-1.02 everywhere (its code is unchanged).  L140 affine at 6 threads
+is past the shared soft budget (own fills on both sides).
+
+**Tests.** `tests/Python/test_soft_big_rows.py`: shared float32 against the pairs' own
+fills and against double, every gap model and mode, equal / ragged / far-shorter-A lanes,
+each level the CPU runs; alphabets of 9, 12, 17, 26 and 32 letters; lanes whose A holds two
+letters.  `tests/cpp/test_interpair.cpp`,
+"long protein soft groups" (A of 3-96 rows; the sanitizer jobs' way in: the older cases stop at
+30 rows).  Two planted bugs -- the posterior rows keyed by the previous residue of A, the
+weights read from the neighbouring lane's profile -- each fail that case.  skynet:
+`[interpair]` at sse4 and sse2, 64163 assertions pass.  nighthaven: the Python suite 9450 passed, 104 skipped.
 
 ### The int8 score tier (branch `proto/int8`, 2026-11-07)
 
@@ -5422,6 +5623,84 @@ forced: 4 MiB left L300 at 1.11-1.43 of the better route, 3 MiB put L250 at 1.05
 float32 / double, SSE2 / SSE4, one thread only; integers already stop at 3 MiB there, and
 AVX2 / AVX-512 / NEON are untouched.  Routing only (bit for bit).  skynet reports 512 KiB +
 16 MiB for the same Piledriver core (7.2 MiB): wrong, but no worse than before.
+
+### The Local proving kernels: plain subtractions, the clamp off the chain (branch `perf/score16-linear-carry`, 2027-01-01)
+
+**Found** on the closest fleet cell left (DNA L1000 Local linear score-only, 1.09x
+parasail's striped16): perf on nighthaven put 97 % of it in `score16_striped<Local, Linear>`
+and its main loop at 3.4 cycles a segment.  Two causes, one after the other:
+- **Port-bound.**  Seven vector operations a segment (saturating add, clamp, saturating
+  subtract, two maxes, the running max, saturating subtract), and on Intel cores the
+  saturating ones and the maxes issue on two ports (p01): 7 / 2 = 3.5.  In Local every H is
+  >= 0 (the clamp; row 0 and the padding are 0), so `H - ge` and `H - (go + ge)` cannot
+  leave the lane type at the bottom: a PLAIN subtraction is the saturating one bit for bit,
+  and it has a third port.
+- **Then chain-bound.**  gcc had re-associated Local's clamp onto the loop-carried F (it
+  wrote `max(F, 0)` first: max, max, subtract a segment).  `carry_pin` on what does not
+  read F leaves a max and a subtract.
+Where: `score16_striped` and `score8_striped`, Local linear (both fixes) and Local affine
+(plain opens out of H); `score16_scan`, Local (plain opens; F's open taken from pass 1's
+H alone -- `max(F - ge, max(hp, F) - goe) = max(F - ge, hp - goe)` since go >= 0 -- so its
+chain is a subtract and a max).  Global and Glocal are untouched: their values reach the
+sentinel and need the saturation.  Every stored value is the same, so the scores, the
+overflow tests and the proofs stand as written.
+
+**Tried and dropped.**
+- *Two segments a dependent step* in the linear loop (`F(s+2) = max(u - g, F - 2g)`, u off
+  the chain): 0.77-0.93 of the old speed in every Local / Glocal / Global linear cell.  It
+  adds operations to a loop that was port-bound, not chain-bound -- which is how the port
+  count was found.
+- *F's open from the pre-F value in the lazy-F affine kernels* (int8 and int16), as the
+  scan's pass 2: exactly 1.000 (int8 tier, eight cells); not kept.
+
+**Measured** (score-only, 1 thread, Mcell/s, base = the branch's parent, separate builds
+alternated, best of 3; every non-Local cell of the same runs 0.998-1.005; every score hash
+equal):
+
+| nighthaven AVX2, Local | base | branch | |
+|---|---|---|---|
+| int16 tier, linear: DNA L1000 (fleet) / L10000 | 15629 / 20243 | 18380 / 21608 | 1.18 / 1.07 |
+| int16 tier, linear: protein L1000 / L3000 | 12436 / 17151 | 13507 / 20464 | 1.09 / 1.19 |
+| int16 scan, affine: protein L3000 / DNA L10000 (int32) | 9559 / 8309 | 11032 / 8679 | 1.15 / 1.05 |
+| int8 tier, linear: unrelated DNA L1100 / L2000 / L4000 | 14399 / 18024 / 19382 | 16859 / 21985 / 23977 | 1.17 / 1.22 / 1.24 |
+| int8 tier, linear: unrelated protein L1100 | 14930 | 17216 | 1.15 |
+| int8 tier, affine: unrelated DNA L1100 / L2000 / L4000 | 21838 / 24790 / 26937 | 23509 / 26923 / 29567 | 1.08 / 1.09 / 1.10 |
+| int8 tier, affine: unrelated protein L1100 | 15621 | 16418 | 1.05 |
+
+| wloczykij sse4 (Piledriver), Local | base | branch | |
+|---|---|---|---|
+| int16 tier, linear: DNA L1000 / L10000 | 3362 / 3491 | 4244 / 3793 | 1.26 / 1.09 |
+| int16 tier, linear: protein L1000 / L3000 | 2955 / 3234 | 3571 / 3607 | 1.21 / 1.12 |
+| int16 scan, affine: protein L3000 / DNA L10000 (int32) | 1811 / 1860 | 1860 / 1923 | 1.03 / 1.03 |
+| int8 tier, linear: unrelated DNA L1100 / L2000 / L4000 | 3108 / 3386 / 3453 | 3751 / 4022 / 3709 | 1.21 / 1.19 / 1.07 |
+| int8 tier, linear: unrelated protein L1100 | 3105 | 3802 | 1.22 |
+| int8 tier, affine (four cells) | | | 0.99-1.02 |
+
+(Which of the two causes pays on Piledriver was not separated there.)
+
+**Checks.** `tools/fuzz_int16p.py` on nighthaven (tier forced / default / off, three types,
+per pair and batch, the int8 tier ahead): 12004 problems at each of avx2, sse4, sse2, 12003 with
+lazy-F forced, 1500 with lengths to 3000 -- 0 mismatches (57k tier runs a level, ~10k of them
+failing the proof).  Python suite 9390 passed, 104 skipped.  skynet: `[int16p]`, `[int8]`,
+`[score]` at sse4 and sse2 (10875 / 19597 / 71917 assertions), `[int16p]` with lazy-F forced.
+
+**Then the routing: long Local affine rows take the scan first on AVX2** (same branch,
+2027-01-01; `kScoreInt16pLocalAffineFirstCols` = 1500, `score16_try_impl`'s gate 1).  With
+its Local pass relieved, the scan outruns the narrowed (saturating) int16 D/X kernel on long
+Local rows, but that kernel still stood ahead of it for every problem inside int16's
+a-priori bound: an int16-class protein L3000 pair ran 9350 Mcell/s where the same pair as
+int32, refused by the bound, took the scan at 11030.  Length sweep (nighthaven AVX2, int16
+class, Local affine score only, 1 thread, prefixes of the fleet's related pairs; the tier
+forced / the default, every hash equal): protein L1200 0.990, L1500 1.032, L1800 1.062,
+L2200 1.100, L2600 1.155, L3000 1.176; DNA L1200 1.032, L1500 1.080, L1800 1.120, L2200
+1.148, L3000 1.211, L4000 1.238.  Global and Glocal lose with the tier forced (0.74-0.89
+at L1000-L3000), and so does Local at 8 lanes (wloczykij, Piledriver sse4: 0.88-0.97 at
+L1200-L4000), so the rule is Local, affine, 16 lanes, every integer type (an int32 problem
+inside the a-priori bound narrowed to the same D/X kernel).  With the rule (build to build):
+protein L1500-L3000 1.03-1.17, DNA L1500-L4000 1.08-1.24, L1200 and every other cell
+(Global, Glocal, L1000, L10000, forced sse4) 0.99-1.00, 34 of 34 score hashes equal.
+`test_int16p.py`'s routing test pins both sides of the threshold.  Unmeasured: 32 lanes
+(AVX-512) and NEON, which keep the old order.
 
 ### The int16 proving tier, rebased: past the int16 range (branch `perf/int16-rebase`, 2026-12-26)
 

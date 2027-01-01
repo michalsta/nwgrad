@@ -194,19 +194,30 @@ static void score8_striped(Score8Job& job) {
             V h = i8_adds(vH, ld(P + k));
             if constexpr (Local) h = stdx::max(h, vzero);
             if constexpr (Linear) {
-                h = stdx::max(h, i8_subs(up, vgeB));
+                // Local: every H is >= 0, so H - ge stays in range and a plain subtraction is
+                // the saturating one bit for bit; and carry_pin keeps the clamp off the
+                // loop-carried F (see score16_striped, score16_kernel_impl.inl: the loop was
+                // port-bound on the saturating operations, then chain-bound on gcc's
+                // max(F, 0)).
+                if constexpr (Local) h = carry_pin(stdx::max(h, up - vgeB));
+                else                 h = stdx::max(h, i8_subs(up, vgeB));
                 h = stdx::max(h, vF);
                 st(Hc + k, h);
                 if constexpr (Local) vmax = stdx::max(vmax, h);
-                vF = i8_subs(h, vgeA);   // h >= vF, so max(vF - ge, h - ge) is h - ge
+                // h >= vF, so max(vF - ge, h - ge) is h - ge
+                if constexpr (Local) vF = h - vgeA;
+                else                 vF = i8_subs(h, vgeA);
             } else {
                 V x = ld(X + k);
                 h = stdx::max(h, x);
                 h = stdx::max(h, vF);
                 st(Hc + k, h);
                 if constexpr (Local) vmax = stdx::max(vmax, h);
-                const V hoB = i8_subs(h, vgoeB);
-                const V hoA = Sym ? hoB : i8_subs(h, vgoeA);
+                // Local: H >= 0 and go + ge <= 127, so the opens out of H are plain too.
+                // (Taking F's open from the pre-F value, as score16_scan's pass 2 does,
+                // measured nothing here: nighthaven, 1.00.)
+                const V hoB = Local ? V(h - vgoeB) : i8_subs(h, vgoeB);
+                const V hoA = Sym ? hoB : Local ? V(h - vgoeA) : i8_subs(h, vgoeA);
                 st(X + k, stdx::max(i8_subs(x, vgeB), hoB));
                 vF = stdx::max(i8_subs(vF, vgeA), hoA);
             }
