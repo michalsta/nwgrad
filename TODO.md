@@ -888,6 +888,14 @@ several threads.
   0.85-0.87 of the shared arm although inside the cap: something else routes them
   (the plan's share-of-a-thread rule?), not looked into.
 
+- **The shared soft pass by rows, what is left** (2027-01-01, AGENTS "The shared float32
+  soft pass over protein, by rows"): (1) AVX-512 and NEON are off, unmeasured: time
+  `p_softab.py`-style off / on there (16 float lanes should favour it; on the M1 gcc may
+  build the transposes lane by lane).  (2) Groups under 64 rows and every double group keep
+  the cell-by-cell loops: the profile alone (without the per-letter posterior rows) might pay
+  from ~30 rows, untried.  (3) The posterior rows accumulate in double because a lane's
+  factor can leave float32's range; a per-lane exponent would let them stay float32 and skip
+  the convert (15 % of the kernel at L60).
 - **Gather caps after the by-letter profile, what is left** (2026-12-31,
   `perf/inter-profile-shuffle`): (1) AVX-512 and NEON were not re-swept (solace and spot
   away): their caps for alphabets over 8 letters are now too low (`p_gsw.py`-style sweep:

@@ -1275,6 +1275,7 @@ private:
         using type = SFx;
         std::vector<SFx> es;
         std::vector<SFx, AlignedAllocator<SFx>> scr;
+        std::vector<SFx, AlignedAllocator<SFx>> scrb;   // InterSoftJobT::big
         std::vector<int> iscr;
         InterSoftJobT<SFx> sj{};
         bool weights(const AlignParams& P, double temp, bool lin) {
@@ -1293,6 +1294,16 @@ private:
             sj.scratch = scr.data(); sj.iscratch = iscr.data();
             sj.logz = logz; sj.counts = counts; sj.gaps = gaps; sj.ok = ok; sj.gpost = gpost;
             sj.rs = rs; sj.rw = rw;
+            sj.big = nullptr;
+            // By rows: the float32 pass of a group of kSoftBigRowsMin rows or more, at
+            // SSE4 / AVX2 (where it was measured; inter_soft_impl.inl, IsBigRows).
+            if constexpr (std::is_same_v<SFx, float>)
+            if (!rs && sj.nalpha > 8 && sj.nalpha <= 32 && Mc >= kSoftBigRowsMin &&
+                (level_is_avx2(K.level) || level_is_sse4(K.level)) && soft_big_rows()) {
+                const size_t nbig = inter_soft_big_scratch<SFx>(n, sj.nalpha, SW);
+                if (scrb.size() < nbig) scrb.resize(nbig);
+                sj.big = scrb.data();
+            }
             if constexpr (std::is_same_v<SFx, float>) { FlushDenormalsScope ftz; K.template inter_soft_of<SFx>()(sj); }
             else if (soft_double_ftz()) { FlushDenormalsScope ftz; K.template inter_soft_of<SFx>()(sj); }
             else K.template inter_soft_of<SFx>()(sj);
