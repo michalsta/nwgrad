@@ -34,8 +34,13 @@ def _params(scale):
     return p
 
 
-def _run(cls, A, B, p, mode, grad, tb, threads=1):
-    b = cls(A, B, p, n_threads=threads, gap_model="affine", mode=mode, grad_mode=grad, traceback=tb)
+# the levels the tier runs at (8 and 16 int16 lanes), as far as this CPU has them
+TIER_LEVELS = [lv for lv in ("sse2", "sse4", "avx2") if lv in nwgrad.available_isa_levels()]
+
+
+def _run(cls, A, B, p, mode, grad, tb, threads=1, kernel=None):
+    kw = {} if kernel is None else {"kernel": kernel}   # None: the default, or the forced sweep's
+    b = cls(A, B, p, n_threads=threads, gap_model="affine", mode=mode, grad_mode=grad, traceback=tb, **kw)
     b.score_and_grad(keep_paths=True)
     out = [np.asarray(b.scores(), dtype=np.float64).tobytes(), tuple(b.cigars()),
            tuple(tuple(b[i].coordinates().ravel().tolist()) for i in range(len(A)))]
@@ -76,22 +81,26 @@ def test_on_equals_off(cn, tb, scale, prove_switch):
         assert on3 == off
 
 
-def test_the_tier_runs_and_refuses(prove_switch):
-    if nwgrad.simd_isa() not in ("avx2", "sse4", "sse2"):
-        pytest.skip("the proving Grid runs at the 8- and 16-lane x86 levels")
+@pytest.mark.parametrize("kernel", TIER_LEVELS)
+def test_the_tier_runs_and_refuses(kernel, prove_switch):
+    # (the kernel is named: the counts below are the tier's at that level, whatever backend
+    # a forced sweep has made the default)
     rng = np.random.default_rng(7)
     A, B = _pairs(rng, 2, 1500)
-    # scores ~1.1 * scale a residue: scale 9 fits int16 (~15000), scale 40 does not
+    I32 = nwgrad.SeqPairBatchInt32
+    # scores ~1.2 * scale a residue: at scale 9 both pairs fit int16
     E._grid_prove_stats(True, 1)
-    _run(nwgrad.SeqPairBatchInt32, A, B, _params(9), "local", "none", "auto")
-    runs, failed = E._grid_prove_stats(True)
-    assert runs == 2 and failed == 0
+    _run(I32, A, B, _params(9), "local", "none", "auto", kernel=kernel)
+    assert E._grid_prove_stats(True) == (2, 0)
+    # scale 40: not eligible at all (the ramp's headroom would leave the scores no room)
+    _run(I32, A, B, _params(40), "local", "none", "auto", kernel=kernel)
+    assert E._grid_prove_stats(True) == (0, 0)
     # scale 12: 36000 for an identical pair, past the top; the proof fails, the answer holds
     A2, B2 = [A[0], A[1]], [A[0], B[1]]
     off = None
     for mode in (0, 1):
         E._grid_prove_stats(True, mode)
-        r = _run(nwgrad.SeqPairBatchInt32, A2, B2, _params(12), "local", "hard", "auto")
+        r = _run(I32, A2, B2, _params(12), "local", "hard", "auto", kernel=kernel)
         if mode == 0:
             off = r
     assert r == off
@@ -101,11 +110,20 @@ def test_the_tier_runs_and_refuses(prove_switch):
     # calls), its neighbour of the same length runs the tier every time but perhaps the first
     runs = failed = 0
     for _ in range(9):
-        assert _run(nwgrad.SeqPairBatchInt32, A2, B2, _params(12), "local", "hard", "auto") == off
+        assert _run(I32, A2, B2, _params(12), "local", "hard", "auto", kernel=kernel) == off
         r, f = E._grid_prove_stats(True)
         runs += r
         failed += f
     assert 1 <= failed <= 3 and runs - failed >= 8
+
+
+@pytest.mark.parametrize("kernel", ["scalar_fallback"] + [lv for lv in ("avx512", "neon") if lv in nwgrad.available_isa_levels()])
+def test_levels_without_the_tier(kernel, prove_switch):
+    rng = np.random.default_rng(8)
+    A, B = _pairs(rng, 2, 1500)
+    E._grid_prove_stats(True, 1)
+    _run(nwgrad.SeqPairBatchInt32, A, B, _params(9), "local", "none", "auto", kernel=kernel)
+    assert E._grid_prove_stats(True)[0] == 0
 
 
 @pytest.mark.parametrize("mode", ["global", "glocal"])
