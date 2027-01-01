@@ -19,6 +19,8 @@
 // at their own -march gets a single level (no dispatch); the runtime table is a
 // feature of the built extension, where CMake compiles the level TUs with flags.
 
+#include <array>
+#include <mutex>
 #include <algorithm>
 #include <cmath>
 #include <atomic>
@@ -406,6 +408,11 @@ using band_try_fn = int (*)(BandReq&, double& score);
 template <class T>
 struct GridFwdJob {
     bool sat = false;   // nw_sat T past the quarter-range bound: the saturating kernel variant
+    // Integer T from 4 lanes, affine: the prefix-max carry on a ramp local to each lane (at
+    // most seg * ge_a) with the lanes' carry-in decayed a lane a hop, in place of the ramp
+    // over the whole row ((l * seg + s) * ge_a).  The same Y, bit for bit, wherever neither
+    // form clamps; the proving int16 Grid (Aligner::narrow_viterbi_) needs the small one.
+    bool lane_ramp = false;
     const unsigned char* a;                 // full encoded sequences
     const unsigned char* b;
     const T* blk; int nalpha;
@@ -1020,6 +1027,70 @@ inline int score_int16_lanes(int level) noexcept {
 }
 // Its counters (tests), as Score8Stats.
 inline Score8Stats& score16_stats() noexcept { static Score8Stats s; return s; }
+// The proving int16 Grid (Aligner::narrow_viterbi_): runs and failed proofs (tests).
+inline Score8Stats& grid_prove_stats() noexcept { static Score8Stats s; return s; }
+// NWGRAD_GRID_PROVE=0: int32 / int64 Local paths past int16's a-priori bound keep their own
+// lanes (A/B in one binary; read once a process).
+// Its predictor, one a process (the engine's workers come and go, and each would learn a
+// batch's pairs anew).  A pair whose proof failed is remembered by its dimensions -- a
+// repeated batch presents the same pairs -- and let pass 1, 3, 7, ... 255 times before it is
+// tried again; a pair not in the table is held off, on a count of its own, only while it is
+// as long as the last one that failed (rate: the score a residue of the shorter side that
+// pair reached at least; 0: none), so a shorter pair is tried at once.  One lock a pair of
+// 512 rows or more.
+struct GridProvePred {
+    struct Seen { int m = -1, n = -1; unsigned skip = 0, streak = 0; };
+    std::mutex mu;
+    std::array<Seen, 64> seen{};
+    double rate = 0.0; unsigned skip = 0, streak = 0;
+    static constexpr double kTop = 0.85 * 32767.0;
+    Seen& slot(int m, int n) noexcept {
+        // (both multipliers full-width: pairs a few residues apart must not share a slot)
+        unsigned h = static_cast<unsigned>(m) * 0x9E3779B1u + static_cast<unsigned>(n) * 0x85EBCA6Bu;
+        h ^= h >> 15; h *= 0x2C1B3C6Du;
+        return seen[h >> 26];
+    }
+    bool admit(int m, int n) noexcept {   // false: held off
+        std::lock_guard<std::mutex> lk(mu);
+        Seen& sn = slot(m, n);
+        if (sn.m == m && sn.n == n) {
+            if (sn.skip > 0) { --sn.skip; return false; }
+        } else if (rate > 0.0 && rate * static_cast<double>(std::min(m, n)) > kTop) {
+            if (skip > 0) { --skip; return false; }
+        }
+        return true;
+    }
+    void report(int m, int n, bool ok) noexcept {
+        std::lock_guard<std::mutex> lk(mu);
+        Seen& sn = slot(m, n);
+        if (ok) {
+            sn.m = m; sn.n = n; sn.skip = 0; sn.streak = 0;
+            // a pair as long as the last failure passed: lengths do not tell here
+            if (rate * static_cast<double>(std::min(m, n)) > kTop) { rate = 0.0; skip = 0; streak = 0; }
+            return;
+        }
+        if (sn.m != m || sn.n != n) { sn.m = m; sn.n = n; sn.streak = 0; }
+        sn.streak = std::min(255u, 2 * sn.streak + 1);
+        sn.skip = sn.streak;
+        streak = std::min(255u, 2 * streak + 1);
+        skip = streak;
+        // (a failed proof's best cell is within the ramp's headroom of the top)
+        rate = 0.9 * 32767.0 / static_cast<double>(std::max(1, std::min(m, n)));
+    }
+    void clear() noexcept {
+        std::lock_guard<std::mutex> lk(mu);
+        seen.fill(Seen{}); rate = 0.0; skip = 0; streak = 0;
+    }
+};
+inline GridProvePred& grid_prove_pred() noexcept { static GridProvePred p; return p; }
+// grid_prove_mode(): -1 the environment (the default), 0 off, 1 on (tests).
+inline std::atomic<int>& grid_prove_mode() noexcept { static std::atomic<int> m{-1}; return m; }
+inline bool grid_prove_on() noexcept {
+    const int m = grid_prove_mode().load(std::memory_order_relaxed);
+    if (m >= 0) return m != 0;
+    static const int64_t v = env_nonneg_int("NWGRAD_GRID_PROVE");
+    return v != 0;   // unset (-1): on
+}
 // The float route's counters (tests' liveness checks; simd_levels.cpp): floating problems
 // with integral parameters that ran integer kernels -- score-only, a direction-code fill,
 // Grid's forward pass, Grid's base block, the adaptive band's lanes.

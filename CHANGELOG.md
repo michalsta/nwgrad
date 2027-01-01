@@ -252,6 +252,11 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
   (lane, letter) before they reach the counts, where both were done one lane-cell at a time.
   Protein soft steps of 70-160 residues, float32: 1.10-1.13x (affine), 1.21-1.24x (linear)
   on AVX2.  Results agree to float32 tolerance, as the soft path always has.
+- **Long Local affine paths and hard gradients** of integer and float32 batches (pairs past
+  int16's a-priori bound: DNA from about 5000 residues, protein from about 2300) run the Grid
+  traceback in int16 lanes and prove the result afterwards: 1.9x on AVX2 and SSE4 (DNA
+  L10000: 3840 -> 7300 Mcell/s on an i5-12500).  Bit-identical; a pair whose score does not
+  fit int16 runs as before.
 - Linear-gap paths and hard gradients of pairs of about 1000-2500 residues (`traceback`
   `"auto"` / `"grid"`): 1.15-1.4x faster for the integer types and 1.03-1.24x for float32
   on AVX2 (the exact traceback's blocks are split once more instead of being re-filled by
