@@ -324,13 +324,45 @@ struct InterCommon {
             std::vector<sbv>& ab = sbv_buf<1>();
             if (bb.size() < static_cast<size_t>(n + 1)) bb.resize(n + 1);
             if (ab.size() < static_cast<size_t>(M + 1)) ab.resize(M + 1);
-            for (int j = 1; j <= n; ++j) {
+            int jb = 1, ib = 1;   // the first column / row not built yet
+            if constexpr (kMaskBlocks) {
+                // As the tree's masks below: IW columns (rows) at a time, each lane's IW
+                // codes loaded as one byte vector and the IW x IW block transposed in
+                // registers, inside every lane's B (A) only; the last block is moved back
+                // to end there.  Lane by lane these two loops were 73 % of this constructor,
+                // itself 5-8.5 % of an int16 22 x 50 path call (nighthaven, perf, 2027-01-01).
+                // The bytes past IW of an entry stay 0, as the loops below leave them.
+                typedef unsigned char u8v __attribute__((vector_size(IW)));
+                int nmin = n, mmin = M;
+                if (J.nb) for (int l = 0; l < IW; ++l) nmin = std::min(nmin, J.nb[l]);
+                for (int l = 0; l < IW; ++l) mmin = std::min(mmin, J.m[l]);
+                while (jb <= nmin && nmin >= IW) {
+                    const int j0 = std::min(jb, nmin - IW + 1);
+                    u8v r[IW];
+                    for (int l = 0; l < IW; ++l) std::memcpy(&r[l], J.b[l] + (j0 - 1), IW);
+                    ivtranspose<u8v, IW>(r);
+                    for (int t = 0; t < IW; ++t) std::memcpy(&bb[j0 + t], &r[t], IW);
+                    jb = j0 + IW;
+                }
+                while (ib <= mmin && mmin >= IW) {
+                    const int i0 = std::min(ib, mmin - IW + 1);
+                    u8v r[IW];
+                    for (int l = 0; l < IW; ++l) std::memcpy(&r[l], J.a[l] + (i0 - 1), IW);
+                    ivtranspose<u8v, IW>(r);
+                    for (int t = 0; t < IW; ++t) {
+                        u8v q = r[t] + r[t]; q = q + q;   // 4 * code (codes are under 4)
+                        std::memcpy(&ab[i0 + t], &q, IW);
+                    }
+                    ib = i0 + IW;
+                }
+            }
+            for (int j = jb; j <= n; ++j) {
                 sbv v{};
                 for (int l = 0; l < IW; ++l)
                     v[l] = static_cast<signed char>((!J.nb || j <= J.nb[l]) ? J.b[l][j - 1] : 0);   // ragged: pad
                 bb[j] = v;
             }
-            for (int i = 1; i <= M; ++i) {
+            for (int i = ib; i <= M; ++i) {
                 sbv v{};
                 for (int l = 0; l < IW; ++l)
                     v[l] = static_cast<signed char>(4 * ((i <= J.m[l]) ? J.a[l][i - 1] : 0));

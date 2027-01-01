@@ -3224,6 +3224,23 @@ round): NEON and AVX-512 are to be checked before merging.
   was wrong.  perf's SYMBOL names in this extension are also off by one function in
   places (the linker script's sections); check a hot line by instruction counts before
   rewriting it.
+  **The byte table's codes too (2027-01-01, branch `perf/lut-transpose`).**  The byte table
+  (`kLvLut`) builds no masks, but it transposes each lane's B codes into one byte vector a
+  column (`btl`) and 4 x its A codes into one a row (`atl`), and that was still lane by
+  lane: two loops that were 73 % of the `InterCommon` constructor, itself 5-8.5 % of an
+  int16 22 x 50 path call (nighthaven, perf).  Now the same blocks (x86, `kMaskBlocks`):
+  IW columns of B, and IW rows of A, loaded as byte vectors and transposed by
+  `ivtranspose`, inside the group's shortest B (A) only, the last block moved back to end
+  there; the rest lane by lane as before.  The bytes past IW of an entry stay 0.
+  Bit-identical (values are moved, not computed).  Time new / train, paths and hard
+  gradients, 1 thread, `p_hwg.py` (144 cells a gap model and host, every hash equal):
+  nighthaven AVX2 miRNA 1.02-1.06, DNA L100 1.02-1.06, DNA 60 (equal / ragged lengths)
+  1.04-1.09, ragged DNA 200 1.00-1.04, protein (no byte table) 0.99-1.02 with one column
+  at 0.96-0.99 in four Glocal cells; wloczykij sse4 miRNA 1.02-1.04, DNA L100 1.02-1.04,
+  DNA 60 1.03-1.05, protein L100 0.98-1.03 (Local 0.98-0.99, Global / Glocal 1.02-1.03:
+  the unit's code moved, the kernel's did not).  Two mutants (A codes doubled once, not
+  twice, in all but a block's last row; one B column repeated) each fail 150 cases of
+  `test_interpair_lookup.py`.
 - **int16 past the quarter rule: a saturating regime** (`nw_sat`, scalar_traits.hpp;
   `Sat` on every int16 kernel, `job.sat`, `Aligner::sat_`; `NwIntBound` /
   `nw_int_bound_check`, aligner.hpp).  See the paragraph below.
