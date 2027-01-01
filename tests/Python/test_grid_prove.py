@@ -146,10 +146,46 @@ def test_levels_without_the_tier(kernel, prove_switch):
     assert E._grid_prove_stats(True)[0] == 0
 
 
+def _sunk(rng, n, length):
+    # unrelated pairs: with -4 against +2 their Global / Glocal scores lie far below zero
+    al = list("ACGT")
+    return (["".join(rng.choice(al, size=length)) for _ in range(n)],
+            ["".join(rng.choice(al, size=length + 40)) for _ in range(n)])
+
+
+@pytest.mark.parametrize("gap", ["affine", "linear"])
 @pytest.mark.parametrize("mode", ["global", "glocal"])
-def test_other_modes_never_take_it(mode, prove_switch):
-    rng = np.random.default_rng(11)
-    A, B = _pairs(rng, 2, 1200)
+@pytest.mark.parametrize("cn", CLASSES)
+@pytest.mark.parametrize("scale", [3, 6, 9])
+def test_global_and_glocal_on_equals_off(cn, mode, scale, gap, prove_switch):
+    rng = np.random.default_rng(2000 + scale)
+    A, B = _pairs(rng, 2, 1500)
+    A2, B2 = _sunk(rng, 1, 1300)
+    A, B = A + A2 + [A[0] + A[1][:300]], B + B2 + [B[0]]      # related, unrelated, a long end gap
+    p = _params(scale)
+    cls = getattr(nwgrad, cn)
+    for grad in ("none", "hard"):
+        E._grid_prove_stats(True, 0)
+        off = _run(cls, A, B, p, mode, grad, "auto", gap=gap)
+        assert E._grid_prove_stats()[0] == 0
+        E._grid_prove_stats(True, 1)
+        assert _run(cls, A, B, p, mode, grad, "auto", gap=gap) == off
+        assert _run(cls, A, B, p, mode, grad, "auto", threads=3, gap=gap) == off
+
+
+@pytest.mark.parametrize("gap", ["affine", "linear"])
+@pytest.mark.parametrize("kernel", TIER_LEVELS)
+def test_glocal_takes_the_tier_and_refuses_sunk_scores(kernel, gap, prove_switch):
+    rng = np.random.default_rng(23)
+    A, B = _pairs(rng, 2, 1500)
+    I32 = nwgrad.SeqPairBatchInt32
     E._grid_prove_stats(True, 1)
-    _run(nwgrad.SeqPairBatchInt32, A, B, _params(14), mode, "none", "auto")
-    assert E._grid_prove_stats(True)[0] == 0
+    _run(I32, A, B, _params(9), "glocal", "none", "auto", kernel=kernel, gap=gap)
+    assert E._grid_prove_stats(True) == (2, 0)
+    # G = 2 * 9 * 1500 = 27000: an unrelated pair's score is below G - 32768 = -5768
+    A2, B2 = _sunk(rng, 1, 1500)
+    E._grid_prove_stats(True, 0)
+    off = _run(I32, A2, B2, _params(9), "glocal", "hard", "auto", kernel=kernel, gap=gap)
+    E._grid_prove_stats(True, 1)
+    assert _run(I32, A2, B2, _params(9), "glocal", "hard", "auto", kernel=kernel, gap=gap) == off
+    assert E._grid_prove_stats(True) == (1, 1)

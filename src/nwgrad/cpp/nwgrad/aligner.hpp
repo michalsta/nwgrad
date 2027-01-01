@@ -1763,8 +1763,9 @@ struct Aligner {
             // Past N's a-priori bound: the proving int16 Grid, where it applies (see
             // grid_prove_ok_); else this type's own fill.
             bool prove = false;
+            long long prove_gain = 0;   // Global / Glocal: the most a path can gain (the proof's G)
             if (int_bound_why_<N, false>(nb) < 0) {
-                if (!grid_prove_ok_<N>(nb, backend, cls)) return false;
+                if (!grid_prove_ok_<N>(nb, backend, cls, prove_gain)) return false;
                 if (!grid_prove_pred().admit(m_, n_)) return false;   // held off after a failed proof
                 prove = true;
             }
@@ -1811,7 +1812,7 @@ struct Aligner {
             na.auto_scores_ok_ = GM == GapModel::Affine && sizeof(N) == 2 && narrow_scores_on();
             if constexpr (nw_sat<N>) { na.grid_prove_ = prove; na.grid_prove_failed_ = false; }
             na.set_problem(a_idx_, b_idx_, *params_, 0, {}, {}, {}, nblk, nullptr, &nb);
-            if constexpr (nw_sat<N> && AM == AlignMode::Local) {
+            if constexpr (nw_sat<N>) {
                 if (prove) {
                     // Grid, one pass, whatever the narrow type's own `auto` would take; the
                     // codes come back as a held path (below).  A failed proof leaves nothing
@@ -1823,7 +1824,12 @@ struct Aligner {
                     na.run_viterbi(sc.buf);
                     Score8Stats& gs = grid_prove_stats();
                     gs.runs.fetch_add(1, std::memory_order_relaxed);
-                    if (na.grid_prove_failed_ || !na.grid_) {
+                    bool failed = na.grid_prove_failed_ || !na.grid_;
+                    // Global / Glocal: the score above F + G (grid_prove_ok_, (3))
+                    if constexpr (AM != AlignMode::Local)
+                        failed = failed || !(static_cast<long long>(na.viterbi_score_) >
+                                             prove_gain + static_cast<long long>(std::numeric_limits<N>::lowest()));
+                    if (failed) {
                         gs.overflows.fetch_add(1, std::memory_order_relaxed);
                         grid_prove_pred().report(m_, n_, false);
                         return false;
@@ -2877,13 +2883,35 @@ private:
     }
     // The proving int16 Grid: may this int32 / int64 problem, refused by N's a-priori bound,
     // run its Grid traceback in N's saturating lanes and prove the result afterwards?
-    // Local only, affine and linear (nothing clamps at the bottom there, and the best cell bounds every
-    // value: see grid_solve), every gap parameter >= 0, where this type itself runs the
-    // one-pass Grid, at the levels whose int16 Grid is the fast one (16 and 8 lanes; at 32
-    // lanes it is not: see narrow_viterbi_), with room left under the top for scores.
+    // Every gap parameter >= 0, where this type itself runs Grid (one pass), at the levels
+    // whose int16 Grid is the fast one (16 and 8 lanes; at 32 lanes it is not: see
+    // narrow_viterbi_).
+    //   Local (affine and linear): nothing clamps at the bottom (M >= 0; X, Y >= -(go + ge))
+    // and the best cell bounds every value, so the proof is the best cell's distance from
+    // the top (grid_solve); here only room for scores is asked (head <= 16000).
+    //   Global / Glocal: values fall with the length, so the bottom clamps, and the proof is
+    // another.  S a stored value, V the true one, F = lowest(), g(c) the most any path ending
+    // at c can gain (at most the per-residue sum over the residues before c), G that sum over
+    // the whole problem (int_diag_gain_):
+    //   (1) every true value is <= g(c) <= G (borders are <= 0, only diagonals gain), so with
+    //       G + head <= max() no sum of a value and a ramp clamps at the top;
+    //   (2) saturating operations are monotone, so S >= V, and by induction over the moves
+    //       S(c) <= max(V(c), F + g(c)): a bottom clamp leaves F, and what descends from it
+    //       gains at most the diagonals' gains;
+    //   (3) a cell c on an optimal path has V(c) >= score - rem(c), rem the most a path from
+    //       c to the end can gain, and g(c) + rem(c) <= G (disjoint residues).  So with
+    //       score > F + G: V(c) > F + g(c), hence S(c) = V(c), and any candidate of c that
+    //       comes from a clamped value is <= F + g(c) < V(c) and loses strictly.
+    // So every comparison the walk's codes come from is the wide fill's on the optimal path,
+    // at every level of the recursion (each kernel's inputs, the saved lines, satisfy (2)),
+    // and Glocal's end column is the wide fill's (row m's exact cells compare truly, the
+    // others are below the score).  Eligibility: the borders fit the type and G + head <=
+    // max(); afterwards narrow_viterbi_ asks score > F + G (G is returned).
     template <class N>
-    bool grid_prove_ok_([[maybe_unused]] const NwIntBound<N>& nb, [[maybe_unused]] int backend, [[maybe_unused]] int cls) const noexcept {
-        if constexpr (nw_sat<N> && !std::is_floating_point_v<T> && AM == AlignMode::Local && AB == AlignBand::Full) {
+    bool grid_prove_ok_([[maybe_unused]] const NwIntBound<N>& nb, [[maybe_unused]] int backend, [[maybe_unused]] int cls,
+                        long long& G) const noexcept {
+        G = 0;
+        if constexpr (nw_sat<N> && !std::is_floating_point_v<T> && AB == AlignBand::Full) {
 #if defined(__aarch64__) || defined(_M_ARM64)
             return false;
 #else
@@ -2892,11 +2920,19 @@ private:
             if (!(tb_auto_ ? run_tb_() == TracebackMode::Grid : tb_ == TracebackMode::Grid)) return false;
             const LevelKernels& K = level_kernels(backend);
             if (!grid_ok_(K) || !grid_splits_(m_, n_)) return false;
-            // the ramp's headroom (grid_solve's `head`, with 8 lanes at least) must leave
-            // half the range to the scores
-            const long long head = (static_cast<long long>(n_) / 8 + 200) * static_cast<long long>(nb.gea_pos) +
-                                   static_cast<long long>(nb.goa_pos) + static_cast<long long>(nb.gea_pos) + 1;
-            return head <= 16000 && static_cast<long long>(nb.gob_pos) + static_cast<long long>(nb.geb_pos) <= 16000;
+            // the ramp's headroom (grid_solve's `head`, with 8 lanes at least)
+            const long long gea = static_cast<long long>(nb.gea_pos), geb = static_cast<long long>(nb.geb_pos);
+            const long long goa = static_cast<long long>(nb.goa_pos), gob = static_cast<long long>(nb.gob_pos);
+            const long long head = (static_cast<long long>(n_) / 8 + 200) * gea + goa + gea + 1;
+            if constexpr (AM == AlignMode::Local) {
+                return head <= 16000 && gob + geb <= 16000;   // half the range left to scores
+            } else {
+                const long long top = static_cast<long long>(std::numeric_limits<N>::max());
+                if ((static_cast<long long>(n_) + 1) * gea + goa > top || (static_cast<long long>(m_) + 1) * geb + gob > top) return false;
+                if (head > 16000) return false;
+                G = int_diag_gain_();
+                return G + head <= top;
+            }
 #endif
         } else {
             return false;

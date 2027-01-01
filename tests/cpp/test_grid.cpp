@@ -727,6 +727,48 @@ TEST_CASE("The proving int16 Grid, linear gaps", "[grid][traceback][prove][linea
 #endif
 }
 
+TEST_CASE("The proving int16 Grid, Global and Glocal", "[grid][traceback][prove]") {
+    // Global / Glocal: the bottom clamps, and the proof is the score's height above
+    // lowest() + G (Aligner::grid_prove_ok_).  Unrelated pairs with harsh mismatches score
+    // far below zero and fail it; related ones pass.  Affine and linear gaps.
+    std::mt19937 rng(20270103);
+    std::uniform_int_distribution<int> pick(0, 4), coin(0, 99), aa(0, 19);
+    const int scales[5] = {3, 6, 9, 14, 20};
+    grid_prove_stats().runs.store(0); grid_prove_stats().overflows.store(0);
+    grid_prove_pred().clear();
+    long n_grid = 0, n_simd = 0;
+    for (long t = 0; t < grid_iters(30); ++t) {
+        const int f = scales[pick(rng)];
+        const double mis = (t % 3 == 1) ? -9.0 : -1.0;   // harsh mismatches: unrelated pairs sink
+        std::array<double, 400> src{};
+        for (int i = 0; i < 20; ++i)
+            for (int j = 0; j < 20; ++j) src[i * 20 + j] = (i == j ? 2.0 : mis) * f;
+        AlignParams p(SubstMatrix(src.data()));
+        p.gap_open_a = 3 * f; p.gap_extend_a = (t % 4 == 0) ? 0 : f; p.gap_open_b = 2 * f; p.gap_extend_b = f;
+        AlignParams pl = p;
+        pl.gap_open_a = 0; pl.gap_open_b = 0; pl.gap_extend_a = f; pl.gap_extend_b = 2 * f;
+        auto [A, B] = random_pair(rng, 700);
+        if (A.size() < 350 || B.size() < 350) continue;
+        if (t % 5 == 3) { B.clear(); for (std::size_t i = 0; i < A.size(); ++i) B += kAA[aa(rng)]; }   // unrelated
+        if (t % 6 == 2) A = A + A.substr(0, 180);                                                       // a long end gap
+        for (int kern : grid_backends()) {
+            if (kern != kBackendScalar && !is_avx512(kern)) ++n_simd;
+            check_grid<GapModel::Affine, AlignMode::Global, int32_t>(A, B, p, kern, 16, n_grid);
+            check_grid<GapModel::Affine, AlignMode::Glocal, int32_t>(A, B, p, kern, 16, n_grid);
+            check_grid<GapModel::Affine, AlignMode::Glocal, int64_t>(A, B, p, kern, 16, n_grid);
+            check_grid<GapModel::Linear, AlignMode::Global, int32_t>(A, B, pl, kern, 16, n_grid);
+            check_grid<GapModel::Linear, AlignMode::Glocal, int32_t>(A, B, pl, kern, 16, n_grid);
+        }
+    }
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    if (n_simd > 0) {
+        REQUIRE(grid_prove_stats().runs.load() > 0);
+        REQUIRE(grid_prove_stats().overflows.load() > 0);
+        REQUIRE(grid_prove_stats().overflows.load() < grid_prove_stats().runs.load());
+    }
+#endif
+}
+
 TEST_CASE("floating auto takes Grid below hb_cutoff from the level's floor", "[grid][traceback]") {
     // grid_float_min_rows (simd_levels.hpp): under the default cutoff an affine float pair of at
     // least that many rows and columns runs Grid; below it, with a non-default cutoff, or where
