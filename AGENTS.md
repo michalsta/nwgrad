@@ -2029,6 +2029,49 @@ and fill, path and hard; `test_grid.cpp` "floating auto takes Grid below hb_cuto
   integral fixture), real alignment, `g·params == score`; a mutation forcing the middle
   split fails 10 of them.
 
+### The linear H walk with its state in locals (branch `perf/linear-h-walk`, 2027-01-01)
+
+**Why.** The short linear-gap path cells are the thinnest left against competitors (fleet
+run of 2026-12-31: DNA L100 Global linear path 1.04-1.09x WFA2, miRNA 1.10x SeqAn3, protein
+L100 1.13x), and the walk is 46 % of DNA L100's time and 77 % of miRNA's.  Its profile has no
+hot spot: twenty sites at 2-6 %, multiplies and stack reloads.  Each step read H through
+`cell_index` (a layout test and one or two multiplies a read, two or three reads a step)
+and reloaded through `this` whatever `emit` might have written: the strides, the lane, the
+extend (and its cast), the matrix block, the code pointers.
+
+**What.** `walk_linear_impl`, untracked, H table in the row-major or the inter-pair layout
+(`!pointers_ && !tables_striped_`): the cell's index moves by a fixed step a move (dD, dU,
+dL, computed once), the cell's value is the predecessor the previous move read, and the
+extend, the block and the codes sit in locals.  The same tests in the same order on the
+same values, so the same walk, ties included (every path, cigar and gradient hash equal:
+144 cells a host).  Striped tables, direction codes and tracked problems keep the generic
+loop.  `NWGRAD_LINEAR_H_WALK=0` restores it everywhere (read once a process).
+This is NOT the branch-free walk of 2026-12-26 (next section): the branches stay.
+
+**Measured**, one binary, switch on / off, throughput ratio; fixtures of several shapes on
+purpose (the branch-free walk had won on one and lost on the rest): the fleet's miRNA 22 x
+50, DNA L100, protein L100 / L300, synthetic DNA of equal length 60, ragged 60 and 200,
+protein of equal length 150; int16, int32 and float32 classes; path and hard gradient.
+
+| | miRNA | DNA L100 | protein L100 | DNA eq60 / rag60 | protein eq150 |
+|---|---|---|---|---|---|
+| nighthaven AVX2, Global | 1.14-1.17 | 1.10-1.11 | 1.04-1.06 | 1.10-1.14 | 1.04-1.05 |
+| nighthaven AVX2, Glocal | 1.09-1.13 | 1.07-1.11 | 1.04-1.06 | 1.08-1.14 | 1.03-1.05 |
+| nighthaven AVX2, Local | 1.07-1.09 | 1.05-1.09 | 1.03-1.05 | 1.04-1.11 | 1.01-1.03 |
+| wloczykij sse4, Global | 1.25-1.40 | 1.00 | 1.11-1.17 | 1.17-1.40 | 1.08-1.18 |
+| wloczykij sse4, Glocal | 1.17-1.24 | 1.14-1.19 | 1.10-1.12 | 1.11-1.22 | 1.06-1.11 |
+| wloczykij sse4, Local (hard / path) | 1.13-1.15 / 1.03 | 1.19-1.20 / 1.03-1.04 | 1.11-1.12 / 1.01-1.03 | 1.23-1.28 / 1.01 | 1.10-1.12 / 1.02-1.03 |
+
+Some cells read 1.00 (nighthaven: protein L300 and ragged DNA 200 Global at one thread,
+0.999-1.011; wloczykij: DNA L100 Global): presumably their pairs take a route without the
+H-table walk (direction codes, the unit-cost tier), which was not checked cell by cell.  Worst cell of the 288: 0.991.  Six threads on
+nighthaven: the same (miRNA Global 1.13-1.16, DNA L100 1.10-1.12; 0.996 the worst).
+Against the previous build (`p_ips3.py`, protein L20-L300, affine and linear, 336 cells,
+all hashes equal): score-only 0.995-1.001, path 1.02-1.05 and hard 1.01-1.02 in the geomean
+per length (single cells 0.97-1.09).
+
+**Checks.** nighthaven: the Python suite 9390 passed, 104 skipped.
+
 ### The linear path walk without branches: measured, NOT adopted (2026-12-26)
 
 **Do not rebuild this without reading the table below.** I went looking for the one cell

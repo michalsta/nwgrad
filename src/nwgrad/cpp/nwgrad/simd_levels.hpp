@@ -873,6 +873,12 @@ inline bool soft_double_ftz() noexcept {
     static const int64_t v = env_nonneg_int("NWGRAD_SOFT_DOUBLE_FTZ");
     return v != 0;   // unset (-1): the default, on
 }
+// The linear H walk with its state in locals (Aligner::walk_linear_impl):
+// NWGRAD_LINEAR_H_WALK=0 keeps the generic loop (A/B; read once a process).
+inline bool linear_h_walk() noexcept {
+    static const int64_t v = env_nonneg_int("NWGRAD_LINEAR_H_WALK");
+    return v != 0;   // unset (-1): on
+}
 // The int8 score tier (Aligner::score_i8_, score8_kernel_impl.inl): score_int8 /
 // NWGRAD_INT8.  0: never; 1 (the default): Local only, skipped after a problem that
 // overflowed

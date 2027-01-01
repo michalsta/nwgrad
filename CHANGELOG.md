@@ -227,6 +227,11 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - **Windows** (below), including building from source with MinGW-w64.
 
 ### Performance
+
+- Linear-gap paths and hard gradients of short pairs (those whose traceback walks the score
+  table): 1.03-1.17x on AVX2, 1.1-1.4x on older x86.  The walk keeps the table's strides, the
+  extend and the matrix block in locals and steps the cell index instead of recomputing it.
+  Same walk, same results.
 - Linear-gap paths and hard gradients of pairs of about 1000-2500 residues (`traceback`
   `"auto"` / `"grid"`): 1.15-1.4x faster for the integer types and 1.03-1.24x for float32
   on AVX2 (the exact traceback's blocks are split once more instead of being re-filled by
