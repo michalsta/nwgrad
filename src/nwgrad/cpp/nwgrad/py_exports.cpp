@@ -1880,6 +1880,13 @@ NB_MODULE(nwgrad_ext, m) {
               if (!count.is_none()) st.on.store(nb::cast<bool>(count));
               return r;
           }, nb::arg("reset") = false, nb::arg("count").none() = nb::none());
+    // The proving int16 Grid's counters (tests): (runs, failed proofs).
+    m.def("_grid_prove_stats", [](bool reset) {
+              Score8Stats& st = grid_prove_stats();
+              const auto r = std::make_pair(st.runs.load(), st.overflows.load());
+              if (reset) { st.runs.store(0); st.overflows.store(0); }
+              return r;
+          }, nb::arg("reset") = false);
     // The float route's counters (tests): (score, ptr, grid, gridbase, band).
     // Float narrowing (aligner.hpp): own fills adopted from an integer aligner, and lanes of
     // int16 groups run for a floating batch (counted while `count` is on).

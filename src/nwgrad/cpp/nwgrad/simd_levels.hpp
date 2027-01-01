@@ -406,6 +406,11 @@ using band_try_fn = int (*)(BandReq&, double& score);
 template <class T>
 struct GridFwdJob {
     bool sat = false;   // nw_sat T past the quarter-range bound: the saturating kernel variant
+    // Integer T from 4 lanes, affine: the prefix-max carry on a ramp local to each lane (at
+    // most seg * ge_a) with the lanes' carry-in decayed a lane a hop, in place of the ramp
+    // over the whole row ((l * seg + s) * ge_a).  The same Y, bit for bit, wherever neither
+    // form clamps; the proving int16 Grid (Aligner::narrow_viterbi_) needs the small one.
+    bool lane_ramp = false;
     const unsigned char* a;                 // full encoded sequences
     const unsigned char* b;
     const T* blk; int nalpha;
@@ -994,6 +999,14 @@ inline int score_int16_lanes(int level) noexcept {
 }
 // Its counters (tests), as Score8Stats.
 inline Score8Stats& score16_stats() noexcept { static Score8Stats s; return s; }
+// The proving int16 Grid (Aligner::narrow_viterbi_): runs and failed proofs (tests).
+inline Score8Stats& grid_prove_stats() noexcept { static Score8Stats s; return s; }
+// NWGRAD_GRID_PROVE=0: int32 / int64 Local paths past int16's a-priori bound keep their own
+// lanes (A/B in one binary; read once a process).
+inline bool grid_prove_on() noexcept {
+    static const int64_t v = env_nonneg_int("NWGRAD_GRID_PROVE");
+    return v != 0;   // unset (-1): on
+}
 // The float route's counters (tests' liveness checks; simd_levels.cpp): floating problems
 // with integral parameters that ran integer kernels -- score-only, a direction-code fill,
 // Grid's forward pass, Grid's base block, the adaptive band's lanes.

@@ -241,7 +241,9 @@ static void grid_fwd_impl(GridFwdJob<T>& J) {
             // ── the fused prefix-max carry (score_affine_striped_pos): Q(s) = open(s-1) +
             // ramp(s) into a running prefix max per lane, stored to Y's row; the lanes'
             // carry-in and the ramp after the row ──
-            const vd fBase([&](int l) { return static_cast<T>(static_cast<T>(l * seg) * ge_a); });
+            // (lane_ramp: no lane base, so the ramp stays under seg * ge_a; see the carry-in)
+            const bool lane_ramp = J.lane_ramp;
+            const vd fBase = lane_ramp ? vd(T(0)) : vd([&](int l) { return static_cast<T>(static_cast<T>(l * seg) * ge_a); });
             vd fR = fBase, fP = vninf;
             vd fOprev = vsub<Sat>(vninf, fBase);   // segment 0 has no Q term here (see the score kernel)
             vd dD = lane_shift_in(Dp(seg - 1), bD);
@@ -258,7 +260,17 @@ static void grid_fwd_impl(GridFwdJob<T>& J) {
             const T seed = std::max(nbOpen, nw_sub_s<Sat>(lY, ge_a));
             const vd Q0 = vadd<Sat>(lane_shift_in(fOprev, seed), fBase);
             vd vcin;
-            if constexpr (sizeof(T) == 2) {
+            if (lane_ramp) {
+                // Each lane's total is on its own ramp: a value of lane l is worth seg * ge_a
+                // less in lane l + 1's units (its columns lie a lane's run of extends further
+                // on), so the exclusive prefix max decays by that a hop.
+                alignas(64) T tot[64], cin[64];
+                stdx::max(Q0, fP).copy_to(tot, stdx::element_aligned);
+                const T hop = static_cast<T>(static_cast<T>(seg) * ge_a);
+                T run = nw_sub<T>(NINF, ge_a);
+                for (int l = 0; l < W; ++l) { cin[l] = run; run = nw_sub_s<Sat>(std::max(run, tot[l]), hop); }
+                vcin.copy_from(cin, stdx::element_aligned);
+            } else if constexpr (sizeof(T) == 2) {
                 vcin = int_lane_carry_in<vd, (int)vd::size(), Sat>(stdx::max(Q0, fP), nw_sub<T>(NINF, ge_a));
             } else {
                 alignas(64) T tot[64], cin[64];

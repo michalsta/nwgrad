@@ -1737,7 +1737,8 @@ struct Aligner {
             if (!tb_auto_ && tb_ == TracebackMode::Scores) return false;
             const int backend = (backend_ == kBackendAuto) ? global_default_backend() : backend_;
             if (backend == kBackendScalar) return false;
-            struct Scratch { Aligner<GM, AM, AlignBand::Full, N> al; DpBufferT<N> buf; std::vector<N> blk, gaps; };
+            struct Scratch { Aligner<GM, AM, AlignBand::Full, N> al; DpBufferT<N> buf; std::vector<N> blk, gaps;
+                             unsigned prove_skip = 0, prove_streak = 0; };   // the proving Grid's back-off
             Scratch& sc = nw_pooled_scratch<Scratch>();   // (kept across a batch's calls)
             NwIntBound<N> nb;
             const N* nblk = nullptr;
@@ -1757,9 +1758,16 @@ struct Aligner {
             } else {
                 if (!nw_int_bound_narrow(ib_, nb)) return false;
             }
-            if (int_bound_why_<N, false>(nb) < 0) return false;
             const int cls = path_class_();
             if (cls < 0) return false;
+            // Past N's a-priori bound: the proving int16 Grid, where it applies (see
+            // grid_prove_ok_); else this type's own fill.
+            bool prove = false;
+            if (int_bound_why_<N, false>(nb) < 0) {
+                if (!grid_prove_ok_<N>(nb, backend, cls)) return false;
+                if (sc.prove_skip > 0) { --sc.prove_skip; return false; }   // held off after failed proofs
+                prove = true;
+            }
             if constexpr (kFloatN) {
                 if (cls != 0) return false;   // a splitting Hirschberg mode stays the floating one
                 // Linear gaps past hb_cutoff where this type runs Grid: its forward already
@@ -1801,7 +1809,30 @@ struct Aligner {
             // int16 `auto`'s Scores fill where int16's own `auto` takes it (auto_scores_): the
             // narrow aligner walks its tables into a held path below (narrow_scores_on()).
             na.auto_scores_ok_ = GM == GapModel::Affine && sizeof(N) == 2 && narrow_scores_on();
+            if constexpr (nw_sat<N>) { na.grid_prove_ = prove; na.grid_prove_failed_ = false; }
             na.set_problem(a_idx_, b_idx_, *params_, 0, {}, {}, {}, nblk, nullptr, &nb);
+            if constexpr (nw_sat<N> && GM == GapModel::Affine && AM == AlignMode::Local) {
+                if (prove) {
+                    // Grid, one pass, whatever the narrow type's own `auto` would take; the
+                    // codes come back as a held path (below).  A failed proof leaves nothing
+                    // of this aligner's changed: its own fill runs.
+                    na.set_traceback(TracebackMode::Grid);
+                    const LevelKernels& KP = level_kernels(backend);
+                    if (na.run_tb_() != TracebackMode::Grid || !na.grid_ok_(KP) || !na.grid_splits_(m_, n_)) return false;
+                    na.ensure_viterbi_ptruf(sc.buf);
+                    na.run_viterbi(sc.buf);
+                    Score8Stats& gs = grid_prove_stats();
+                    gs.runs.fetch_add(1, std::memory_order_relaxed);
+                    if (na.grid_prove_failed_ || !na.grid_) {
+                        gs.overflows.fetch_add(1, std::memory_order_relaxed);
+                        sc.prove_streak = std::min(255u, 2 * sc.prove_streak + 1);   // skip 1, 3, 7, ... 255
+                        sc.prove_skip = sc.prove_streak;
+                        return false;
+                    }
+                    sc.prove_streak = 0;
+                }
+            }
+            if (!prove) {
             // Where this type's `auto` takes Grid, the narrow run takes Grid too (an explicit
             // request), whatever its own `auto` would: int16 Local `auto` keeps Pointers
             // within the pointer budget, and an int32 Local path narrowed onto it lost
@@ -1863,6 +1894,7 @@ struct Aligner {
             }
             na.ensure_viterbi_ptruf(sc.buf);
             na.run_viterbi(sc.buf);
+            }   // !prove
             // Every Pointers-class fill above leaves codes or a held path, or (auto_scores_)
             // int16's striped Scores tables; anything else would not be adoptable (this
             // aligner then runs its own).
@@ -2573,6 +2605,10 @@ private:
     bool grid_empty_ = false;        // Local Grid: nothing above 0 (the empty alignment)
     int  grid_end_i_ = -1;           // Local Grid, one pass: the end row the forward found
     bool grid_base_best_ = false;    // linear Local Grid, the whole problem one block: it finds the end
+    // The proving int16 Grid (narrow_viterbi_): this (narrowed, Local, affine) problem is past
+    // the a-priori bound and runs in the saturating regime on lane-relative ramps; the top
+    // level's best cell then says whether every value fitted (grid_prove_failed_ if not).
+    bool grid_prove_ = false, grid_prove_failed_ = false;
     // Local Hirschberg only: the 0-based cell where the recovered local path STARTS.
     // hops_ is a path within the sub-rectangle A[hb_start_i_..ie) x B[hb_start_j_..je),
     // so every consumer replays it from this origin rather than (0, 0).  For Global (and
@@ -2826,10 +2862,39 @@ private:
         }
         return why;
     }
+    // The proving int16 Grid: may this int32 / int64 problem, refused by N's a-priori bound,
+    // run its Grid traceback in N's saturating lanes and prove the result afterwards?
+    // Local affine only (nothing clamps at the bottom there, and the best cell bounds every
+    // value: see grid_solve), every gap parameter >= 0, where this type itself runs the
+    // one-pass Grid, at the levels whose int16 Grid is the fast one (16 and 8 lanes; at 32
+    // lanes it is not: see narrow_viterbi_), with room left under the top for scores.
+    template <class N>
+    bool grid_prove_ok_([[maybe_unused]] const NwIntBound<N>& nb, [[maybe_unused]] int backend, [[maybe_unused]] int cls) const noexcept {
+        if constexpr (nw_sat<N> && !std::is_floating_point_v<T> && GM == GapModel::Affine && AM == AlignMode::Local && AB == AlignBand::Full) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+            return false;
+#else
+            if (cls != 0 || !grid_prove_on() || backend == static_cast<int>(SimdLevel::Avx512)) return false;
+            if (nb.gain != N(0) || nb.goneg != N(0)) return false;          // a gap that gains
+            if (!(tb_auto_ ? run_tb_() == TracebackMode::Grid : tb_ == TracebackMode::Grid)) return false;
+            const LevelKernels& K = level_kernels(backend);
+            if (!grid_ok_(K) || !grid_splits_(m_, n_)) return false;
+            // the ramp's headroom (grid_solve's `head`, with 8 lanes at least) must leave
+            // half the range to the scores
+            const long long head = (static_cast<long long>(n_) / 8 + 200) * static_cast<long long>(nb.gea_pos) +
+                                   static_cast<long long>(nb.goa_pos) + static_cast<long long>(nb.gea_pos) + 1;
+            return head <= 16000 && static_cast<long long>(nb.gob_pos) + static_cast<long long>(nb.geb_pos) <= 16000;
+#endif
+        } else {
+            return false;
+        }
+    }
     void int_bound_check_() {
         const int why = int_bound_why_<T, AB == AlignBand::GuideBanded>(ib_);
         sat_ = why == 1;
         if (why >= 0) return;
+        if constexpr (nw_sat<T>)
+            if (grid_prove_) { sat_ = true; return; }   // proved after the fill (grid_solve)
         const char* what = why == -1 ? "((m + n + 2 + 64 padding columns) * step exceeds the type's quarter range)"
                          : why == -2 ? "(the values a path can collect exceed the type's top)"
                          : why == -3 ? "(the values a path can lose exceed the type's bottom)"
@@ -6122,8 +6187,28 @@ private:
         J.find_best = grid_find_best_ ? 1 : 0;
         J.linear = GM == GapModel::Linear ? 1 : 0;
         if constexpr (GM == GapModel::Linear) { J.go_a = T(0); J.go_b = T(0); }
+        if constexpr (nw_sat<T> && GM == GapModel::Affine) J.lane_ramp = grid_prove_;
         K.template of<T>().grid_fwd(J);
         const int W = J.W, q = J.q;
+        if constexpr (nw_sat<T> && GM == GapModel::Affine && AM == AlignMode::Local) {
+            // The proof (Local, every gap parameter >= 0, so no value but a diagonal's
+            // gains): the best M cell is exact or the type's top, every other value is at
+            // most it, and the largest sum any kernel of this run forms is a value plus its
+            // ramp -- a lane's here, a rectangle's in the levels below, whose rectangles are
+            // no wider than a lane of this one.  So with the best cell under the top by that
+            // ramp nothing clamped, and every value is the wide fill's.  Nothing clamps at
+            // the bottom: a Local value is >= -(go + ge), the sentinel-derived ones stay below.
+            if (grid_prove_ && grid_find_best_) {
+                const long long seg = (static_cast<long long>(w) + W - 1) / W;
+                const long long head = (seg + 4 * W + 64) * static_cast<long long>(J.ge_a) +
+                                       static_cast<long long>(J.go_a) + static_cast<long long>(J.ge_a) + 1;
+                if (static_cast<long long>(J.best) > static_cast<long long>(std::numeric_limits<T>::max()) - head) {
+                    grid_prove_failed_ = true;
+                    grid_find_best_ = false; grid_empty_ = true; grid_stop_ = true;
+                    return;
+                }
+            }
+        }
         if (grid_find_best_) {   // Local, top level, one pass: the walk starts at the best cell
             grid_find_best_ = false;
             if (!(J.best > static_cast<T>(0))) { grid_empty_ = true; grid_stop_ = true; return; }
