@@ -2072,6 +2072,41 @@ per length (single cells 0.97-1.09).
 
 **Checks.** nighthaven: the Python suite 9390 passed, 104 skipped.
 
+### The affine score-table walk with its state in locals, inter-pair tables only (branch `perf/affine-s-walk`, 2027-01-01)
+
+The same treatment for `walk_affine_impl` over score tables (not codes, untracked, fixed
+ends): the three tables' data pointers loaded once, the cell index stepped a move.  The walk
+is 44 % of the miRNA affine path call (+7 % in `emit_gap_`), 19 % of DNA L100's, 14 % of
+protein L100's (nighthaven, perf, int16 lanes).  `NWGRAD_AFFINE_S_WALK=0` restores the
+generic loop.
+
+**Inter-pair tables only** (`inter_w_ != 0`).  The first form also took own fills' row-major
+tables and measured 0.94-0.97 on Glocal paths of 150-300 residues for the float32 and int32
+classes (one binary, switch on / off; seen in a 3-round run and again in 4 rounds of 0.5 s a
+cell), where the walk is a few per cent of the call; the cause was not found, and cells of
+that size vary between launches by a few per cent, so it may not be the loop itself.
+Restricted, those pairs execute the code they always did.
+
+**Measured** (nighthaven AVX2, one binary, switch on / off, affine gaps, the eight fixtures
+of the linear walk's table, 144 cells, every hash equal, 3 rounds of 0.25 s):
+
+| | miRNA | DNA L100 | protein L100 | DNA eq60 / rag60 | DNA rag200, protein eq150 / L300 (own fills) |
+|---|---|---|---|---|---|
+| Global | 1.10-1.14 | 1.01-1.06 | 1.00-1.02 | 1.02-1.08 | 0.99-1.02 (L300: 0.96-1.05) |
+| Glocal | 1.05-1.09 | 1.02-1.05 | 1.01-1.03 | 1.04-1.07 | 0.99-1.02 |
+| Local | 1.03-1.04 | 1.04-1.05 | 1.02 | 1.04-1.07 | 1.00-1.02 |
+
+(The protein L300 Global cells are own fills on both arms, so their 0.96-1.05 is that
+fixture's launch-to-launch spread.)  Python suite on nighthaven: 9390 passed, 104 skipped.
+
+**Not Global at the SSE levels.**  wloczykij (Piledriver, sse4), the same table, first form:
+Glocal paths 1.06-1.20, Local paths 1.07-1.33, hard gradients 1.01-1.10 in every mode, but
+Global PATHS of 60-200 residues 0.92-0.97 (miRNA 1.05), on the same tests in the same order
+that gain on the Alder Lake; cause not found.  So Global keeps the generic loop when the
+pair's level is sse2 / sse4.  After that (wloczykij): Global 0.98-1.01, Glocal paths
+1.07-1.21, Local paths 1.06-1.33, hard 1.01-1.09; nighthaven unchanged (miRNA Global
+1.09-1.10, DNA L100 1.01-1.05, nothing below 0.98; suite 9390 passed, 104 skipped).
+
 ### The linear path walk without branches: measured, NOT adopted (2026-12-26)
 
 **Do not rebuild this without reading the table below.** I went looking for the one cell

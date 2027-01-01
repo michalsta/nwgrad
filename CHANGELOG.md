@@ -228,6 +228,9 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 
 ### Performance
 
+- Affine-gap paths and hard gradients of short pairs (inter-pair fills): 1.01-1.14x on AVX2
+  (miRNA-sized pairs most), from the same locals-only traceback walk as the linear one.
+
 - Linear-gap paths and hard gradients of short pairs (those whose traceback walks the score
   table): 1.03-1.17x on AVX2, 1.1-1.4x on older x86.  The walk keeps the table's strides, the
   extend and the matrix block in locals and steps the cell index instead of recomputing it.

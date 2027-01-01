@@ -3647,6 +3647,76 @@ private:
 
         int i = best_i_, j = best_j_;
         TBTable tbl = best_tbl_;
+        if constexpr (!Ptr && !Tr && !SGR) {
+            // Score tables in the inter-pair layout, untracked: the walk with
+            // its state in locals, as walk_linear_impl's -- the tables' data pointers loaded
+            // once (through buf they were reloaded a move: the path sink's stores may alias
+            // them), the cell's index stepped by a fixed amount a move instead of recomputed
+            // (cell_index: a layout test and two multiplies).  The same tests in the same
+            // order on the same values as the loop below: the same walk, ties included.
+            // Inter-pair tables only (short pairs, where the walk is 15-50 % of a path call).
+            // On own fills' row-major tables it LOST: Glocal paths of 150-300 residues
+            // 0.94-0.97 for the float32 and int32 classes (nighthaven, one binary, the switch
+            // on / off, two runs), where the walk is a few per cent of the call -- cause not
+            // found, and such cells vary between launches, so it may not be the loop itself.
+            // Not Global at the SSE levels: on a Piledriver (wloczykij) Global PATHS of 60-200
+            // residues read 0.92-0.97 with it (Global hard gradients 1.03-1.08, Glocal and
+            // Local paths 1.06-1.33, and an Alder Lake gains on all of them from the same
+            // machine code); cause not found.
+            if (inter_w_ != 0 && affine_s_walk() &&
+                (AM != AlignMode::Global ||
+                 !level_is_sse(backend_ == kBackendAuto ? global_default_backend() : backend_))) {
+                const T* const vm = buf.VM.data();
+                const T* const vx = buf.VX.data();
+                const T* const vy = buf.VY.data();
+                const size_t w = static_cast<size_t>(inter_w_);
+                const size_t S = static_cast<size_t>(inter_stride_);
+                const size_t dL = w, dU = S * w, dD = dU + dL;
+                size_t p = (static_cast<size_t>(i) * S + static_cast<size_t>(j)) * w + static_cast<size_t>(inter_lane_);
+                while (true) {
+                    if (i == 0 && j == 0) break;
+                    if constexpr (AM == AlignMode::Local) {
+                        if (tbl == TBTable::M) { if (vm[p] <= 0.0) break; }
+                    } else {
+                        if (i == 0) {
+                            if constexpr (AM == AlignMode::Glocal) if (sgt_bb_<SGR>()) break;
+                            emit_border_run_(emit, TBTable::Y, i, j);
+                            break;
+                        }
+                        if (j == 0) {
+                            if constexpr (AM == AlignMode::Glocal) if (sgt_ab_<SGR>()) break;
+                            emit_border_run_(emit, TBTable::X, i, j);
+                            break;
+                        }
+                    }
+                    if      (i == 0) tbl = TBTable::Y;
+                    else if (j == 0) tbl = TBTable::X;
+                    TBTable prev;
+                    if (tbl == TBTable::M) {
+                        const size_t k = p - dD;
+                        prev = argmax(vm[k], vx[k], vy[k]);
+                        emit(TBTable::M, i, j, false);
+                        --i; --j; p = k;
+                    } else if (tbl == TBTable::X) {
+                        const size_t k = p - dU;
+                        prev = argmax(nw_sub(nw_sub(vm[k], go_b), ge_b),
+                                      nw_sub(vx[k], ge_b),
+                                      nw_sub(nw_sub(vy[k], go_b), ge_b));
+                        emit_gap_(emit, TBTable::X, i, j, prev != TBTable::X);
+                        --i; p = k;
+                    } else {
+                        const size_t k = p - dL;
+                        prev = argmax(nw_sub(nw_sub(vm[k], go_a), ge_a),
+                                      nw_sub(nw_sub(vx[k], go_a), ge_a),
+                                      nw_sub(vy[k], ge_a));
+                        emit_gap_(emit, TBTable::Y, i, j, prev != TBTable::Y);
+                        --j; p = k;
+                    }
+                    tbl = prev;
+                }
+                return;
+            }
+        }
         while (true) {
             if (i == 0 && j == 0) break;
             // Ptr: the cell's packed byte, read once for whichever state the walk is in
