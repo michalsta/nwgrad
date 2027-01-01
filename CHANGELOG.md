@@ -228,6 +228,8 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 
 ### Performance
 
+- int64 score-only batches over protein whose parameters fit int16 no longer share at int32
+  lanes past ~L90 (a 10-25 % loss the gather-cap re-fit had introduced at L100-L170).
 - Affine-gap paths and hard gradients of short pairs (inter-pair fills): 1.01-1.14x on AVX2
   (miRNA-sized pairs most), from the same locals-only traceback walk as the linear one.
 

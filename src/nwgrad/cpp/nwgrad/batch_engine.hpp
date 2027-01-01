@@ -3540,6 +3540,17 @@ private:
         return la != 0 && lb != 0 &&
                nw_int_bound_check<NI, AM == AlignMode::Local, false>(params_->nib, static_cast<int>(la), static_cast<int>(lb)) >= 0;
     }
+    // The narrow groups' score gate: NI's, but for an int64 batch whose parameters int16
+    // holds the int32 caps its own int16-lane score is measured against
+    // (inter_score_ok_i64own16, simd_levels.hpp).
+    using ScoreGateFn_ = bool (*)(size_t, int, int, bool, ScoreGateMode, bool, int) noexcept;
+    ScoreGateFn_ narrow_score_gate_() const noexcept {
+        if constexpr (std::is_same_v<T, std::int64_t>) {
+            NwIntBound<std::int16_t> b16;
+            if (nw_int_bound_narrow(params_->nib, b16)) return &inter_score_ok_i64own16;
+        }
+        return &inter_score_ok<NI>;
+    }
     // own_narrows: a pair left out runs its own fill, narrowed (ensure_plan_'s rule).
     bool narrow_eligible_(size_t i, const LevelKernels& K, bool rows, bool own_narrows = false) const {
         const size_t la = len_a(i), lb = len_b(i);
@@ -3768,7 +3779,7 @@ private:
             }
             inter_sort_keys(nkeys);
             inter_plan_cut(nkeys, static_cast<size_t>(KN.template of<NI>().inter_w),
-                           InterScoreGate{(rows && KN.template of<NI>().inter_score) ? &inter_score_ok<NI> : nullptr,
+                           InterScoreGate{(rows && KN.template of<NI>().inter_score) ? narrow_score_gate_() : nullptr,
                                           static_cast<size_t>(alpha_->size()), GM == GapModel::Affine, score_gate_mode_(),
                                           s_.n_threads == 1, P.nbackend, true, cut, big,
                                           few_pass_(rows, nkeys.size(), static_cast<size_t>(KN.template of<NI>().inter_w))},
@@ -4260,8 +4271,8 @@ private:
             NarrowLanes& L = w.nw.nl;
             InterJobT<NI> job;
             narrow_job_ids_(ids, real, W, L, job);
-            if (!inter_score_ok<NI>(alpha_->size(), L.M, L.n, GM == GapModel::Affine, score_gate_mode_(),
-                                    s_.n_threads == 1, nbackend) ||
+            if (!narrow_score_gate_()(alpha_->size(), L.M, L.n, GM == GapModel::Affine, score_gate_mode_(),
+                                      s_.n_threads == 1, nbackend) ||
                 int8_own_(nbackend, L.nb.data(), static_cast<int>(real), L.M, w.full))   // rows the int8 tier takes
                 return false;
             const size_t sz = static_cast<size_t>(L.n + 1) * W;
