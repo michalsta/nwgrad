@@ -520,14 +520,37 @@ jobs:
           # that dies with it — so a captured run fails with a red tick and a
           # completely empty log.  Verified: with capture on, the injected
           # use-after-free produced rc=1 and zero bytes of output.
-          pytest tests/Python/ -q -s
-          # The same suite forced onto the simd kernel, still instrumented.  The striped
-          # Viterbi writes tables in a different layout and drives raw-pointer index
-          # arithmetic the scalar path never touches, so its memory bugs only show here.
-          # This is the pass that would have caught the striped-soft out-of-bounds
-          # (own-buffer forward-backward reading striped indices into row-major FB tables):
-          # on cheap x86, under ASan, on every PR — not just on the slow arm/windows jobs.
-          NWGRAD_FORCE_KERNEL=simd pytest tests/Python/ -q -s
+          #
+          # Passes: the suite as it is, then the same suite forced onto each simd level
+          # the runner has, still instrumented.  The striped Viterbi writes tables in a
+          # different layout and drives raw-pointer index arithmetic the scalar path never
+          # touches, so its memory bugs only show there.  That is the pass that would have
+          # caught the striped-soft out-of-bounds (own-buffer forward-backward reading
+          # striped indices into row-major FB tables): on cheap x86, under ASan, on every
+          # PR — not just on the slow arm/windows jobs.
+          #
+          # The passes are separate processes, two at a time, each writing its own log
+          # (uncaptured, so a sanitizer's report lands in it).  One after another
+          # (`pytest`, then NWGRAD_FORCE_KERNEL=simd, which is the per-level passes in one
+          # process) the ASan job's tests took 1h40-2h45 after a 2 h instrumented build,
+          # against the 6 h job limit.  Two, not one a core: the memory of an instrumented
+          # pytest has not been measured, and the runner has 16 GB.
+          levels=$(python -c "import nwgrad; print(' '.join(l for l in nwgrad.available_isa_levels() if l != 'scalar_fallback'))")
+          echo "passes: default $levels"
+          printf '%s\n' default $levels | xargs -P 2 -I{} bash -c '
+            k={}
+            if [ "$k" = default ]; then unset NWGRAD_FORCE_KERNEL; else export NWGRAD_FORCE_KERNEL=$k; fi
+            pytest tests/Python/ -q -s > "pysan-$k.log" 2>&1
+            echo $? > "pysan-$k.rc"' || true
+          rc=0
+          for k in default $levels; do
+            r=$(cat "pysan-$k.rc" 2>/dev/null || echo missing)
+            echo "::group::pass $k (exit $r)"
+            if [ "$r" = 0 ]; then tail -n 40 "pysan-$k.log"; else cat "pysan-$k.log"; fi
+            echo "::endgroup::"
+            [ "$r" = 0 ] || { rc=1; echo "::error::pass $k failed (exit $r)"; }
+          done
+          exit $rc
 
   headers:
     name: Header-only consumer
