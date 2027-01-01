@@ -38,9 +38,9 @@ def _params(scale):
 TIER_LEVELS = [lv for lv in ("sse2", "sse4", "avx2") if lv in nwgrad.available_isa_levels()]
 
 
-def _run(cls, A, B, p, mode, grad, tb, threads=1, kernel=None):
+def _run(cls, A, B, p, mode, grad, tb, threads=1, kernel=None, gap="affine"):
     kw = {} if kernel is None else {"kernel": kernel}   # None: the default, or the forced sweep's
-    b = cls(A, B, p, n_threads=threads, gap_model="affine", mode=mode, grad_mode=grad, traceback=tb, **kw)
+    b = cls(A, B, p, n_threads=threads, gap_model=gap, mode=mode, grad_mode=grad, traceback=tb, **kw)
     b.score_and_grad(keep_paths=True)
     out = [np.asarray(b.scores(), dtype=np.float64).tobytes(), tuple(b.cigars()),
            tuple(tuple(b[i].coordinates().ravel().tolist()) for i in range(len(A)))]
@@ -60,10 +60,11 @@ def prove_switch():
 CLASSES = ["SeqPairBatchInt32", "SeqPairBatchInt64", "SeqPairBatch"]
 
 
+@pytest.mark.parametrize("gap", ["affine", "linear"])
 @pytest.mark.parametrize("cn", CLASSES)
 @pytest.mark.parametrize("tb", ["auto", "grid"])
 @pytest.mark.parametrize("scale", [6, 9, 14, 40])
-def test_on_equals_off(cn, tb, scale, prove_switch):
+def test_on_equals_off(cn, tb, scale, gap, prove_switch):
     rng = np.random.default_rng(1000 + scale)
     A, B = _pairs(rng, 3, 1500)
     A[1], B[1] = A[1][:900], B[1][:700]          # ragged
@@ -71,14 +72,33 @@ def test_on_equals_off(cn, tb, scale, prove_switch):
     cls = getattr(nwgrad, cn)
     for grad in ("none", "hard"):
         E._grid_prove_stats(True, 0)
-        off = _run(cls, A, B, p, "local", grad, tb)
+        off = _run(cls, A, B, p, "local", grad, tb, gap=gap)
         assert E._grid_prove_stats()[0] == 0
         E._grid_prove_stats(True, 1)
-        on = _run(cls, A, B, p, "local", grad, tb)
+        on = _run(cls, A, B, p, "local", grad, tb, gap=gap)
         assert on == off
         E._grid_prove_stats(True, 1)
-        on3 = _run(cls, A, B, p, "local", grad, tb, threads=3)
+        on3 = _run(cls, A, B, p, "local", grad, tb, threads=3, gap=gap)
         assert on3 == off
+
+
+@pytest.mark.parametrize("kernel", TIER_LEVELS)
+def test_the_tier_runs_for_linear_gaps(kernel, prove_switch):
+    rng = np.random.default_rng(17)
+    A, B = _pairs(rng, 2, 1500)
+    I32 = nwgrad.SeqPairBatchInt32
+    E._grid_prove_stats(True, 0)
+    off = _run(I32, A, B, _params(9), "local", "hard", "auto", kernel=kernel, gap="linear")
+    E._grid_prove_stats(True, 1)
+    assert _run(I32, A, B, _params(9), "local", "hard", "auto", kernel=kernel, gap="linear") == off
+    assert E._grid_prove_stats(True) == (2, 0)
+    A2, B2 = [A[0], A[1]], [A[0], B[1]]           # a self-pair: 36000 at scale 12
+    E._grid_prove_stats(True, 0)
+    off = _run(I32, A2, B2, _params(12), "local", "hard", "auto", kernel=kernel, gap="linear")
+    E._grid_prove_stats(True, 1)
+    assert _run(I32, A2, B2, _params(12), "local", "hard", "auto", kernel=kernel, gap="linear") == off
+    runs, failed = E._grid_prove_stats(True)
+    assert failed == 1 and runs in (1, 2)
 
 
 @pytest.mark.parametrize("kernel", TIER_LEVELS)
@@ -126,10 +146,50 @@ def test_levels_without_the_tier(kernel, prove_switch):
     assert E._grid_prove_stats(True)[0] == 0
 
 
+def _sunk(rng, n, length):
+    # unrelated pairs: with -4 against +2 their Global / Glocal scores lie far below zero
+    al = list("ACGT")
+    return (["".join(rng.choice(al, size=length)) for _ in range(n)],
+            ["".join(rng.choice(al, size=length + 40)) for _ in range(n)])
+
+
+@pytest.mark.parametrize("gap", ["affine", "linear"])
 @pytest.mark.parametrize("mode", ["global", "glocal"])
-def test_other_modes_never_take_it(mode, prove_switch):
-    rng = np.random.default_rng(11)
-    A, B = _pairs(rng, 2, 1200)
+@pytest.mark.parametrize("cn", CLASSES)
+@pytest.mark.parametrize("scale", [3, 6, 9])
+def test_global_and_glocal_on_equals_off(cn, mode, scale, gap, prove_switch):
+    rng = np.random.default_rng(2000 + scale)
+    A, B = _pairs(rng, 2, 1500)
+    A2, B2 = _sunk(rng, 1, 1300)
+    A, B = A + A2 + [A[0] + A[1][:300]], B + B2 + [B[0]]      # related, unrelated, a long end gap
+    p = _params(scale)
+    cls = getattr(nwgrad, cn)
+    for grad in ("none", "hard"):
+        E._grid_prove_stats(True, 0)
+        off = _run(cls, A, B, p, mode, grad, "auto", gap=gap)
+        assert E._grid_prove_stats()[0] == 0
+        E._grid_prove_stats(True, 1)
+        assert _run(cls, A, B, p, mode, grad, "auto", gap=gap) == off
+        assert _run(cls, A, B, p, mode, grad, "auto", threads=3, gap=gap) == off
+
+
+@pytest.mark.parametrize("gap", ["affine", "linear"])
+@pytest.mark.parametrize("kernel", TIER_LEVELS)
+def test_glocal_takes_the_tier_and_refuses_sunk_scores(kernel, gap, prove_switch):
+    # Scale 7, 1500 residues: G = 2 * 7 * 1500 = 21000 and the ramp's headroom fit int16
+    # together (at scale 9 they do not, and the pair is not eligible at all).
+    rng = np.random.default_rng(23)
+    A, B = _pairs(rng, 2, 1500)
+    I32 = nwgrad.SeqPairBatchInt32
     E._grid_prove_stats(True, 1)
-    _run(nwgrad.SeqPairBatchInt32, A, B, _params(14), mode, "none", "auto")
-    assert E._grid_prove_stats(True)[0] == 0
+    _run(I32, A, B, _params(7), "glocal", "none", "auto", kernel=kernel, gap=gap)
+    assert E._grid_prove_stats(True) == (2, 0)
+    # No letter in common: the optimum gaps all of A, about -14 * 1500 = -21000, below
+    # G - 32768 = -11768.  The proof fails and the wide fill answers.
+    A2 = ["".join(rng.choice(list("AC"), size=1500))]
+    B2 = ["".join(rng.choice(list("GT"), size=1540))]
+    E._grid_prove_stats(True, 0)
+    off = _run(I32, A2, B2, _params(7), "glocal", "hard", "auto", kernel=kernel, gap=gap)
+    E._grid_prove_stats(True, 1)
+    assert _run(I32, A2, B2, _params(7), "glocal", "hard", "auto", kernel=kernel, gap=gap) == off
+    assert E._grid_prove_stats(True) == (1, 1)

@@ -2056,10 +2056,40 @@ the wide fill, so the path, score and gradient are the wide fill's to the bit ei
   7094 (1.90x), protein L10000 (one of its two pairs fits) 3812 -> 4762 (1.25x); wloczykij
   sse4 DNA L10000 738 -> 1455 (1.97x), L6000 722 -> 1383 (1.92x), protein L10000 724 -> 915
   (1.26x).  Global, Glocal, L1000-L3000 and every pair int16 already held: 0.99-1.02.
-- Not done: Global / Glocal (their values go negative with the length: the bottom needs an
-  argument of its own, as the int16p tier's G), linear gaps (`grid_linear_fwd_int` has the
-  same ramp), AVX-512 and NEON, and pairs whose score passes int16's top (protein past
-  ~L9000 at 3.2 a residue): a rebased lane would be the next step there.
+- **Linear gaps** (same day, branch `perf/grid-prove-linear`): `grid_linear_fwd_int` forms the
+  same row-wide ramp and takes the same lane-relative form (`lane_ramp`); the proof is the
+  affine one with no opens, and simpler (a linear Local H is >= 0).  nighthaven, Local linear
+  path, off -> on: DNA L10000 5682 -> 9951 (1.75x), protein L3000 5148 -> 7643 (1.48x; three
+  of its eight pairs past the a-priori bound), L4000 5289 -> 8287 (1.57x).
+- **Global and Glocal** (branch `perf/grid-prove-global`).  Their values fall with the length,
+  so the bottom DOES clamp and the proof is another (written out above `grid_prove_ok_`).  S
+  a stored value, V the true one, F = lowest(), g(c) the most any path ending at c can gain,
+  G that over the whole problem (the per-residue sum, `int_diag_gain_`): (1) every true value
+  is <= g(c) <= G, so with G + head <= 32767 nothing clamps at the top; (2) saturating
+  operations are monotone, so S >= V and, by induction over the moves, S(c) <= max(V(c), F +
+  g(c)) -- a bottom clamp leaves F and its descendants gain at most the diagonals' gains;
+  (3) a cell on an optimal path has V(c) >= score - rem(c), rem the most a path from c to
+  the end gains, and g(c) + rem(c) <= G, so with **score > F + G** it has V(c) > F + g(c):
+  it is exact, and any candidate of it that descends from a clamped value loses strictly.
+  Hence every comparison behind the walk's codes is the wide fill's on the optimal path, at
+  every level of the recursion, and Glocal's end column too.  Eligibility: the borders fit
+  int16 ((n + 1) ge_a + go_a, (m + 1) ge_b + go_b), G + head <= 32767; afterwards score >
+  G - 32768 (`narrow_viterbi_`).  Reach: DNA 2 / -4 to about L16000 whatever the score,
+  BLOSUM62 (G ~ 5.6 a residue) to about L5500.  Measured, nighthaven, affine path off -> on:
+  DNA L10000 Glocal 4156 -> 8237 (1.98x), L6000 Global 4266 -> 8576 (2.01x), Glocal 4198 ->
+  8569 (2.04x), protein L4000 Global / Glocal 5570 -> 7862 / 7805 (1.40x); linear: protein
+  L3000 7330 -> 9518 (1.30x), L4000 7351 -> 10320 (1.40x).  192 cells (affine and linear,
+  three modes, int32 and float32), every hash equal, min ratio 0.987.  (A related Global pair
+  of these lengths is the adaptive band's, which answers first; this is the band's fallback
+  and all of Glocal.)
+- **What the tests needed.**  With the Global / Glocal score check disabled, the first C++
+  case still passed every identity assertion: none of its failing pairs had an optimal path
+  that truly sank below lowest() (the check is sufficient, not necessary).  The case now
+  has one that does: no letter in common, a match worth 1, extends of 40 and 45, 500
+  residues -- eligible, the optimum all gaps at about -42500.
+- Not done: AVX-512 and NEON (off, untimed); pairs whose score passes int16's top (Local:
+  protein from about L9000) or whose G does (Global: protein past L5500): a rebased lane
+  would be the next step.
 
 ### Linear gaps: Pointers and Hirschberg (2026-10-05)
 
