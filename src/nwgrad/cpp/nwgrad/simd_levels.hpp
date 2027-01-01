@@ -408,7 +408,7 @@ using band_try_fn = int (*)(BandReq&, double& score);
 template <class T>
 struct GridFwdJob {
     bool sat = false;   // nw_sat T past the quarter-range bound: the saturating kernel variant
-    // Integer T from 4 lanes, affine: the prefix-max carry on a ramp local to each lane (at
+    // Integer T from 4 lanes, affine and linear: the prefix-max carry on a ramp local to each lane (at
     // most seg * ge_a) with the lanes' carry-in decayed a lane a hop, in place of the ramp
     // over the whole row ((l * seg + s) * ge_a).  The same Y, bit for bit, wherever neither
     // form clamps; the proving int16 Grid (Aligner::narrow_viterbi_) needs the small one.

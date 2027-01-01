@@ -693,6 +693,40 @@ TEST_CASE("The proving int16 Grid: Local affine paths past int16's a-priori boun
 #endif
 }
 
+TEST_CASE("The proving int16 Grid, linear gaps", "[grid][traceback][prove][linear]") {
+    // The same for linear gaps (grid_linear_fwd_int's lane-relative ramp; no opens, H >= 0).
+    std::mt19937 rng(20270102);
+    std::uniform_int_distribution<int> pick(0, 5);
+    const int scales[6] = {9, 14, 22, 30, 45, 70};
+    grid_prove_stats().runs.store(0); grid_prove_stats().overflows.store(0);
+    grid_prove_pred().clear();
+    long n_grid = 0, n_simd = 0;
+    for (long t = 0; t < grid_iters(24); ++t) {
+        const int f = scales[pick(rng)];
+        std::array<double, 400> src{};
+        for (int i = 0; i < 20; ++i)
+            for (int j = 0; j < 20; ++j) src[i * 20 + j] = (i == j ? 2.0 : -1.0) * f;
+        AlignParams p(SubstMatrix(src.data()));
+        p.gap_open_a = 0; p.gap_extend_a = (t % 3 == 0) ? 0 : 2 * f; p.gap_open_b = 0; p.gap_extend_b = f;
+        auto [A, B] = random_pair(rng, 700);
+        if (A.size() < 350 || B.size() < 350) continue;
+        if (t % 4 == 1) { A = "WWWWW" + A + A.substr(0, 200); B = B + "YYYY" + B.substr(0, 150); }
+        if (t % 5 == 2) B = A;
+        for (int kern : grid_backends()) {
+            if (kern != kBackendScalar && !is_avx512(kern)) ++n_simd;
+            check_grid<GapModel::Linear, AlignMode::Local, int32_t>(A, B, p, kern, 16, n_grid);
+            check_grid<GapModel::Linear, AlignMode::Local, int64_t>(A, B, p, kern, 16, n_grid);
+        }
+    }
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+    if (n_simd > 0) {
+        REQUIRE(grid_prove_stats().runs.load() > 0);
+        REQUIRE(grid_prove_stats().overflows.load() > 0);
+        REQUIRE(grid_prove_stats().overflows.load() < grid_prove_stats().runs.load());
+    }
+#endif
+}
+
 TEST_CASE("floating auto takes Grid below hb_cutoff from the level's floor", "[grid][traceback]") {
     // grid_float_min_rows (simd_levels.hpp): under the default cutoff an affine float pair of at
     // least that many rows and columns runs Grid; below it, with a non-default cutoff, or where

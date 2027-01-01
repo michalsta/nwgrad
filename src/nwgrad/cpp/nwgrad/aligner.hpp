@@ -1811,7 +1811,7 @@ struct Aligner {
             na.auto_scores_ok_ = GM == GapModel::Affine && sizeof(N) == 2 && narrow_scores_on();
             if constexpr (nw_sat<N>) { na.grid_prove_ = prove; na.grid_prove_failed_ = false; }
             na.set_problem(a_idx_, b_idx_, *params_, 0, {}, {}, {}, nblk, nullptr, &nb);
-            if constexpr (nw_sat<N> && GM == GapModel::Affine && AM == AlignMode::Local) {
+            if constexpr (nw_sat<N> && AM == AlignMode::Local) {
                 if (prove) {
                     // Grid, one pass, whatever the narrow type's own `auto` would take; the
                     // codes come back as a held path (below).  A failed proof leaves nothing
@@ -2877,13 +2877,13 @@ private:
     }
     // The proving int16 Grid: may this int32 / int64 problem, refused by N's a-priori bound,
     // run its Grid traceback in N's saturating lanes and prove the result afterwards?
-    // Local affine only (nothing clamps at the bottom there, and the best cell bounds every
+    // Local only, affine and linear (nothing clamps at the bottom there, and the best cell bounds every
     // value: see grid_solve), every gap parameter >= 0, where this type itself runs the
     // one-pass Grid, at the levels whose int16 Grid is the fast one (16 and 8 lanes; at 32
     // lanes it is not: see narrow_viterbi_), with room left under the top for scores.
     template <class N>
     bool grid_prove_ok_([[maybe_unused]] const NwIntBound<N>& nb, [[maybe_unused]] int backend, [[maybe_unused]] int cls) const noexcept {
-        if constexpr (nw_sat<N> && !std::is_floating_point_v<T> && GM == GapModel::Affine && AM == AlignMode::Local && AB == AlignBand::Full) {
+        if constexpr (nw_sat<N> && !std::is_floating_point_v<T> && AM == AlignMode::Local && AB == AlignBand::Full) {
 #if defined(__aarch64__) || defined(_M_ARM64)
             return false;
 #else
@@ -6313,10 +6313,11 @@ private:
         J.find_best = grid_find_best_ ? 1 : 0;
         J.linear = GM == GapModel::Linear ? 1 : 0;
         if constexpr (GM == GapModel::Linear) { J.go_a = T(0); J.go_b = T(0); }
-        if constexpr (nw_sat<T> && GM == GapModel::Affine) J.lane_ramp = grid_prove_;
+        if constexpr (nw_sat<T>) J.lane_ramp = grid_prove_;
         K.template of<T>().grid_fwd(J);
         const int W = J.W, q = J.q;
-        if constexpr (nw_sat<T> && GM == GapModel::Affine && AM == AlignMode::Local) {
+        if constexpr (nw_sat<T> && AM == AlignMode::Local) {
+            // (linear gaps: the same with no opens -- go_a is 0 in the job -- and H >= 0)
             // The proof (Local, every gap parameter >= 0, so no value but a diagonal's
             // gains): the best M cell is exact or the type's top, every other value is at
             // most it, and the largest sum any kernel of this run forms is a value plus its
