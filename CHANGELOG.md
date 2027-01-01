@@ -227,6 +227,10 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - **Windows** (below), including building from source with MinGW-w64.
 
 ### Performance
+- Soft gradients of short pairs with affine gaps (`grad_mode="soft"`, the shared pass):
+  9-18 % faster on AVX2 when the B sequences have an even length (e.g. 22 x 50: float32
+  1.08x, double 1.11x) and 7-8 % for odd lengths at ~100 rows. Results are unchanged bit
+  for bit.
 - Score-only Local batches whose pairs differ in length (`grad_mode="none"`, the shared
   kernel): 1.26-1.6x faster on AVX2 for pairs of 200 residues and up with integer or
   integral parameters and for real-valued affine ones, 1.14-1.66x at SSE4. int16 batches

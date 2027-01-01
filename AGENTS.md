@@ -4689,6 +4689,69 @@ cases fail at avx2, sse4 and sse2; the true build passes.  Identity old against 
 configurations: lengths 8-260, spreads 0-40 %, both alphabets, all types, three modes), 32544
 float and 13928 integer values of the long-row probes: 0 differ.
 
+### Shared affine soft pass: rows of whole cache lines (branch `perf/soft-stride`, 2026-12-31)
+
+**Found** by accident, timing the soft pass on equal against mixed B lengths (looking for
+the ragged mask's cost, which the soft pass does not have): lengths 49-51 ran FASTER than
+exactly 50.  By length, equal-length batches, the affine shared pass (nighthaven, AVX2,
+Mcell/s, double, 22 rows): 44: 550, 45: 632, 46: 564, 47: 637, 48: 548, 49: 617, 50: 555,
+51: 653 ... every EVEN B length 7-19 % slower than its odd neighbours, at float32 and
+double, at 22, 40 and 100 rows.  The linear pass: flat.
+
+**Counters** (double, 22 x 50 against 22 x 51, per cell): instructions 25.6 / 25.5, cycles
+8.0 / 7.1, L1 misses 0.20 / 0.23, 4 KB aliasing ~0.01 both, store-forward blocks 0;
+`resource_stalls.sb` (store buffer full) 2.4 / 1.1.  Same code, the stores drain slower.
+
+**Cause, as far as an experiment shows it.**  The pass's tables are rows of 32-byte vectors
+at 256 bits: the three forward tables stride by n + 1 vectors, the weights and the seven
+rolling rows by n + 2.  With an odd stride, successive rows begin at alternating halves of
+a cache line.  A build with the strides padded by an environment switch (st / w2 rounded
+up to 1, 2 or 4 vectors) settled it: tables even -> every even n as fast as the odd ones;
+tables forced odd -> every n slow; both strides even -> best at every n (at 100 rows odd n
+gains 8 % from the second stride); rounding to 4 at 256 bits adds nothing.  At 128 bits
+(sse4 forced; 4 vectors a line) rounding to 4 gains 1-6 %, to 2 nothing.  WHY a row that is
+not a whole number of lines stalls the store buffer is not identified.
+
+**Now** `inter_soft_affine` rounds both strides up to an even number of vectors where a
+vector is 32 bytes (AVX2: rows of whole 64-byte lines); `inter_soft_scratch` allows one
+vector more a row.  At 512 bits nothing changes (every stride is whole lines).  **Not at
+128 bits**: the first form rounded to 4 vectors there (1-6 % on nighthaven forced to sse4)
+and wloczykij (Piledriver, 4-way 16 KB L1D) LOST wherever the padded stride became a
+multiple of 256 bytes: 40 rows, n = 60 / 61 / 62 (stride 1024 B) 0.76 / 0.75 / 0.77 float32
+and 0.72 / 0.70 / 0.74 double; 100 rows, n = 94 (1536 B) 0.94 / 0.92; every other length
+0.97-1.03.  Rows a multiple of four lines apart collide in a 4-way L1 (the `spread_rows`
+lesson), and a quarter of all lengths would land there.  So SSE and NEON keep the strides
+they had.  The linear pass keeps its strides (no effect either way: measured).  Results
+are bit-identical (only addresses move): 199524 soft scores, gradient entries and gap
+sums of 120 random configurations (both alphabets, three modes, both gap models, float32
+and double, temperatures 0.5-2), old against new build, 0 bits differ.
+
+**Measured** (nighthaven, old -> new build, best of 3 alternated, 1 thread, geomean over
+B lengths n = 44-57 / 60-69 / 94-107 at 22 / 40 / 100 rows, Mcell/s):
+
+| AVX2 | 22 rows, even n | 40 rows, even | 100 rows, even | 100 rows, odd | 22 / 40 rows, odd |
+|---|---|---|---|---|---|
+| float32 affine | 811 -> 885 (1.09) | 834 -> 963 (1.155) | 783 -> 894 (1.14) | 836 -> 897 (1.07) | 1.000 / 0.999 |
+| double affine | 561 -> 623 (1.11) | 562 -> 652 (1.16) | 457 -> 538 (1.175) | 502 -> 541 (1.08) | 0.969 / 0.981 |
+| linear, both | 0.998-1.002 | | | | |
+
+22 x 50 Local, the miRNA shape: float32 820 -> 887, double 562 -> 622.  With a busy loop on
+a distant core (nighthaven's stores are slower while the package sleeps, "Two timing
+hazards") and at 6 threads, double: even n 1.12-1.18 (1 thread) and 1.13-1.17 (6), odd n at
+100 rows 1.08, odd n at 22-40 rows 0.97-0.99.  Lengths where a stride is a multiple of 4096
+bytes (n = 126, 127) and of 2048 (n = 62, 63): new >= old at every one (double 22 x 126:
+381-428 -> 508-511).
+
+**The one loss is placement, not the strides**: double at odd n and 22-40 rows reads
+0.97-0.98 against the old build, at equal instructions (25.56 against 25.52 a cell), while
+the experiment binary with the same two strides (chosen at run time) read 1.00 there
+(644 against 646).  Whole-process cycles, six launches each, 22 x 51: old 3.67-3.82 G, new
+3.75-3.83 G, experiment 3.67-3.77 G.  See "Code placement"; not chased.
+
+**Not affected** (the same length sweep): the shared hard fills (float32, double, affine
+and linear, Local and Global) and the shared score-only kernels are flat in n; the
+per-pair soft kernel ripples 2-3 % with the vector tail (period 4 / 8), no stride effect.
+
 ### The int8 score tier (branch `proto/int8`, 2026-11-07)
 
 Integer score-only (int16 / int32 / int64, untracked, simd backend) first tries a score
