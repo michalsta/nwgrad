@@ -249,7 +249,6 @@ template <class SF>
 [[gnu::noinline]] static void is_big_add_row(const InterSoftJobT<SF>& J, const IsBigRows<SF>& G, int i,
                                              const typename IVT<SF>::v* trow, const double* f) noexcept {
     NWGRAD_IS_LANES;
-    typedef double dvx __attribute__((vector_size((sizeof(SF) == sizeof(double) ? IW : 1) * sizeof(double))));
     const int n = J.n, np = G.np, na = J.nalpha;
     double* dst[IW];
     for (int l = 0; l < IW; ++l)
@@ -261,16 +260,9 @@ template <class SF>
         ivtranspose<ivd, IW>(r);
         for (int l = 0; l < IW; ++l) {
             if (!dst[l]) continue;
-            if constexpr (sizeof(SF) == sizeof(double)) {
-                dvx acc;
-                std::memcpy(&acc, dst[l] + jb, sizeof(dvx));
-                acc += r[l] * f[l];
-                std::memcpy(dst[l] + jb, &acc, sizeof(dvx));
-            } else {
-                // Float lanes: IW doubles are two registers, so in halves (as one 2 * IW-double
-                // vector gcc split the convert and the add into pieces through the stack).
-                is_big_acc_half<SF>(dst[l] + jb, r[l], f[l], std::make_index_sequence<IW / 2>{});
-            }
+            // IW doubles are two registers: in halves (as one 2 * IW-double vector gcc split
+            // the convert and the add into pieces through the stack, 1.5x the old time).
+            is_big_acc_half<SF>(dst[l] + jb, r[l], f[l], std::make_index_sequence<IW / 2>{});
         }
     }
 }
@@ -354,9 +346,12 @@ ivl* endv = cokv + w2;
 ivd* trow = reinterpret_cast<ivd*>(endv + w2);
 (void)trow;
 // Alphabets over 8 letters by rows (IsBigRows above), where the caller gave the scratch.
+// Float lanes only (the caller gives J.big to no other pass): the double kernels broke even
+// or lost with it, and stay free of its code.
+constexpr bool kBigRows = !Tr && sizeof(SF) == sizeof(float);
 IsBigRows<SF> BG;
 bool bigrows = false;
-if constexpr (!Tr) { if (big) bigrows = is_big_setup<SF, Rag>(J, BG); }
+if constexpr (kBigRows) { if (big) bigrows = is_big_setup<SF, Rag>(J, BG); }
 double fbig[IW];
 (void)fbig;
 {
@@ -406,7 +401,7 @@ auto fill_E = [&](int i) {
     ivd* E = ER + static_cast<size_t>(i) * w2;
     E[0] = z; E[n + 1] = z;
     if (big) {
-        if (bigrows) { is_big_fill_E<SF>(J, BG, i, E); return; }
+        if constexpr (kBigRows) { if (bigrows) { is_big_fill_E<SF>(J, BG, i, E); return; } }
         for (int l = 0; l < IW; ++l) {
             const SF* pr = J.es + isj_row<Tr>(J, l, i) * na;
             const unsigned char* bl = J.b[l];
@@ -747,11 +742,11 @@ for (int i = M; i >= 0; --i) {
             for (int cc = 0; cc < nm; ++cc) gr[cc] += acc[cc][l] * gv[l];
         }
     }
-    if (bigrows && i >= 1) is_big_add_row<SF>(J, BG, i, trow, fbig);
+    if constexpr (kBigRows) { if (bigrows && i >= 1) is_big_add_row<SF>(J, BG, i, trow, fbig); }
     for (int l = 0; l < IW; ++l) Tn[l] = (i > J.m[l]) ? 0 : Ti[l];
     std::swap(cM, nM); std::swap(cX, nX);
 }
-if (bigrows) is_big_finish<SF, Rag>(J, BG);
+if constexpr (kBigRows) { if (bigrows) is_big_finish<SF, Rag>(J, BG); }
 for (int l = 0; l < IW; ++l) {
     J.ok[l] = (!bad[l] && loss[l] + lossu[l] * static_cast<double>(DMIN) <= SoftRange<SF>::tol) ? 1 : 0;
     if constexpr (Tr) continue;
@@ -799,9 +794,12 @@ ivl* endv = cokv + w2;
 ivd* trow = reinterpret_cast<ivd*>(endv + w2);
 (void)trow;
 // Alphabets over 8 letters by rows (IsBigRows above), where the caller gave the scratch.
+// Float lanes only (the caller gives J.big to no other pass): the double kernels broke even
+// or lost with it, and stay free of its code.
+constexpr bool kBigRows = !Tr && sizeof(SF) == sizeof(float);
 IsBigRows<SF> BG;
 bool bigrows = false;
-if constexpr (!Tr) { if (big) bigrows = is_big_setup<SF, Rag>(J, BG); }
+if constexpr (kBigRows) { if (big) bigrows = is_big_setup<SF, Rag>(J, BG); }
 double fbig[IW];
 (void)fbig;
 {
@@ -849,7 +847,7 @@ auto fill_E = [&](int i) {
     ivd* E = ER + static_cast<size_t>(i) * w2;
     E[0] = z; E[n + 1] = z;
     if (big) {
-        if (bigrows) { is_big_fill_E<SF>(J, BG, i, E); return; }
+        if constexpr (kBigRows) { if (bigrows) { is_big_fill_E<SF>(J, BG, i, E); return; } }
         for (int l = 0; l < IW; ++l) {
             const SF* pr = J.es + isj_row<Tr>(J, l, i) * na;
             const unsigned char* bl = J.b[l];
@@ -1102,10 +1100,10 @@ for (int i = M; i >= 0; --i) {
         }
         Tn[l] = Ti;
     }
-    if (bigrows && i >= 1) is_big_add_row<SF>(J, BG, i, trow, fbig);
+    if constexpr (kBigRows) { if (bigrows && i >= 1) is_big_add_row<SF>(J, BG, i, trow, fbig); }
     std::swap(cur, nxt);
 }
-if (bigrows) is_big_finish<SF, Rag>(J, BG);
+if constexpr (kBigRows) { if (bigrows) is_big_finish<SF, Rag>(J, BG); }
 for (int l = 0; l < IW; ++l) {
     J.ok[l] = (!bad[l] && loss[l] + lossu[l] * static_cast<double>(DMIN) <= SoftRange<SF>::tol) ? 1 : 0;
     if constexpr (Tr) continue;

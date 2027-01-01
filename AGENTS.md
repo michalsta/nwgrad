@@ -5156,6 +5156,71 @@ planted off-by-one in the plane shift (`kLookupDown + (31 - nalpha)`) fails its 
 Suites: nighthaven Python 9229 passed / 100 skipped on every build of the branch; skynet
 `[profile]` at sse4 / sse2.  AVX-512 and NEON: compiled (gcc, aarch64 cross), not run.
 
+### The shared float32 soft pass over protein, by rows (branch `perf/soft-big-rows`, 2027-01-01)
+
+**Found** with perf on nighthaven (AVX2, protein L60, float32, affine Local, shared soft
+pass, 1.93 ns a cell): inside `inter_soft_affine<float>` the per-row weight gather
+(`fill_E`: a byte load, an indexed load and a strided store a lane-cell) held ~15 % of the
+kernel's samples and the match-count scatter after each backward row (`gr[b[j]] +=
+t[j] * f`, a keyed scalar add into memory a lane-cell) ~22 %.
+
+**What.** `IsBigRows` (inter_soft_impl.inl), taken when the caller hands the job
+`InterSoftJobT::big` (scratch of `inter_soft_big_scratch`):
+- **Q**, a per-letter weight profile built once a group as the hard kernels' is
+  (`build_profile_by_letter`): the lanes' B codes end to end, one `striped_profile_row_idx`
+  a letter any lane's A uses.  A row's weights are IW contiguous profile rows transposed
+  into the column vectors (`is_big_fill_E`).
+- **R**, the match posteriors summed per (lane, letter of A) along j, in double: a row's t
+  vectors are transposed back into lane rows and added, times the lane's factor, to the
+  lane's row for its letter (`is_big_add_row`).  Only at the end does each lane's R go
+  through B's letters into the counts (`is_big_finish`): one keyed add per (letter, column)
+  where the old loop made one per (row, column).
+Same terms in another order: tolerance-equal (observed 6e-10 relative on batch sums), as
+everything on the soft path.
+
+**Where it runs** (`SoftGroup::run`, batch_engine.hpp): the FLOAT32 pass, untracked, 9-32
+letters, groups of `kSoftBigRowsMin` = 64 rows or more, SSE4 and AVX2.
+`NWGRAD_SOFT_BIG_ROWS=0` keeps the old loops (read once a process: the A/B switch).  Why
+each limit, all measured (nighthaven, `p_softab.py`: related protein pairs of +-10 % length,
+BLOSUM62 x 0.3, old / new time, one binary, arms alternated, best of 2 rounds):
+- *Short groups lose.*  Ungated, float32 affine 0.87-0.88 at L20, 0.94-0.96 at L30, 1.00 at
+  L40, 1.06 at L60, 1.10-1.12 from L80; linear 0.80 / 0.86 / 0.90 / 0.98 and 1.20-1.24 from
+  L80.  The profile costs ~20 rows of gather and the finish ~20 rows of scatter whatever
+  the number of rows; at L60 the profile shows add 15 % + finish 6 % against the old
+  scatter's 22 %, so R pays only once the finish is spread over more rows.
+- *Double loses or ties*: AVX2 1 thread 1.04-1.11 from L80 but 0.82-0.93 below; forced sse4
+  0.87-0.99 at every length; 6 threads affine 0.88-0.98.  Its 4 (2) lanes make the
+  transposes and the per-lane adds a larger share.  The double kernels are compiled without
+  the code (`kBigRows`).
+- *The first form was 1.5x SLOWER at float32* (0.64): the accumulation as one vector of
+  2 * IW doubles, which AVX2 has no register for; gcc split the convert and the add through
+  the stack.  In halves (`is_big_acc_half`) it is two native registers.
+- AVX-512 and NEON: unmeasured, off (the laptops were away).  SSE2 has no byte shuffle for
+  the profile lookup: off.
+
+**Measured**, gated (one binary, switch off / on; A/A-level cells 0.98-1.02):
+
+| float32, old / new time | L20-L60 | L80 | L100 | L140 |
+|---|---|---|---|---|
+| nighthaven AVX2, affine Global / Local | 0.99-1.02 | 1.11 / 1.11 | 1.10 / 1.10 | 1.11 / 1.13 |
+| nighthaven AVX2, linear Global / Local | 0.99-1.01 | 1.21 / 1.21 | 1.23 / 1.23 | 1.24 / 1.23 |
+| nighthaven forced sse4 (ungated build), affine | | 1.08 | 1.08-1.09 | 1.10 |
+| nighthaven forced sse4 (ungated build), linear | | 1.11-1.12 | 1.12-1.13 | 1.12-1.13 |
+| nighthaven AVX2, 6 threads (ungated build), affine / linear | | 1.08 / 1.20 | 1.10 / 1.22 | 0.99-1.03 / 1.21 |
+| wloczykij sse4 (Piledriver), affine Global / Local | 1.00-1.01 | 1.05 / 1.05 | 1.06 / 1.07 | 1.08 / 1.08 |
+| wloczykij sse4, linear Global / Local | 1.00-1.01 | 1.05 / 1.05 | 1.08 / 1.08 | 1.11 / 1.11 |
+The double class: 0.98-1.02 everywhere (its code is unchanged).  L140 affine at 6 threads
+is past the shared soft budget (own fills on both sides).
+
+**Tests.** `tests/Python/test_soft_big_rows.py`: shared float32 against the pairs' own
+fills and against double, every gap model and mode, equal / ragged / far-shorter-A lanes,
+each level the CPU runs; alphabets of 9, 12, 17, 26 and 32 letters; lanes whose A holds two
+letters.  `tests/cpp/test_interpair.cpp`,
+"long protein soft groups" (A of 3-96 rows; the sanitizer jobs' way in: the older cases stop at
+30 rows).  Two planted bugs -- the posterior rows keyed by the previous residue of A, the
+weights read from the neighbouring lane's profile -- each fail that case.  skynet:
+`[interpair]` at sse4 and sse2, 64163 assertions pass.  nighthaven: the Python suite 9450 passed, 104 skipped.
+
 ### The int8 score tier (branch `proto/int8`, 2026-11-07)
 
 Integer score-only (int16 / int32 / int64, untracked, simd backend) first tries a score

@@ -227,6 +227,12 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - **Windows** (below), including building from source with MinGW-w64.
 
 ### Performance
+
+- **The shared float32 soft pass over protein by rows**: groups of 64 rows or more (SSE4,
+  AVX2) take each row's weights from a per-letter profile and sum the match posteriors per
+  (lane, letter) before they reach the counts, where both were done one lane-cell at a time.
+  Protein soft steps of 70-160 residues, float32: 1.10-1.13x (affine), 1.21-1.24x (linear)
+  on AVX2.  Results agree to float32 tolerance, as the soft path always has.
 - Linear-gap paths and hard gradients of pairs of about 1000-2500 residues (`traceback`
   `"auto"` / `"grid"`): 1.15-1.4x faster for the integer types and 1.03-1.24x for float32
   on AVX2 (the exact traceback's blocks are split once more instead of being re-filled by

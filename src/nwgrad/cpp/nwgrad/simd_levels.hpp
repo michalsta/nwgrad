@@ -879,6 +879,7 @@ inline bool soft_double_ftz() noexcept {
 }
 // The shared soft pass over alphabets of 9-32 letters by rows (inter_soft_impl.inl,
 // IsBigRows): NWGRAD_SOFT_BIG_ROWS=0 keeps the cell-by-cell gather and scatter (A/B).
+inline constexpr int kSoftBigRowsMin = 64;   // rows of the group's longest A
 inline bool soft_big_rows() noexcept {
     static const int64_t v = env_nonneg_int("NWGRAD_SOFT_BIG_ROWS");
     return v != 0;   // unset (-1): on

@@ -59,9 +59,9 @@ std::vector<std::string_view> views(const std::vector<std::string>& v) {
 
 template <class T>
 void batch_case(const std::string& alpha, GapModel gm, AlignMode am, GradMode gd, uint64_t seed,
-                int band) {
+                int band, int alo = 1, int ahi = 30, int blo = 30, int bhi = 38) {
     std::vector<std::string> A, B;
-    make_seqs(alpha, 61, 1, 30, 30, 38, seed, A, B);   // B lengths mixed within the cap
+    make_seqs(alpha, 61, alo, ahi, blo, bhi, seed, A, B);   // B lengths mixed within the cap
     const AlignParams p = params_for(alpha, gm == GapModel::Linear, seed);
     SeqPairBatchT<T> own(views(A), views(B), p, gm, am, gd, 3, TracebackMode::Pointers),
                      inter(views(A), views(B), p, gm, am, gd, 3, TracebackMode::Pointers);
@@ -117,6 +117,21 @@ TEST_CASE("interpair: SeqPairBatch matches each pair's own fill", "[interpair]")
                     }
                 }
   }
+}
+
+// Groups of 64 rows or more over protein: the float32 soft pass takes its weights from a
+// per-letter profile and sums the match posteriors by rows there (inter_soft_impl.inl,
+// IsBigRows).  A lengths from 3 (lanes far shorter than their group) to 96.
+TEST_CASE("interpair: long protein soft groups match each pair's own fill", "[interpair]") {
+    const std::string AA = "ACDEFGHIKLMNPQRSTVWY";
+    uint64_t seed = 701;
+    for (GapModel gm : {GapModel::Affine, GapModel::Linear})
+        for (AlignMode am : {AlignMode::Global, AlignMode::Local}) {
+            INFO("linear " << (gm == GapModel::Linear) << " local " << (am == AlignMode::Local));
+            batch_case<float>(AA, gm, am, GradMode::Soft, ++seed, 0, 3, 96, 84, 92);
+            batch_case<float>(AA, gm, am, GradMode::Soft, ++seed, 0, 70, 96, 90, 90);
+            batch_case<double>(AA, gm, am, GradMode::Soft, ++seed, 0, 3, 96, 84, 92);
+        }
 }
 
 TEST_CASE("interpair: SeqPairBatch::align matches its own path", "[interpair]") {
