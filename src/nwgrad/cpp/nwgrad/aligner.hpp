@@ -2658,9 +2658,22 @@ private:
     //    instructions but protein L1200 Local read 1.025 / 1.024 at 6 threads (control 1.001,
     //    PR #49 e498fa2) -- more memory traffic per pair with 6 workers -- so the conservative
     //    floor, pending nighthaven's L1000-1500 re-check at 1 and 6 threads.
+    //    RE-CHECKED 2027-01-01, after linear Grid's 32 x 32 base blocks: Local from 1000 rows.
+    //    nighthaven AVX2, paths, +-7 % lengths, Grid / table fill, 1 | 6 threads: DNA L700
+    //    1.01 | 0.99, L850 1.12 | 1.08, L1000 1.17 | 1.11, L1200 1.30 | 1.26, L1400 1.37 |
+    //    1.32; protein L700 0.84 | 0.90, L850 0.96 | 0.97, L1000 1.01 | 1.03, L1200 1.10 |
+    //    1.10, L1400 1.20 | 1.29.  The table fill at these rows also has launch-dependent
+    //    slow states that Grid has not (DNA L1000 Local paths: ~5050 Mcell/s in most launches,
+    //    4630 in one of five, 3300-3800 in one of fifteen, by 30x the memory-ordering
+    //    machine clears; the fleet harness read one as a 0.71 regression).
     //  * sse2 / sse4: the same floors.  Instructions alone favour Grid from L600 (wloczykij sse4,
     //    Grid / H table: Global protein 0.84 at L800, 0.82 at L1000; Local 0.83-0.84; DNA
     //    0.74-0.82), but the H fill runs at a higher IPC there and AVX2's clock shows it.
+    //    Local from 700 (2027-01-01).  Grid / what `auto` ran below the floor, paths:
+    //    nighthaven forced to sse4, 1 thread: DNA L550 1.12, L700 1.25, L850 1.26, L1000 1.41,
+    //    L1200 1.64; protein L550 0.92, L700 0.99, L850 0.99, L1000 1.07, L1200 1.34;
+    //    wloczykij (Piledriver), 1 | 8 threads: DNA L550 1.25 | 1.23, L700 1.37 | 1.34, L850
+    //    1.40 | 1.46; protein L550 1.09 | 1.03, L700 1.18 | 1.23, L850 1.20 | 1.38.
     //  * AVX-512: off until solace measures it.  NEON: off (spot, a009f6e: int16 Global L1000
     //    `auto` 1.039 protein / 1.011 DNA against main's H table).
     // Every other type: hb_cutoff (int32 / float32 / double 0.23-1.00 on nighthaven).
@@ -2672,7 +2685,8 @@ private:
             return std::numeric_limits<int>::max();
 #else
             if (backend == static_cast<int>(SimdLevel::Avx512)) return std::numeric_limits<int>::max();
-            return AM == AlignMode::Local ? 1500 : 800;
+            if (AM != AlignMode::Local) return 800;
+            return level_is_sse(backend) ? 700 : 1000;
 #endif
         }
     }

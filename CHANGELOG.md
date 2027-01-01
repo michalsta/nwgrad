@@ -227,6 +227,10 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - **Windows** (below), including building from source with MinGW-w64.
 
 ### Performance
+
+- int16 Local linear-gap paths and hard gradients take the Grid traceback from 1000 rows
+  on AVX2 and 700 at SSE levels (was 1500): 1.1-1.4x there, and steady from launch to
+  launch where the table fill was not.
 - Linear-gap paths and hard gradients of pairs of about 1000-2500 residues (`traceback`
   `"auto"` / `"grid"`): 1.15-1.4x faster for the integer types and 1.03-1.24x for float32
   on AVX2 (the exact traceback's blocks are split once more instead of being re-filled by

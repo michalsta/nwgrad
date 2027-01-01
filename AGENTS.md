@@ -1887,6 +1887,34 @@ ties, guide, gradient).
 - Tests: `test_grid.cpp` `[linear]` (every mode x type x backend, ties, 0.1 / 0 / negative
   extends, int16 both regimes, one-column / narrow / short sequences, cutoff 1, `auto`
   routing), `test_grid.py` (batch, every type and mode, grid and auto).
+- **int16 Local floor: 1000 rows on AVX2 and 700 at sse2 / sse4, was 1500** (branch
+  `perf/linear-grid-local-floor`, 2027-01-01).  Two findings led to it.  (1) The fleet re-run read DNA
+  L1000 Local linear int16 paths at 0.71 of the previous tree.  It was no regression: on
+  BOTH trees that cell has three launch-dependent states, ~5050 Mcell/s in most launches,
+  ~4630 in one of five, 3300-3800 in one of fifteen (nighthaven; 40 launches a tree under
+  `setarch -R` with environment padding of 0-9472 bytes; the state follows the padding
+  irregularly, and neither the hash seed nor `NWGRAD_TABLE_SPREAD` selects it).  Counters, slow
+  against fast launches: memory-ordering machine clears 5-8 M against 0.15-0.3 M per 2 s,
+  loads-bound cycles x3-4, cache and TLB misses equal.  Only the linear code-table fill at
+  this size has it: Glocal (Grid at 800 rows) reads 7240-7300 in every launch, an int32
+  batch (Grid, narrowed) 5330-5350, protein L300 steady.  Cause not established; what
+  fits: the fill keeps ~11 streams of ~2.2 KB alive beside the arriving code row, the edge
+  of a 12-way L1, and an L1 eviction under an in-flight load raises that clear.  (2) Grid
+  at those rows is as fast or faster, and has no such state.  Paths, +-7 % lengths, Grid /
+  table fill (best launches), nighthaven AVX2 1 | 6 threads: DNA L700 1.01 | 0.99, L850 1.12
+  | 1.08, L1000 1.17 | 1.11, L1200 1.30 | 1.26, L1400 1.37 | 1.32; protein L700 0.84 |
+  0.90, L850 0.96 | 0.97, L1000 0.975 | 1.03, L1200 1.10 | 1.10, L1400 1.20 | 1.29; forced
+  sse4, 1 thread: DNA L850 1.26, L1000 1.41, L1200 1.64; protein L850 0.99, L1000 1.07,
+  L1200 1.34.  With the floor at 1000, the fleet cell over 14 launches, old -> new: paths
+  4624-5135 -> 5332-5360 (one launch 4718), hard gradients 3472-5153 -> 5333-5362.
+  Protein at exactly L1000 gives up 2.5 % against the table fill's best launch.  The SSE
+  levels take 700: on wloczykij (Piledriver) Grid beats what `auto` ran from L550 on (1 | 8
+  threads: DNA L550 1.25 | 1.23, L700 1.37 | 1.34, L850 1.40 | 1.46, L1000 1.08-1.21 with
+  the floor at 1000 splitting it; protein L550 1.09 | 1.03, L700 1.18 | 1.23, L850 1.20 |
+  1.38), and nighthaven forced to sse4 agrees from L700 (DNA 1.25, protein 0.99; L550
+  protein 0.92).  Global / Glocal (800 rows), AVX-512 and NEON (never) unchanged.
+  `test_grid.cpp` pins the floors per level (600 rows: never; 800: the SSE levels only;
+  1100: every x86 level below AVX-512).
 
 **Grid's base block, striped (branch `proto/grid-base-simd`, 2026-11-10).**  `grid_base`
 re-filled every base rectangle with the scalar Pointers fill (a loop-carried Y, three code
