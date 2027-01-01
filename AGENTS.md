@@ -2098,7 +2098,14 @@ of the linear walk's table, 144 cells, every hash equal, 3 rounds of 0.25 s):
 
 (The protein L300 Global cells are own fills on both arms, so their 0.96-1.05 is that
 fixture's launch-to-launch spread.)  Python suite on nighthaven: 9390 passed, 104 skipped.
-Not timed elsewhere yet (wloczykij pending at the time of writing).
+
+**Not Global at the SSE levels.**  wloczykij (Piledriver, sse4), the same table, first form:
+Glocal paths 1.06-1.20, Local paths 1.07-1.33, hard gradients 1.01-1.10 in every mode, but
+Global PATHS of 60-200 residues 0.92-0.97 (miRNA 1.05), on the same tests in the same order
+that gain on the Alder Lake; cause not found.  So Global keeps the generic loop when the
+pair's level is sse2 / sse4.  After that (wloczykij): Global 0.98-1.01, Glocal paths
+1.07-1.21, Local paths 1.06-1.33, hard 1.01-1.09; nighthaven unchanged (miRNA Global
+1.09-1.10, DNA L100 1.01-1.05, nothing below 0.98; suite 9390 passed, 104 skipped).
 
 ### The linear path walk without branches: measured, NOT adopted (2026-12-26)
 
