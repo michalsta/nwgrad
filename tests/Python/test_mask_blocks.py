@@ -10,6 +10,8 @@ past, uniform groups (one B length) and ragged ones, untracked and tracked, each
 Real-valued matrices keep the lookup on the tree (an integral one takes the byte table,
 which builds no masks).
 """
+import os
+
 import numpy as np
 import pytest
 
@@ -84,6 +86,8 @@ def test_every_b_length_matches_the_own_fill(level, t, na, tracked):
                 assert got == ref, (gm, mode)
 
 
+@pytest.mark.skipif(os.environ.get("NWGRAD_FORCE_KERNEL", "").strip() == "scalar_fallback",
+                    reason="the scalar backend has no shared fill")
 def test_the_groups_are_shared():
     """The pairs above do reach the shared fill (else the test compares own fills)."""
     rng = np.random.default_rng(0)
