@@ -5483,6 +5483,24 @@ lazy-F forced, 1500 with lengths to 3000 -- 0 mismatches (57k tier runs a level,
 failing the proof).  Python suite 9390 passed, 104 skipped.  skynet: `[int16p]`, `[int8]`,
 `[score]` at sse4 and sse2 (10875 / 19597 / 71917 assertions), `[int16p]` with lazy-F forced.
 
+**Then the routing: long Local affine rows take the scan first on AVX2** (same branch,
+2027-01-01; `kScoreInt16pLocalAffineFirstCols` = 1500, `score16_try_impl`'s gate 1).  With
+its Local pass relieved, the scan outruns the narrowed (saturating) int16 D/X kernel on long
+Local rows, but that kernel still stood ahead of it for every problem inside int16's
+a-priori bound: an int16-class protein L3000 pair ran 9350 Mcell/s where the same pair as
+int32, refused by the bound, took the scan at 11030.  Length sweep (nighthaven AVX2, int16
+class, Local affine score only, 1 thread, prefixes of the fleet's related pairs; the tier
+forced / the default, every hash equal): protein L1200 0.990, L1500 1.032, L1800 1.062,
+L2200 1.100, L2600 1.155, L3000 1.176; DNA L1200 1.032, L1500 1.080, L1800 1.120, L2200
+1.148, L3000 1.211, L4000 1.238.  Global and Glocal lose with the tier forced (0.74-0.89
+at L1000-L3000), and so does Local at 8 lanes (wloczykij, Piledriver sse4: 0.88-0.97 at
+L1200-L4000), so the rule is Local, affine, 16 lanes, every integer type (an int32 problem
+inside the a-priori bound narrowed to the same D/X kernel).  With the rule (build to build):
+protein L1500-L3000 1.03-1.17, DNA L1500-L4000 1.08-1.24, L1200 and every other cell
+(Global, Glocal, L1000, L10000, forced sse4) 0.99-1.00, 34 of 34 score hashes equal.
+`test_int16p.py`'s routing test pins both sides of the threshold.  Unmeasured: 32 lanes
+(AVX-512) and NEON, which keep the old order.
+
 ### The int16 proving tier, rebased: past the int16 range (branch `perf/int16-rebase`, 2026-12-26)
 
 **Why.** After #84 and #86 one competitor cell was still lost outright on nighthaven:

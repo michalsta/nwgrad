@@ -234,7 +234,17 @@ int score16_try_impl(const Score8Req& q, int& score) {
             // solace, 2026-12-17, protein L1000 affine int64, 32 segments: 0.83-0.84 of the
             // narrowed int16 run it displaced, Global and Local, 1 and 8 threads; L3000 1.65.)
             const int first64 = W >= 32 ? 2 * kScoreInt16pMinSegs : kScoreInt16pMinSegs;
-            if (q.linear ? segs < kScoreInt16pLinearFirstSegs : (q.tbytes != 8 || segs < first64)) return 0;
+            // Local affine at 16 lanes (AVX2), every integer type, rows of 1500 columns or
+            // more: the scan ahead of the narrowed (saturating) D/X kernel.  nighthaven,
+            // int16 class, 1 thread, Mcell/s D/X -> scan: protein L1200 9424 -> 9329, L1500
+            // 9492 -> 9797, L1800 9433 -> 10015, L2200 9494 -> 10439, L3000 9397 -> 11052;
+            // DNA L1200 9504 -> 9808, L1500 9577 -> 10342, L2200 9567 -> 10982, L4000 9462
+            // -> 11714 (2027-01-01, after the scan's Local pass lost its saturating
+            // subtractions).  Global and Glocal lose there (0.74-0.89 at L1000-L3000), and
+            // so does Local at 8 lanes (wloczykij sse4: 0.88-0.97 at L1200-L4000); 32
+            // lanes and NEON unmeasured.
+            const bool local_first = !q.linear && q.am == kScore8Local && W == 16 && q.n >= kScoreInt16pLocalAffineFirstCols;
+            if (!local_first && (q.linear ? segs < kScoreInt16pLinearFirstSegs : (q.tbytes != 8 || segs < first64))) return 0;
         } else if (segs < kScoreInt16pMinSegs) return 0;
     }
     const score16_fn fn = level_kernels(q.backend).score_i16p;

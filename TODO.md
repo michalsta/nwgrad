@@ -889,9 +889,9 @@ several threads.
   (the plan's share-of-a-thread rule?), not looked into.
 
 - **The Local proving kernels, what is left** (2027-01-01, AGENTS "The Local proving
-  kernels"): (1) the int16 CLASS at protein L3000 Local affine runs its own saturating D/X
-  kernel at 9350 Mcell/s (nighthaven) where an int32 problem of the same pair takes the
-  proving scan at 11030: route int16 problems past ~L2000 through the tier too.  (2) The
+  kernels"): (1) DONE on AVX2 the same day (Local affine rows of 1500 columns or more take
+  the scan first, every integer type); left: the same question at 32 lanes (AVX-512) and on
+  NEON, unmeasured; at 8 lanes (Piledriver sse4) the scan loses.  (2) The
   scan's `X - ge_b` stays saturating; in Local X >= -(go_b + ge_b), so it is plain whenever
   go_b + 2 ge_b <= 32768 (a per-problem flag, untried).  (3) AVX-512 and NEON untimed for
   this change (the tiers are off on AArch64).  (4) The same port count applies to the

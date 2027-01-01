@@ -228,6 +228,9 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 
 ### Performance
 
+- Local affine score-only calls on long integer pairs (1500 columns or more, AVX2) run the
+  proving int16 scan ahead of the narrowed kernel: 1.03-1.24x.
+
 - Local score-only through the int8 and int16 tiers (unrelated or long pairs): 1.05-1.24x
   on AVX2 (linear gaps 1.07-1.24x, affine 1.05-1.15x).  Two of the loop's saturating
   subtractions are plain ones there (H is never negative in Local), and the zero clamp no
