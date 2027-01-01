@@ -192,8 +192,8 @@ template <class SF, bool Rag>
         if (J.m[l] < J.M) uni |= 1u;   // the rows past a shorter A read letter 0's weights
         const int nl = Rag ? J.nb[l] : n;
         unsigned char* d = idx + static_cast<size_t>(l) * np;
-        std::memcpy(d, J.b[l], static_cast<size_t>(nl));
-        std::memset(d + nl, 0, static_cast<size_t>(np - nl));
+        if (nl > 0) std::memcpy(d, J.b[l], static_cast<size_t>(nl));   // an empty B may be a null pointer
+        if (np > nl) std::memset(d + nl, 0, static_cast<size_t>(np - nl));
         for (int c = 0; c < na; ++c)
             if ((mk >> c) & 1u) std::memset(G.R + (static_cast<size_t>(l) * na + c) * np, 0, static_cast<size_t>(np) * sizeof(double));
     }
