@@ -3432,6 +3432,49 @@ private:
     void walk_linear_impl(const DpBuffer& buf, Emit& emit) const {
         int i = (AM == AlignMode::Global) ? m_ : best_i_;
         int j = (AM == AlignMode::Global) ? n_ : best_j_;
+        if constexpr (!Tr) {
+            // The H walk over a row-major or an inter-pair table, with everything it reads
+            // held in locals: the cell's index moves by a fixed step a move (no multiply, no
+            // layout test a read), the cell's value is the predecessor read of the move
+            // before, and the extend, the matrix block and the codes are loaded once (emit
+            // stores through pointers, so through `this` each was reloaded a step).  The same
+            // tests in the same order on the same values as the loop below: the same walk.
+            if (!pointers_ && !tables_striped_ && linear_h_walk()) {
+                const T* const H = buf.H.data();
+                const size_t w = inter_w_ ? static_cast<size_t>(inter_w_) : size_t(1);
+                const size_t S = inter_w_ ? static_cast<size_t>(inter_stride_) : static_cast<size_t>(stride_);
+                const size_t dL = w, dU = S * w, dD = dU + dL;
+                size_t p = (static_cast<size_t>(i) * S + static_cast<size_t>(j)) * w +
+                           (inter_w_ ? static_cast<size_t>(inter_lane_) : size_t(0));
+                const T geb = static_cast<T>(params_->gap_extend_b);
+                const T* const blk = blkT_;
+                const auto* const ai = a_idx_.data();
+                const auto* const bi = b_idx_.data();
+                const size_t na = static_cast<size_t>(nalpha_);
+                T h = H[p];
+                while (true) {
+                    if (i == 0 && j == 0) break;
+                    if constexpr (AM == AlignMode::Glocal) if (i == 0) { if (sgt_bb_<SG>()) break; }
+                    if constexpr (AM == AlignMode::Local) if (h <= 0.0) break;
+                    int k;
+                    T hn;
+                    if (i > 0 && j > 0 &&
+                        h == (hn = H[p - dD]) + blk[static_cast<size_t>(ai[i - 1]) * na + static_cast<size_t>(bi[j - 1])]) {
+                        k = 0;
+                    } else if (i > 0 && (j == 0 || h == H[p - dU] - geb)) {
+                        if constexpr (AM == AlignMode::Glocal) if (j == 0 && sgt_ab_<SG>()) break;
+                        k = 1;
+                    } else {
+                        k = 2;
+                    }
+                    emit(k, i, j);
+                    if (k == 0)      { --i; --j; p -= dD; h = hn; }
+                    else if (k == 1) { --i; p -= dU; h = H[p]; }
+                    else             { --j; p -= dL; h = H[p]; }
+                }
+                return;
+            }
+        }
         while (true) {
             if (i == 0 && j == 0) break;
             if constexpr (AM == AlignMode::Glocal) if (i == 0) { if (sgt_bb_<SG>()) break; }   // row 0: a free start

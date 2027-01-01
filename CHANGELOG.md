@@ -228,6 +228,10 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 
 ### Performance
 
+- Linear-gap paths and hard gradients of short pairs (those whose traceback walks the score
+  table): 1.03-1.17x on AVX2, 1.1-1.4x on older x86.  The walk keeps the table's strides, the
+  extend and the matrix block in locals and steps the cell index instead of recomputing it.
+  Same walk, same results.
 - Local affine score-only calls on long integer pairs (1500 columns or more, AVX2) run the
   proving int16 scan ahead of the narrowed kernel: 1.03-1.24x.
 
