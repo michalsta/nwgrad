@@ -2013,6 +2013,24 @@ and fill, path and hard; `test_grid.cpp` "floating auto takes Grid below hb_cuto
   narrowing.  It ties only where the tables leave L2 (6 threads L200: 1.04 / 0.99).  The
   walk over score tables, by equality, is what makes the shared fill cheap; leave it.
 
+**Linear Grid paths were not narrowed past 16 MiB of cells (branch `perf/narrow-linear-grid`,
+2027-01-01).**  `narrow_viterbi_` keeps an int32 / int64 pair off int16 where int16's
+one-byte code table would replace the wide fill's dense codes and the call's tables pass
+`kNarrowCodeBytes` (16 MiB).  A Grid run keeps no code table and is exempt, but the
+exemption (`runs_grid`) began with `GM == GapModel::Affine`: written before linear gaps had
+a Grid.  So a linear int32 / int64 Local or Glocal path past ~L4100 (one thread; ~L1700
+with six workers) ran its Grid in its own lanes although int16 holds the pair and runs
+Grid too.  Found by a survey of long pairs by type (`p_gl.py`: the int16 class ran the
+same pairs 1.8x faster than the int32 class).  `runs_grid` now covers linear gaps, except
+at AVX-512 (its int16 linear Grid is untimed: there linear keeps the cap).  nighthaven AVX2
+(`p_gn.py`, DNA 1 / -1, gap 1, 6 pairs, Mcell/s, train -> this; 126 cells a thread count,
+every hash equal to the old build's and to `NWGRAD_INT_NARROW_PATHS=0`): 1 thread, int32
+and int64 alike, L6000 Local 5586 -> 10051 (1.80x), Glocal 7276 -> 13196 (1.81x), L10000
+Glocal 7497 -> 13876 (1.85x), every other cell 0.99-1.01; 6 threads L4000 Local 8448 ->
+16058, Glocal 14726 -> 23477, L6000 1.40-1.84x, L10000 Glocal 12891 -> 26537.  L10000
+Local stays at 5750: int16's a-priori bound refuses that pair (the proving Grid's ground).
+Global is the adaptive band's at these lengths.
+
 ### Linear gaps: Pointers and Hirschberg (2026-10-05)
 
 - **`traceback="pointers"` for linear** (`viterbi_linear_ptr`): one direction byte per

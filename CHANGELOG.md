@@ -228,6 +228,10 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 
 ### Performance
 
+- Linear-gap Local and Glocal paths and hard gradients of long int32 / int64 pairs (from
+  about 4100 residues at one thread, 1700 with six) run the Grid traceback in int16 lanes
+  where int16 holds the pair, as affine ones did: 1.8x on AVX2 (DNA L6000 Local 5590 ->
+  10050 Mcell/s, Glocal 7280 -> 13200).  Bit-identical.
 - int16 Local linear-gap paths and hard gradients take the Grid traceback from 1000 rows
   on AVX2 and 700 at SSE levels (was 1500): 1.1-1.4x there, and steady from launch to
   launch where the table fill was not.
