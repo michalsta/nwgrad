@@ -5149,6 +5149,36 @@ L250-L300.  At 6 threads the hard affine cells read 0.87-0.92 at L100-L200 with 
 plan as the open arm (checked: 776 vs 767 ns a pair at L80, identical `_inter_plan()`):
 scatter between arms of ~40 ms calls, not a gate.
 
+**What the re-fit missed: int64 batches that int16 holds** (branch `perf/int64-score-gate`,
+2027-01-01; found by the fleet re-run, whose protein L100 Global score cell at int64 read
+0.80 affine and 0.90 linear of the 2026-12-31 tree while int16 / int32 read 1.37-1.45).
+An int64 batch's shared groups run at int32 lanes, under the int32 row's caps, and those
+were re-fit against the int32 OWN score kernel (pairs too wide for int16).  An int64 pair
+whose parameters int16 holds runs its own score narrowed twice, at int16 lanes, and that
+beats the int32-lane group from about L90 on.  Such a batch now asks
+`inter_score_ok_i64own16` (simd_levels.hpp; `BatchEngine::narrow_score_gate_`, both for
+the plan and for the worker's per-group test): the int32 gate under a cap of its own,
+AVX2 8180 cells (L80 shares, L100 does not), SSE4 2100 affine / 4600 linear; other levels'
+rows were not re-fit and are untouched; an override of the gather cap decides alone.
+The first form restored the pre-re-fit caps (10300 / 3800, SSE4 1700 / 3800) and split the
+L100 affine, L60 linear and SSE4 L40 bands on the wrong side (0.90-0.96 of the better route).
+Measured (nighthaven, protein, +-10 % lengths, 1024 pairs, score only, int64, 1 thread,
+Mcell/s: the 2026-12-31 tree / #133's head / with the gate):
+
+| | L40 | L60 | L80 | L100 | L130 | L170 |
+|---|---|---|---|---|---|---|
+| AVX2 affine Global | 2317 / 3578 / 3570 | 3090 / 3894 / 3873 | 4198 / 4121 / 4109 | 5227 / 4336 / 5606 | 6452 / 5054 / 6784 | 7573 / 7684 / 7782 |
+| AVX2 affine Local | 2216 / 3512 / 3498 | 2894 / 3776 / 3754 | 3883 / 3926 / 3926 | 4737 / 4125 / 5089 | 5653 / 5941 / 5949 | 6830 / 7053 / 7052 |
+| AVX2 linear Global | 3097 / 4355 / 4346 | 3415 / 4691 / 4649 | 4313 / 4821 / 4808 | 5413 / 5171 / 5877 | 6969 / 5312 / 7419 | 8667 / 6834 / 9039 |
+| AVX2 linear Local | 2990 / 4186 / 4183 | 3268 / 4469 / 4476 | 4231 / 4607 / 4605 | 5274 / 4813 / 5725 | 6621 / 7019 / 7026 | 8050 / 8356 / 8372 |
+| sse4 affine Global | 2179 / 2766 / 2762 | 2934 / 3092 / 3200 | 3779 / 3273 / 3994 | 4398 / 3386 / 4537 | 4897 / 3394 / 4997 | 5276 / 4134 / 5350 |
+| sse4 linear Global | 2495 / 3487 / 3482 | 3031 / 3772 / 3816 | 3977 / 3891 / 4220 | 4851 / 5063 / 5055 | 5797 / 5951 / 5951 | 6576 / 6677 / 6670 |
+
+With the gate no cell is under 0.98 of either older build (1 thread); 6 threads (AVX2, gate
+/ #133's head): L100-L170 1.12-1.39 where the route changed, 0.94-1.02 elsewhere (same
+route, 0.4 s cells).  int32 batches: 0.99-1.03 (no code of theirs changed).  Score hashes
+equal in all 48 cells at each level; Python suite on nighthaven 9390 passed, 104 skipped.
+
 **Tests.** `test_interpair_profile.py` gained lanes whose A's share no letter (none of them
 the alphabet's first; a one-letter A): the union's extra rows must change nothing.
 `test_profile_build.cpp` (the lookup against its definition, every type and level): a
