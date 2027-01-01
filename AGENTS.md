@@ -5423,6 +5423,66 @@ float32 / double, SSE2 / SSE4, one thread only; integers already stop at 3 MiB t
 AVX2 / AVX-512 / NEON are untouched.  Routing only (bit for bit).  skynet reports 512 KiB +
 16 MiB for the same Piledriver core (7.2 MiB): wrong, but no worse than before.
 
+### The Local proving kernels: plain subtractions, the clamp off the chain (branch `perf/score16-linear-carry`, 2027-01-01)
+
+**Found** on the closest fleet cell left (DNA L1000 Local linear score-only, 1.09x
+parasail's striped16): perf on nighthaven put 97 % of it in `score16_striped<Local, Linear>`
+and its main loop at 3.4 cycles a segment.  Two causes, one after the other:
+- **Port-bound.**  Seven vector operations a segment (saturating add, clamp, saturating
+  subtract, two maxes, the running max, saturating subtract), and on Intel cores the
+  saturating ones and the maxes issue on two ports (p01): 7 / 2 = 3.5.  In Local every H is
+  >= 0 (the clamp; row 0 and the padding are 0), so `H - ge` and `H - (go + ge)` cannot
+  leave the lane type at the bottom: a PLAIN subtraction is the saturating one bit for bit,
+  and it has a third port.
+- **Then chain-bound.**  gcc had re-associated Local's clamp onto the loop-carried F (it
+  wrote `max(F, 0)` first: max, max, subtract a segment).  `carry_pin` on what does not
+  read F leaves a max and a subtract.
+Where: `score16_striped` and `score8_striped`, Local linear (both fixes) and Local affine
+(plain opens out of H); `score16_scan`, Local (plain opens; F's open taken from pass 1's
+H alone -- `max(F - ge, max(hp, F) - goe) = max(F - ge, hp - goe)` since go >= 0 -- so its
+chain is a subtract and a max).  Global and Glocal are untouched: their values reach the
+sentinel and need the saturation.  Every stored value is the same, so the scores, the
+overflow tests and the proofs stand as written.
+
+**Tried and dropped.**
+- *Two segments a dependent step* in the linear loop (`F(s+2) = max(u - g, F - 2g)`, u off
+  the chain): 0.77-0.93 of the old speed in every Local / Glocal / Global linear cell.  It
+  adds operations to a loop that was port-bound, not chain-bound -- which is how the port
+  count was found.
+- *F's open from the pre-F value in the lazy-F affine kernels* (int8 and int16), as the
+  scan's pass 2: exactly 1.000 (int8 tier, eight cells); not kept.
+
+**Measured** (score-only, 1 thread, Mcell/s, base = the branch's parent, separate builds
+alternated, best of 3; every non-Local cell of the same runs 0.998-1.005; every score hash
+equal):
+
+| nighthaven AVX2, Local | base | branch | |
+|---|---|---|---|
+| int16 tier, linear: DNA L1000 (fleet) / L10000 | 15629 / 20243 | 18380 / 21608 | 1.18 / 1.07 |
+| int16 tier, linear: protein L1000 / L3000 | 12436 / 17151 | 13507 / 20464 | 1.09 / 1.19 |
+| int16 scan, affine: protein L3000 / DNA L10000 (int32) | 9559 / 8309 | 11032 / 8679 | 1.15 / 1.05 |
+| int8 tier, linear: unrelated DNA L1100 / L2000 / L4000 | 14399 / 18024 / 19382 | 16859 / 21985 / 23977 | 1.17 / 1.22 / 1.24 |
+| int8 tier, linear: unrelated protein L1100 | 14930 | 17216 | 1.15 |
+| int8 tier, affine: unrelated DNA L1100 / L2000 / L4000 | 21838 / 24790 / 26937 | 23509 / 26923 / 29567 | 1.08 / 1.09 / 1.10 |
+| int8 tier, affine: unrelated protein L1100 | 15621 | 16418 | 1.05 |
+
+| wloczykij sse4 (Piledriver), Local | base | branch | |
+|---|---|---|---|
+| int16 tier, linear: DNA L1000 / L10000 | 3362 / 3491 | 4244 / 3793 | 1.26 / 1.09 |
+| int16 tier, linear: protein L1000 / L3000 | 2955 / 3234 | 3571 / 3607 | 1.21 / 1.12 |
+| int16 scan, affine: protein L3000 / DNA L10000 (int32) | 1811 / 1860 | 1860 / 1923 | 1.03 / 1.03 |
+| int8 tier, linear: unrelated DNA L1100 / L2000 / L4000 | 3108 / 3386 / 3453 | 3751 / 4022 / 3709 | 1.21 / 1.19 / 1.07 |
+| int8 tier, linear: unrelated protein L1100 | 3105 | 3802 | 1.22 |
+| int8 tier, affine (four cells) | | | 0.99-1.02 |
+
+(Which of the two causes pays on Piledriver was not separated there.)
+
+**Checks.** `tools/fuzz_int16p.py` on nighthaven (tier forced / default / off, three types,
+per pair and batch, the int8 tier ahead): 12004 problems at each of avx2, sse4, sse2, 12003 with
+lazy-F forced, 1500 with lengths to 3000 -- 0 mismatches (57k tier runs a level, ~10k of them
+failing the proof).  Python suite 9390 passed, 104 skipped.  skynet: `[int16p]`, `[int8]`,
+`[score]` at sse4 and sse2 (10875 / 19597 / 71917 assertions), `[int16p]` with lazy-F forced.
+
 ### The int16 proving tier, rebased: past the int16 range (branch `perf/int16-rebase`, 2026-12-26)
 
 **Why.** After #84 and #86 one competitor cell was still lost outright on nighthaven:

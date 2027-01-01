@@ -888,6 +888,14 @@ several threads.
   0.85-0.87 of the shared arm although inside the cap: something else routes them
   (the plan's share-of-a-thread rule?), not looked into.
 
+- **The Local proving kernels, what is left** (2027-01-01, AGENTS "The Local proving
+  kernels"): (1) the int16 CLASS at protein L3000 Local affine runs its own saturating D/X
+  kernel at 9350 Mcell/s (nighthaven) where an int32 problem of the same pair takes the
+  proving scan at 11030: route int16 problems past ~L2000 through the tier too.  (2) The
+  scan's `X - ge_b` stays saturating; in Local X >= -(go_b + ge_b), so it is plain whenever
+  go_b + 2 ge_b <= 32768 (a per-problem flag, untried).  (3) AVX-512 and NEON untimed for
+  this change (the tiers are off on AArch64).  (4) The same port count applies to the
+  saturating int16 D/X score kernel and the inter-pair int8 kernel in Local: unexamined.
 - **Gather caps after the by-letter profile, what is left** (2026-12-31,
   `perf/inter-profile-shuffle`): (1) AVX-512 and NEON were not re-swept (solace and spot
   away): their caps for alphabets over 8 letters are now too low (`p_gsw.py`-style sweep:

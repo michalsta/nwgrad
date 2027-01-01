@@ -227,6 +227,11 @@ Migration guide: [docs/api.md, "Migrating to 0.8"](docs/api.md#migrating-to-08).
 - **Windows** (below), including building from source with MinGW-w64.
 
 ### Performance
+
+- Local score-only through the int8 and int16 tiers (unrelated or long pairs): 1.05-1.24x
+  on AVX2 (linear gaps 1.07-1.24x, affine 1.05-1.15x).  Two of the loop's saturating
+  subtractions are plain ones there (H is never negative in Local), and the zero clamp no
+  longer sits on the loop-carried gap value.  Scores are bit-identical.
 - Linear-gap paths and hard gradients of pairs of about 1000-2500 residues (`traceback`
   `"auto"` / `"grid"`): 1.15-1.4x faster for the integer types and 1.03-1.24x for float32
   on AVX2 (the exact traceback's blocks are split once more instead of being re-filled by
