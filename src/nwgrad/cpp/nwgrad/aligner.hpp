@@ -1869,8 +1869,19 @@ struct Aligner {
             if constexpr (sizeof(N) == 2) {
                 const LevelKernels& K = level_kernels(backend);
                 const std::size_t cells = (static_cast<std::size_t>(m_) + 1) * (static_cast<std::size_t>(n_) + 1);
+                // (linear too, since 2027-01-01: a linear Grid keeps no code table either, and
+                // with the rule affine-only the cap below kept int32 linear Local / Glocal paths
+                // past 16 MiB of cells -- L4100 at one thread, L1700 with six workers -- in
+                // their own lanes: nighthaven AVX2, DNA L6000 linear path, int32 / the int16
+                // class, Local 5570 / 10015, Glocal 7248 / 13180.  Not at AVX-512, whose int16
+                // linear Grid is untimed: there linear keeps the cap.)
                 auto runs_grid = [&](const auto& al) {
-                    return GM == GapModel::Affine && al.run_tb_() == TracebackMode::Grid && al.grid_ok_(K);
+                    if constexpr (GM == GapModel::Linear) {
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+                        if (backend == static_cast<int>(SimdLevel::Avx512)) return false;
+#endif
+                    }
+                    return al.run_tb_() == TracebackMode::Grid && al.grid_ok_(K);
                 };
 #if !(defined(__aarch64__) || defined(_M_ARM64))
                 // AVX-512: int16 Grid at 32 lanes is slow (solace: narrowed int16 Grid / int32
